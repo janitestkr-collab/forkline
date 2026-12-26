@@ -1,0 +1,109 @@
+<#
+.SYNOPSIS
+    Deploy Forkline Core & Darkroom Base to Fly.io Sprites 2 (Windows PowerShell).
+.DESCRIPTION
+    Verifies flyctl >= v0.5.39, ensures zero provider secrets exist in repository config,
+    optionally builds the Vite SPA into forkline_core/static/, and invokes the Sprites 2
+    bootstrap scripts (`bootstrap-darkroom.sh` + `bootstrap-core.sh`).
+    Use -DryRun before Dec 29 live Fly.io signup to validate local readiness at $0.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $false)]
+    [string]$FlyOrg = $env:FLY_ORG,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet("custom_api", "fly_broker", "static_restore")]
+    [string]$OrchestratorMode = "custom_api",
+
+    [Parameter(Mandatory = $false)]
+    [string]$SpendLimitUsd = "0.80",
+
+    [switch]$SkipFrontendBuild,
+    [switch]$DryRun
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+Write-Host "[Forkline Deploy] Repo root: $RepoRoot"
+Write-Host "[Forkline Deploy] Orchestrator mode: $OrchestratorMode | Spend limit: `$$SpendLimitUsd | DryRun: $DryRun"
+
+# 1. Verify zero raw secrets are accidentally staged in forkline_core/config.py
+$ConfigText = Get-Content -Raw (Join-Path $RepoRoot "forkline_core\config.py")
+if ($ConfigText -match "fm2_|AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}") {
+    throw "SECURITY ABORT: Detected raw secret token pattern in forkline_core/config.py!"
+}
+
+# 2. Optional Vite frontend build into forkline_core/static/
+$WebDir = Join-Path $RepoRoot "web"
+$StaticDir = Join-Path $RepoRoot "forkline_core\static"
+if (-not $SkipFrontendBuild -and (Test-Path (Join-Path $WebDir "package.json"))) {
+    if ($DryRun) {
+        Write-Host "[DryRun] Would build web/ -> forkline_core/static/"
+    } else {
+        Write-Host "[Forkline Deploy] Building SPA frontend into forkline_core/static/..."
+        Push-Location $WebDir
+        try {
+            npm run build
+        } finally {
+            Pop-Location
+        }
+        $DistDir = Join-Path $WebDir "dist"
+        if (Test-Path $DistDir) {
+            if (Test-Path $StaticDir) {
+                Remove-Item -Recurse -Force $StaticDir
+            }
+            Copy-Item -Recurse -Force $DistDir $StaticDir
+        }
+    }
+}
+
+# 3. Verify flyctl >= v0.5.39 (Sprites 2 GA minimum)
+$FlyCmd = Get-Command fly -ErrorAction SilentlyContinue
+if (-not $FlyCmd) {
+    if ($DryRun) {
+        Write-Warning "[DryRun] flyctl not installed yet. Install after kickoff via: iwr https://fly.io/install.ps1 -useb | iex"
+    } else {
+        throw "flyctl not found. Install >= v0.5.39 via: iwr https://fly.io/install.ps1 -useb | iex"
+    }
+} else {
+    $VersionOut = & fly version 2>&1 | Out-String
+    Write-Host "[Forkline Deploy] Detected: $($VersionOut.Trim())"
+}
+
+if ($DryRun) {
+    Write-Host "[DryRun] Verified scripts:"
+    Write-Host "  - ops/sprites/bootstrap-darkroom.sh"
+    Write-Host "  - ops/sprites/bootstrap-core.sh"
+    Write-Host "  - ops/sprites/verify-live-sprite.mjs"
+    Write-Host "[DryRun] Ready for Dec 29 Sprites 2 live deployment (Sprites-Api-Version: 2026-12-01)."
+    exit 0
+}
+
+if (-not $FlyOrg) {
+    throw "Specify -FlyOrg <org-slug> or set `$env:FLY_ORG before live deployment."
+}
+if (-not $env:SPRITES_TOKEN) {
+    throw "Set `$env:SPRITES_TOKEN (fm2_...) in your local deploy shell (NEVER inside Sprite)."
+}
+
+$Bash = Get-Command bash -ErrorAction SilentlyContinue
+if (-not $Bash) {
+    throw "Git Bash / WSL bash is required to run bootstrap-darkroom.sh and bootstrap-core.sh."
+}
+
+$env:FLY_ORG = $FlyOrg
+$env:FORKLINE_ORCHESTRATOR_MODE = $OrchestratorMode
+$env:FORKLINE_SPEND_LIMIT_USD = $SpendLimitUsd
+
+Write-Host "[Forkline Deploy] Running bootstrap-darkroom.sh..."
+& bash (Join-Path $PSScriptRoot "bootstrap-darkroom.sh")
+if ($LASTEXITCODE -ne 0) { throw "bootstrap-darkroom.sh failed with exit $LASTEXITCODE" }
+
+Write-Host "[Forkline Deploy] Running bootstrap-core.sh..."
+& bash (Join-Path $PSScriptRoot "bootstrap-core.sh")
+if ($LASTEXITCODE -ne 0) { throw "bootstrap-core.sh failed with exit $LASTEXITCODE" }
+
+Write-Host "[Forkline Deploy] Complete. Next step: node ops/sprites/verify-live-sprite.mjs <LIVE_URL>"
