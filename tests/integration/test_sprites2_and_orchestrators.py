@@ -889,3 +889,118 @@ async def test_broker_fail_closed_503_signed_client_finally_delete_and_checkpoin
     rewind_res = await cp_mgr.rewind("v13", confirm=True)
     assert rewind_res["rewinding_to"] == "v13"
     assert any(u.endswith("/sprites/forkline-core/checkpoints/v13/restore") for _, u in sprites_calls)
+
+
+@pytest.mark.asyncio
+async def test_fly_broker_audit_retries_use_unique_nonces_per_request(
+    tmp_path: Path,
+) -> None:
+    """Prove FlyBrokerOrchestrator fallback audit retries mint fresh X-Forkline-Nonce per attempt."""
+    sprites_audit_calls = 0
+
+    def sprites_backend(req: httpx.Request) -> httpx.Response:
+        nonlocal sprites_audit_calls
+        assert req.headers.get("sprites-api-version") == SPRITES_API_VERSION
+        url = str(req.url)
+        if url.endswith("/fork"):
+            return httpx.Response(201, json={"name": "forkline-run-nonce123"})
+        if "/fs/write" in url:
+            return httpx.Response(200, json={"written": True})
+        if url.endswith("/exec"):
+            return httpx.Response(
+                200,
+                json={
+                    "exit_code": 0,
+                    "stdout": _sample_runner_stdout(with_artifacts=False),
+                    "stderr": "",
+                },
+            )
+        if url.endswith("/policy/network/audit"):
+            sprites_audit_calls += 1
+            # First 3 polls empty (2 inside broker /fork-exec + 1st fallback retry); 4th returns event
+            if sprites_audit_calls < 4:
+                return httpx.Response(200, json={"events": []})
+            return httpx.Response(
+                200,
+                json={
+                    "events": [
+                        {
+                            "timestamp": "2026-12-29T10:00:00Z",
+                            "domain": "exfil.invalid",
+                            "action": "deny",
+                        }
+                    ]
+                },
+            )
+        if req.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    secret = "broker-retry-nonce-secret"
+    broker_app = create_broker_app(
+        sprites_token="fm2_attenuated",
+        hmac_secret=secret,
+        transport=httpx.MockTransport(sprites_backend),
+    )
+
+    recorded: list[dict[str, object]] = []
+    inner_transport = httpx.ASGITransport(app=broker_app)
+
+    class _RecordingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            response = await inner_transport.handle_async_request(request)
+            recorded.append(
+                {
+                    "method": request.method,
+                    "url": str(request.url),
+                    "nonce": request.headers.get("x-forkline-nonce", ""),
+                    "signature": request.headers.get("x-forkline-signature", ""),
+                    "api_version": request.headers.get("sprites-api-version", ""),
+                    "status_code": response.status_code,
+                }
+            )
+            return response
+
+        async def aclose(self) -> None:
+            await inner_transport.aclose()
+
+    cfg = Settings(
+        orchestrator_mode="fly_broker",
+        broker_base_url="http://broker.internal",
+        data_dir=tmp_path / "brk_nonce",
+    )
+    gw = GatewayClient(cfg, transport=_RecordingTransport())
+    orch = FlyBrokerOrchestrator(
+        cfg,
+        gw,
+        hmac_secret=secret,
+        audit_poll_delays=(0.01, 0.01, 0.01),
+    )
+
+    inputs_dir = tmp_path / "in"
+    inputs_dir.mkdir()
+    (inputs_dir / "doc.md").write_text("hi", encoding="utf-8")
+
+    res = await orch.execute_chamber(
+        run_id="run-nonce123abcd",
+        inputs_dir=inputs_dir,
+        policy_a={"name": "Strict"},
+        policy_b=None,
+        mode="single",
+        out_dir=tmp_path / "out_nonce",
+    )
+
+    audit_reqs = [r for r in recorded if "/audit/" in str(r["url"])]
+    assert len(audit_reqs) == 2
+    assert all(r["status_code"] == 200 for r in audit_reqs)
+    assert all(r["api_version"] == SPRITES_API_VERSION for r in recorded)
+
+    audit_nonces = [str(r["nonce"]) for r in audit_reqs]
+    assert all(audit_nonces)
+    assert len(audit_nonces) == len(set(audit_nonces))
+
+    all_nonces = [str(r["nonce"]) for r in recorded if r["nonce"]]
+    assert len(all_nonces) == len(set(all_nonces))
+    assert len(res.egress_audit_events) == 1
+    assert res.egress_audit_events[0]["domain"] == "exfil.invalid"
+    assert res.egress_audit_events[0]["action"] == "deny"

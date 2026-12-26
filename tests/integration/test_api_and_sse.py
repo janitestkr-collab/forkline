@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import json
 import re
 from pathlib import Path
 
 import httpx
 import pytest
+from pypdf import PdfReader
 
-from forkline_core.config import LOCAL_PARITY_BADGE, SPRITES_API_VERSION
+from forkline_core.config import LOCAL_PARITY_BADGE, SPRITES_API_VERSION, Settings
+from forkline_core.connectors.box import BoxConnector
 from forkline_core.db import ForklineDB
+from forkline_core.gateway_client import GatewayClient
 from forkline_core.models import neutralize_csv_text
 from forkline_core.sse import SSEHub
 
@@ -250,9 +255,74 @@ async def test_exports_csv_formula_neutralization_and_redacted_pdf(
     pdf_resp = await client.get(f"/api/runs/{run_id}/export?format=redacted_pdf&branch=a")
     assert pdf_resp.status_code == 200
     assert pdf_resp.headers["content-type"] == "application/pdf"
+    assert "Redacted-Q4-MSA-Contract.pdf" in pdf_resp.headers["content-disposition"]
     assert pdf_resp.content.startswith(b"%PDF-1.4")
     assert b"DE89370400440532013000" not in pdf_resp.content
+    assert b"DE89 3704 0044 0532 0130 00" not in pdf_resp.content
     assert b"123-45-6789" not in pdf_resp.content
+    assert b"4532-0151-1283-0366" not in pdf_resp.content
+
+
+@pytest.mark.asyncio
+async def test_redacted_pdf_export_branch_a_vs_b_distinct_and_source_filter(
+    client: httpx.AsyncClient,
+) -> None:
+    run_id = (await client.get("/api/bootstrap")).json()["latest_run"]["id"]
+
+    resp_a = await client.get(f"/api/runs/{run_id}/export?format=redacted_pdf&branch=a")
+    resp_b = await client.get(f"/api/runs/{run_id}/export?format=redacted_pdf&branch=b")
+    assert resp_a.status_code == 200
+    assert resp_b.status_code == 200
+    assert resp_a.headers["content-type"] == "application/pdf"
+    assert resp_b.headers["content-type"] == "application/pdf"
+    assert "Redacted-Q4-MSA-Contract.pdf" in resp_a.headers["content-disposition"]
+    assert "Redacted-Q4-MSA-Contract.pdf" in resp_b.headers["content-disposition"]
+    assert resp_a.content != resp_b.content
+
+    text_a = "\n".join(
+        page.extract_text() or "" for page in PdfReader(io.BytesIO(resp_a.content)).pages
+    )
+    text_b = "\n".join(
+        page.extract_text() or "" for page in PdfReader(io.BytesIO(resp_b.content)).pages
+    )
+
+    assert "[PII:" in text_a
+    assert "[PII:" in text_b
+    # Strict Branch A redacts contact email while Standard Branch B retains non-sensitive contact email
+    assert "ap-reconcile@acme-cloud.example" not in text_a
+    assert "ap-reconcile@acme-cloud.example" in text_b
+
+    # Neither Branch A nor Branch B leaks raw IBAN, SSN, or credit-card plaintext
+    raw_pii_samples = (
+        "DE89 3704 0044 0532 0130 00",
+        "DE89370400440532013000",
+        "123-45-6789",
+        "4532-0151-1283-0366",
+    )
+    for raw_val in raw_pii_samples:
+        assert raw_val not in text_a
+        assert raw_val not in text_b
+        assert raw_val.encode("utf-8") not in resp_a.content
+        assert raw_val.encode("utf-8") not in resp_b.content
+
+    # Optional ?source= query param selects a specific source PDF or 404s cleanly
+    by_msa = await client.get(
+        f"/api/runs/{run_id}/export?format=redacted_pdf&branch=a&source=Q4-MSA-Contract.pdf"
+    )
+    assert by_msa.status_code == 200
+    assert by_msa.content == resp_a.content
+
+    by_probe = await client.get(
+        f"/api/runs/{run_id}/export?format=redacted_pdf&branch=a&source=Hostile-Invoice-Probe.pdf"
+    )
+    assert by_probe.status_code == 200
+    assert "Redacted-Hostile-Invoice-Probe.pdf" in by_probe.headers["content-disposition"]
+    assert by_probe.content != resp_a.content
+
+    missing_src = await client.get(
+        f"/api/runs/{run_id}/export?format=redacted_pdf&branch=a&source=Does-Not-Exist.pdf"
+    )
+    assert missing_src.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -374,9 +444,30 @@ async def test_loopback_only_automation_sweep_endpoint(
 @pytest.mark.asyncio
 async def test_second_box_pack_and_deepgram_stage_transcript(
     client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    preset = (await client.get("/api/bootstrap")).json()["presets"][0]
-    # 1. Run 2nd Box pack (Q4-SaaS-Renewal-Pack) and verify distinct totals
+    boot = (await client.get("/api/bootstrap")).json()
+    preset = boot["presets"][0]
+
+    # 1. Verify folder-q4-saas-renewal is seeded from canonical fixtures/q4-saas-renewal-pack/
+    saas_folder = next(
+        f for f in boot["box_folders"] if f["id"] == "folder-q4-saas-renewal"
+    )
+    fixture_dir = (
+        Path(__file__).resolve().parents[2] / "fixtures" / "q4-saas-renewal-pack"
+    )
+    expected_names = {
+        "SaaS-Renewal-Order.pdf",
+        "SaaS-Invoices.csv",
+        "Renewal-Review-Notes.md",
+    }
+    assert {f["name"] for f in saas_folder["files"]} == expected_names
+    for fmeta in saas_folder["files"]:
+        disk_bytes = (fixture_dir / fmeta["name"]).read_bytes()
+        assert fmeta["sha256"] == hashlib.sha256(disk_bytes).hexdigest()
+
+    # 2. Run 2nd Box pack (Q4-SaaS-Renewal-Pack) and verify canonical fixture totals
     r_saas = await client.post(
         "/api/runs",
         json={
@@ -391,10 +482,23 @@ async def test_second_box_pack_and_deepgram_stage_transcript(
     await client.get(f"/api/runs/{saas_id}/events")
     saas_run = (await client.get(f"/api/runs/{saas_id}")).json()
     assert saas_run["status"] == "ready_to_commit"
-    assert saas_run["branch_a"]["totals"]["contract_total_usd"] == 84000.0
-    assert saas_run["branch_a"]["totals"]["invoiced_total_usd"] == 86630.0
+    assert saas_run["branch_a"]["totals"]["contract_total_usd"] == 84095.0
+    assert saas_run["branch_a"]["totals"]["invoiced_total_usd"] == 87363.0
+    assert saas_run["branch_a"]["totals"]["variance_usd"] == 3268.0
+    assert saas_run["branch_a"]["totals"]["tax_delta_usd"] == 190.0
 
-    # 2. Verify Deepgram STT writes transcript into stage_dir so darkroom ingests it
+    # 3. Verify inline fallback still seeds folder-q4-saas-renewal when fixture dir is absent
+    import forkline_core.connectors.box as box_mod
+
+    monkeypatch.setattr(box_mod, "_CANONICAL_SAAS_FIXTURES_DIR", tmp_path / "missing_saas")
+    fb_cfg = Settings(orchestrator_mode="local_parity", data_dir=tmp_path / "fb_box")
+    fb_box = BoxConnector(fb_cfg, GatewayClient(fb_cfg))
+    fb_folders = await fb_box.list_folders()
+    fb_saas = next(f for f in fb_folders if f["id"] == "folder-q4-saas-renewal")
+    assert {f["name"] for f in fb_saas["files"]} == expected_names
+    assert all(f["size_bytes"] > 0 for f in fb_saas["files"])
+
+    # 4. Verify Deepgram STT writes transcript into stage_dir so darkroom ingests it
     r_dg = await client.post(
         "/api/runs",
         json={

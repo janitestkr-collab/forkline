@@ -76,11 +76,12 @@ async def export_run_artifact(
     request: Request,
     format: ExportFormat = Query(default="md"),
     branch: BranchKey = Query(default="a"),
+    source: str | None = Query(default=None),
 ) -> Response:
     state = request.app.state
     try:
         content, media_type, filename = state.run_service.build_export_payload(
-            run_id, fmt=format, branch=branch
+            run_id, fmt=format, branch=branch, source=source
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

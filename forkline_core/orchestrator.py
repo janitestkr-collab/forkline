@@ -26,6 +26,7 @@ import subprocess
 import tarfile
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -498,7 +499,8 @@ async def _poll_network_audit(
     *,
     connection_id: str | None = None,
     base_url_override: str | None = None,
-    extra_headers: dict[str, str] | None = None,
+    extra_headers: dict[str, str] | Callable[[], dict[str, str]] | None = None,
+    headers_factory: Callable[[], dict[str, str]] | None = None,
     delays_sec: tuple[float, ...] = (0.3, 0.6, 1.2),
     max_ms: int = 3_000,
 ) -> list[dict[str, Any]]:
@@ -506,12 +508,17 @@ async def _poll_network_audit(
     deadline = time.monotonic() + (max_ms / 1000.0)
     events: list[dict[str, Any]] = []
     for idx, delay in enumerate(delays_sec):
+        req_headers = (
+            headers_factory()
+            if headers_factory is not None
+            else (extra_headers() if callable(extra_headers) else extra_headers)
+        )
         resp = await gateway.sprites_control_request(
             "GET",
             audit_path,
             connection_id=connection_id,
             base_url_override=base_url_override,
-            headers=extra_headers,
+            headers=req_headers,
             timeout_s=10.0,
         )
         if resp.status_code == 200:
@@ -798,7 +805,7 @@ class FlyBrokerOrchestrator:
                     f"audit/{fork_name}",
                     connection_id=self.settings.broker_conn_id,
                     base_url_override=self.settings.broker_base_url or None,
-                    extra_headers=self._broker_headers(b""),
+                    headers_factory=lambda: self._broker_headers(b""),
                     delays_sec=self.audit_poll_delays,
                     max_ms=self.settings.audit_poll_max_ms,
                 )
