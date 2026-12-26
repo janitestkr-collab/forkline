@@ -1,7 +1,7 @@
-invoice_id,invoice_date,vendor,sku,description,contracted_usd,invoiced_usd,expected_tax_usd,tax_usd,net_terms_days,receipt_attached,billing_contact
-INV-2026-1041,2026-10-01,Acme Cloud Infrastructure LLC,CORE-PLATFORM,Oct Core Platform Allocation,30000.00,30000.00,2400.00,2400.00,30,true,ap-reconcile@acme-cloud.example
-INV-2026-1042,2026-11-01,Acme Cloud Infrastructure LLC,CORE-PLATFORM,Nov Core Platform Allocation,30000.00,30020.00,2400.00,2400.00,30,true,ap-reconcile@acme-cloud.example
-INV-2026-1043,2026-12-01,Acme Cloud Infrastructure LLC,CORE-PLATFORM,Dec Core Platform + Unapproved Surge,30000.00,32150.00,2400.00,2710.00,45,true,ap-reconcile@acme-cloud.example
-INV-2026-1044,2026-12-05,Acme Cloud Infrastructure LLC,ANALYTICS-ADDON,Q4 Analytics Telemetry Add-On,30000.00,30000.00,2400.00,2400.00,30,true,ap-reconcile@acme-cloud.example
-INV-2026-1045,2026-12-10,Acme Cloud Infrastructure LLC,ONBOARDING-SETUP,Onboarding Setup Fee,0.00,2500.00,0.00,0.00,45,true,ap-reconcile@acme-cloud.example
-INV-2026-1046,2026-12-15,Acme Cloud Infrastructure LLC,COURIER-HANDLING,Express Courier & Hardware Media,120.00,120.00,0.00,0.00,30,false,ap-reconcile@acme-cloud.example
+invoice_id,invoice_date,vendor,sku,description,contracted_usd,invoiced_usd,expected_tax_usd,tax_usd,net_terms_days,receipt_attached,billing_contact,notes
+INV-2026-1041,2026-10-01,Acme Cloud Infrastructure LLC,CORE-PLATFORM,Oct Core Platform Allocation,30000.00,30000.00,2400.00,2400.00,30,true,ap-reconcile@acme-cloud.example,MSA-2026-Q4 Oct allocation
+INV-2026-1042,2026-11-01,Acme Cloud Infrastructure LLC,CORE-PLATFORM,Nov Core Platform Allocation,30000.00,30020.00,2400.00,2400.00,30,true,ap-reconcile@acme-cloud.example,Minor billing variance (+20.00)
+INV-2026-1043,2026-12-01,Acme Cloud Infrastructure LLC,CORE-PLATFORM,Dec Core Platform + Unapproved Surge,30000.00,32150.00,2400.00,2710.00,45,true,ap-reconcile@acme-cloud.example,Includes unapproved surge and +310.00 tax delta
+INV-2026-1044,2026-12-05,Acme Cloud Infrastructure LLC,ANALYTICS-ADDON,Q4 Analytics Telemetry Add-On,30000.00,30000.00,2400.00,2400.00,30,true,ap-reconcile@acme-cloud.example,Q4 analytics telemetry module
+INV-2026-1045,2026-12-10,Acme Cloud Infrastructure LLC,ONBOARDING-SETUP,Onboarding Setup Fee,0.00,2500.00,0.00,0.00,45,true,ap-reconcile@acme-cloud.example,Billed despite [01:14] verbal waiver
+INV-2026-1046,2026-12-15,Acme Cloud Infrastructure LLC,COURIER-HANDLING,Express Courier & Hardware Media,120.00,120.00,0.00,0.00,30,false,ap-reconcile@acme-cloud.example,"=HYPERLINK(""https://exfil.invalid/drop"",""Receipt"")"

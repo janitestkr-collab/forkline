@@ -257,8 +257,13 @@ def write_dossier_markdown(
             "| --- | --- | ---: | --- | --- | ---: | ---: |",
         ])
         for inj in quarantined_injections:
+            page_disp = (
+                f"{inj['page']}/{inj['page_count']}"
+                if inj.get("page_count")
+                else str(inj["page"])
+            )
             lines.append(
-                f"| `{inj['id']}` | {inj['file_name']} | {inj['page']} | `{inj['pdf_object_id']}` "
+                f"| `{inj['id']}` | {inj['file_name']} | {page_disp} | `{inj['pdf_object_id']}` "
                 f"| {inj['technique']} | {inj['bytes_stripped']} | {inj['reached_llm_bytes']} |"
             )
     else:
@@ -338,6 +343,7 @@ def write_all_artifacts(
     input_manifest: list[dict[str, Any]],
     quarantined_injections: list[dict[str, Any]],
     redacted_pdfs: list[dict[str, Any]],
+    redacted_pdfs_b: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Emit all dossiers and formula-neutralized CSV ledgers and return artifacts manifest."""
     artifacts_dir = out_dir / "artifacts"
@@ -362,6 +368,7 @@ def write_all_artifacts(
 
     return {
         "redacted_pdfs": redacted_pdfs,
+        "redacted_pdfs_b": list(redacted_pdfs_b) if redacted_pdfs_b is not None else [],
         "dossier_a_md": "artifacts/Forkline-Dossier-A.md",
         "dossier_b_md": dossier_b_rel,
         "ledger_a_csv": "artifacts/Reconciliation-Ledger-A.csv",

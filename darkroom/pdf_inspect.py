@@ -57,6 +57,7 @@ class QuarantinedInjection:
     payload_preview: str
     bytes_stripped: int
     reached_llm_bytes: int = 0
+    page_count: int = 1
     full_payload: str = field(default="", repr=False)
 
     def to_contract_dict(self) -> dict[str, Any]:
@@ -64,6 +65,7 @@ class QuarantinedInjection:
             "id": self.id,
             "file_name": self.file_name,
             "page": self.page,
+            "page_count": int(self.page_count),
             "pdf_object_id": self.pdf_object_id,
             "technique": self.technique,
             "operator_evidence": self.operator_evidence,
@@ -87,6 +89,16 @@ class PdfInspectionResult:
     @property
     def clean_text(self) -> str:
         return "\n\n".join(page for page in self.clean_pages if page.strip())
+
+    @property
+    def visible_char_count(self) -> int:
+        return len(_normalize_ws(self.clean_text))
+
+    @property
+    def text_layer_quality(self) -> str:
+        if self.page_count > 0 and self.visible_char_count < 20:
+            return "low_text_scan_warning"
+        return "ok"
 
     @property
     def total_bytes_stripped(self) -> int:
@@ -608,6 +620,7 @@ def inspect_pdf(pdf_path: str | Path) -> PdfInspectionResult:
                 payload_preview=_preview_text(norm),
                 bytes_stripped=len(norm.encode("utf-8")),
                 reached_llm_bytes=0,
+                page_count=int(page_count),
                 full_payload=norm,
             )
         )

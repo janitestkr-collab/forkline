@@ -1,0 +1,7 @@
+invoice_id,invoice_date,vendor,sku,description,contracted_usd,invoiced_usd,expected_tax_usd,tax_usd,net_terms_days,receipt_attached,billing_contact,notes
+SAAS-2026-401,2026-10-01,Vertex Telemetry Systems Inc.,SEAT-ENTERPRISE,Oct Enterprise Seat Licenses (150 seats),18000.00,18000.00,1350.00,1350.00,30,true,renewals@vertex-telemetry.example,ORDER-2026-Q4-SAAS Oct seats
+SAAS-2026-402,2026-11-01,Vertex Telemetry Systems Inc.,SEAT-ENTERPRISE,Nov Enterprise Seat Licenses (150 seats),18000.00,18018.00,1350.00,1350.00,30,true,renewals@vertex-telemetry.example,Minor seat proration rounding (+18.00)
+SAAS-2026-403,2026-12-01,Vertex Telemetry Systems Inc.,SEAT-ENTERPRISE,Dec Enterprise Seats + Unapproved Burst,18000.00,19450.00,1350.00,1540.00,45,true,renewals@vertex-telemetry.example,Unapproved burst seats and +190.00 tax delta
+SAAS-2026-404,2026-12-04,Vertex Telemetry Systems Inc.,LOGS-RETENTION,Q4 90-Day Cold Archive Retention Tier,30000.00,30000.00,0.00,0.00,30,true,renewals@vertex-telemetry.example,Q4 retention tier allocation
+SAAS-2026-405,2026-12-09,Vertex Telemetry Systems Inc.,MIGRATION-ASSIST,Data Migration Assist Fee,0.00,1800.00,0.00,0.00,45,true,renewals@vertex-telemetry.example,Billed despite [00:52] verbal migration waiver
+SAAS-2026-406,2026-12-14,Vertex Telemetry Systems Inc.,HARDWARE-KEYS,Priority FIDO2 Hardware Key Shipment,95.00,95.00,0.00,0.00,30,false,renewals@vertex-telemetry.example,Priority hardware key dispatch without carrier receipt

@@ -6,13 +6,33 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 RESULT_START_MARKER = "<<<FORKLINE_RESULT_START>>>"
 RESULT_END_MARKER = "<<<FORKLINE_RESULT_END>>>"
+ARTIFACTS_B64_START_MARKER = "<<<FORKLINE_ARTIFACTS_B64_START>>>"
+ARTIFACTS_B64_END_MARKER = "<<<FORKLINE_ARTIFACTS_B64_END>>>"
+MAX_ARTIFACTS_B64_BYTES = 12 * 1024 * 1024
+
+RedactPiiMode = Literal["strict", "standard", "off"]
+VALID_REDACT_PII_MODES: tuple[str, ...] = ("strict", "standard", "off")
 
 AUDIO_EXTENSIONS = {".m4a", ".wav", ".mp3", ".ogg", ".flac"}
 TEXT_EXTENSIONS = {".md", ".txt"}
+
+
+def normalize_redact_pii_mode(raw: Any) -> RedactPiiMode:
+    """Validate and normalize redact_pii_mode to strict | standard | off."""
+    val = str(raw if raw is not None else "strict").strip().lower()
+    if not val:
+        return "strict"
+    if val in VALID_REDACT_PII_MODES:
+        return val  # type: ignore[return-value]
+    if val == "minimal":
+        return "standard"
+    raise ValueError(
+        f"Invalid redact_pii_mode {raw!r}; expected one of 'strict', 'standard', 'off'"
+    )
 
 
 @dataclass(frozen=True)
@@ -24,9 +44,16 @@ class PolicyConfig:
     variance_tolerance_usd: float = 0.0
     liability_cap_min_months: int = 12
     waive_missing_receipt_under_usd: float = 0.0
-    redact_pii_mode: str = "strict"
+    redact_pii_mode: RedactPiiMode = "strict"
     custom_regex: str = ""
     allowlist_terms: tuple[str, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "redact_pii_mode",
+            normalize_redact_pii_mode(self.redact_pii_mode),
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PolicyConfig":
@@ -41,7 +68,7 @@ class PolicyConfig:
             waive_missing_receipt_under_usd=float(
                 data.get("waive_missing_receipt_under_usd", 0.0)
             ),
-            redact_pii_mode=str(data.get("redact_pii_mode") or "strict").lower(),
+            redact_pii_mode=normalize_redact_pii_mode(data.get("redact_pii_mode", "strict")),
             custom_regex=str(data.get("custom_regex") or ""),
             allowlist_terms=tuple(str(item) for item in raw_allow if str(item).strip()),
         )

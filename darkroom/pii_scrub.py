@@ -11,7 +11,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
-from darkroom.models import PolicyConfig, sha256_file, sha256_text
+from darkroom.models import PolicyConfig, normalize_redact_pii_mode, sha256_file, sha256_text
 
 # Valid IRS EIN two-digit prefixes
 VALID_EIN_PREFIXES = {
@@ -186,8 +186,14 @@ class PiiVault:
         file_name: str,
         locator: str,
     ) -> tuple[str, int]:
-        """Scrub text according to policy and return (scrubbed_text, replacement_count)."""
-        mode = self.policy.redact_pii_mode.lower()
+        """Scrub text according to policy and return (scrubbed_text, replacement_count).
+
+        Modes:
+        - `strict`: financial checksum IDs (Luhn/IBAN/ABA) + SSN/EIN + email + phone + custom_regex
+        - `standard`: financial checksum IDs (Luhn/IBAN/ABA) + SSN/EIN + custom_regex only
+        - `off`: skips redaction cleanly
+        """
+        mode = normalize_redact_pii_mode(self.policy.redact_pii_mode)
         if mode == "off" or not text:
             return text, 0
 
@@ -212,13 +218,13 @@ class PiiVault:
 
         candidates: list[_SpanMatch] = []
 
-        # 1. IBAN (ISO 13616 mod-97)
+        # 1. IBAN (ISO 13616 mod-97) — scrubbed in strict & standard
         for m in IBAN_RE.finditer(text):
             raw = m.group(0).strip()
             if iban_valid(raw) and not is_allowlisted(m.start(), m.end(), raw):
                 candidates.append(_SpanMatch(m.start(), m.end(), "IBAN", raw))
 
-        # 2. Credit Cards (Luhn mod-10)
+        # 2. Credit Cards (Luhn mod-10) — scrubbed in strict & standard
         for m in CREDIT_CARD_RE.finditer(text):
             raw = m.group(0).strip()
             # Reject leading/trailing non-digit boundaries inside match
@@ -227,38 +233,37 @@ class PiiVault:
             if luhn_valid(raw) and not is_allowlisted(start, end, raw):
                 candidates.append(_SpanMatch(start, end, "CREDIT_CARD", raw))
 
-        # 3. SSN
+        # 3. ABA Routing Number (checksum validated) — scrubbed in strict & standard
+        for m in ABA_ROUTING_RE.finditer(text):
+            raw = m.group(1)
+            if aba_routing_valid(raw) and not is_allowlisted(m.start(1), m.end(1), raw):
+                candidates.append(_SpanMatch(m.start(1), m.end(1), "ABA_ROUTING", raw))
+
+        # 4. SSN — scrubbed in strict & standard
         for m in SSN_RE.finditer(text):
             raw = m.group(0)
             if not is_allowlisted(m.start(), m.end(), raw):
                 candidates.append(_SpanMatch(m.start(), m.end(), "SSN", raw))
 
-        # 4. EIN
+        # 5. EIN — scrubbed in strict & standard
         for m in EIN_RE.finditer(text):
             raw = m.group(0)
             if ein_valid(raw) and not is_allowlisted(m.start(), m.end(), raw):
                 candidates.append(_SpanMatch(m.start(), m.end(), "EIN", raw))
 
-        # 5. Email (always scrubbed in strict & standard to ensure zero raw contact PII)
-        for m in EMAIL_RE.finditer(text):
-            raw = m.group(0)
-            if not is_allowlisted(m.start(), m.end(), raw):
-                candidates.append(_SpanMatch(m.start(), m.end(), "EMAIL", raw))
-
-        # 6. Phone (always scrubbed in strict & standard)
-        for m in PHONE_RE.finditer(text):
-            raw = m.group(0).strip()
-            if not is_allowlisted(m.start(), m.end(), raw):
-                candidates.append(_SpanMatch(m.start(), m.end(), "PHONE", raw))
-
-        # 7. Strict-only ABA Routing Number (checksum validated)
+        # 6. Email & Phone — scrubbed strictly in `strict` mode only
         if mode == "strict":
-            for m in ABA_ROUTING_RE.finditer(text):
-                raw = m.group(1)
-                if aba_routing_valid(raw) and not is_allowlisted(m.start(1), m.end(1), raw):
-                    candidates.append(_SpanMatch(m.start(1), m.end(1), "ABA_ROUTING", raw))
+            for m in EMAIL_RE.finditer(text):
+                raw = m.group(0)
+                if not is_allowlisted(m.start(), m.end(), raw):
+                    candidates.append(_SpanMatch(m.start(), m.end(), "EMAIL", raw))
 
-        # 8. Policy custom_regex (applied whenever specified in policy)
+            for m in PHONE_RE.finditer(text):
+                raw = m.group(0).strip()
+                if not is_allowlisted(m.start(), m.end(), raw):
+                    candidates.append(_SpanMatch(m.start(), m.end(), "PHONE", raw))
+
+        # 7. Policy custom_regex (applied whenever specified in strict & standard)
         if self.policy.custom_regex.strip():
             try:
                 custom_re = re.compile(self.policy.custom_regex)
