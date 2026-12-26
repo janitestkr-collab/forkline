@@ -109,6 +109,20 @@ async function main() {
   );
   console.log(`[verify] PASS SSE lifecycle (${eventTypes.length} events in exact contract order)`);
 
+  // 4b. Verify GET /api/runs/{id} SSOT fields (non-null exfil_probe, metered cost, no double run- prefix)
+  const runDetail = await fetchJson(`/api/runs/${runId}`);
+  assert(runDetail.status === 200, `GET /api/runs/${runId} status ${runDetail.status}`);
+  assert(runDetail.json.exfil_probe !== null && typeof runDetail.json.exfil_probe === "object", "exfil_probe is null");
+  assert(
+    typeof runDetail.json.fork_name === "string" && !runDetail.json.fork_name.includes("run-run-"),
+    `Malformed fork_name: ${runDetail.json.fork_name}`
+  );
+  assert(
+    typeof runDetail.json.estimated_cost_usd === "number" && runDetail.json.estimated_cost_usd > 0,
+    `Expected positive estimated_cost_usd, got ${runDetail.json.estimated_cost_usd}`
+  );
+  console.log(`[verify] PASS /api/runs/${runId} (exfil_probe populated, cost $${runDetail.json.estimated_cost_usd})`);
+
   // 5. Export CSV formula neutralization check
   const csvResp = await fetch(`${baseUrl}/api/runs/${runId}/export?format=csv&branch=a`);
   assert(csvResp.status === 200, `CSV export status ${csvResp.status}`);

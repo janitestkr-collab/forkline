@@ -7,19 +7,20 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
-from forkline_core.models import BranchKey, ExportFormat, RunCreateRequest, strip_pii_plaintext
+from forkline_core.models import (
+    BranchKey,
+    ExportFormat,
+    RunCreateRequest,
+    extract_client_ip,
+    strip_pii_plaintext,
+)
 from forkline_core.run_service import LeaseBusyError, RateLimitExceededError
 
 router = APIRouter(prefix="/api", tags=["runs"])
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    if request.client and request.client.host:
-        return request.client.host
-    return "127.0.0.1"
+    return extract_client_ip(request)
 
 
 @router.post("/runs", status_code=202)

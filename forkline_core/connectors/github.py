@@ -46,10 +46,13 @@ class GitHubConnector:
     async def get_readonly(self, path: str) -> dict[str, Any]:
         clean_path = self.validate_readonly_request("GET", path)
         if not self.settings.is_local_parity or self.gateway._transport is not None:
+            conn_id = await self.gateway.resolve_connection_id(
+                "github", self.settings.github_conn_id
+            )
             resp = await self.gateway.gateway_request(
                 "GET",
                 "github",
-                self.settings.github_conn_id,
+                conn_id,
                 clean_path,
                 headers={"Accept": "application/vnd.github+json"},
                 timeout_s=15.0,

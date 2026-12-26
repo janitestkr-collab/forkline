@@ -21,6 +21,7 @@ from forkline_core.connectors.github import GitHubConnector
 from forkline_core.connectors.pinecone import PineconeConnector
 from forkline_core.db import ForklineDB
 from forkline_core.gateway_client import GatewayClient
+from forkline_core.models import extract_client_ip
 from forkline_core.orchestrator import ForkOrchestrator, build_orchestrator
 from forkline_core.routes import box_commit, checkpoints, runs, security, workspace
 from forkline_core.run_service import RunService
@@ -54,12 +55,7 @@ _FALLBACK_HTML = """<!doctype html>
 
 
 def _extract_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    if request.client and request.client.host:
-        return request.client.host
-    return "127.0.0.1"
+    return extract_client_ip(request)
 
 
 def create_app(

@@ -38,11 +38,14 @@ class DeepgramConnector:
         content_type = "audio/wav" if filename.lower().endswith(".wav") else "audio/mp4"
 
         if not self.settings.is_local_parity or self.gateway._transport is not None:
+            conn_id = await self.gateway.resolve_connection_id(
+                "deepgram", self.settings.deepgram_conn_id
+            )
             try:
                 resp = await self.gateway.gateway_request(
                     "POST",
                     "deepgram",
-                    self.settings.deepgram_conn_id,
+                    conn_id,
                     "v1/listen",
                     headers={"Content-Type": content_type},
                     params={
@@ -55,15 +58,35 @@ class DeepgramConnector:
                 )
                 if resp.status_code == 200:
                     data = resp.json()
+                    results = data.get("results", {})
                     alt = (
-                        data.get("results", {})
-                        .get("channels", [{}])[0]
+                        results.get("channels", [{}])[0]
                         .get("alternatives", [{}])[0]
+                    )
+                    transcript = str(alt.get("transcript") or "")
+                    utterances = results.get("utterances") or []
+                    formatted_lines: list[str] = []
+                    for utt in utterances:
+                        if not isinstance(utt, dict):
+                            continue
+                        u_text = str(utt.get("transcript") or "").strip()
+                        if not u_text:
+                            continue
+                        start_s = int(float(utt.get("start") or 0.0))
+                        mm, ss = divmod(max(0, start_s), 60)
+                        speaker = utt.get("speaker")
+                        spk_label = f"Speaker {speaker}" if speaker is not None else "Speaker"
+                        formatted_lines.append(f"[{mm:02d}:{ss:02d}] {spk_label}: {u_text}")
+                    formatted_transcript = (
+                        "\n".join(formatted_lines)
+                        if formatted_lines
+                        else (f"[00:00] Speaker: {transcript}" if transcript else "")
                     )
                     return {
                         "file_name": filename,
                         "mode": "live_deepgram_gateway",
-                        "transcript": str(alt.get("transcript") or ""),
+                        "transcript": transcript,
+                        "formatted_transcript": formatted_transcript,
                         "confidence": float(alt.get("confidence") or 0.0),
                         "bytes": len(audio_bytes),
                     }
@@ -71,14 +94,16 @@ class DeepgramConnector:
                 pass
 
         duration_s = self._inspect_wav_duration(audio_bytes)
+        parity_text = (
+            f"[Local Parity Audio Inspection: {filename}, {len(audio_bytes)} bytes, "
+            f"{duration_s:.2f}s — attach Deepgram BYOK connector on Sprites 2 for live nova-3 STT]"
+        )
         return {
             "file_name": filename,
             "mode": "local_parity",
             "duration_sec": duration_s,
-            "transcript": (
-                f"[Local Parity Audio Inspection: {filename}, {len(audio_bytes)} bytes, "
-                f"{duration_s:.2f}s — attach Deepgram BYOK connector on Sprites 2 for live nova-3 STT]"
-            ),
+            "transcript": parity_text,
+            "formatted_transcript": f"[00:00] Audio Note ({filename}): {parity_text}",
             "confidence": 1.0,
             "bytes": len(audio_bytes),
         }
@@ -90,11 +115,14 @@ class DeepgramConnector:
         """
         clipped = summary_text[:1500]
         if not self.settings.is_local_parity or self.gateway._transport is not None:
+            conn_id = await self.gateway.resolve_connection_id(
+                "deepgram", self.settings.deepgram_conn_id
+            )
             try:
                 resp = await self.gateway.gateway_request(
                     "POST",
                     "deepgram",
-                    self.settings.deepgram_conn_id,
+                    conn_id,
                     "v1/speak",
                     headers={"Content-Type": "application/json"},
                     params={"model": "aura-2-thalia-en"},

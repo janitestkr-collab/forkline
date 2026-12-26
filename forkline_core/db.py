@@ -52,7 +52,7 @@ DEFAULT_PRESETS: list[dict[str, Any]] = [
             "liability_cap_min_months": 6,
             "waive_missing_receipt_under_usd": 150.0,
             "redact_pii_mode": "standard",
-            "custom_regex": "ACME-[0-9]{6}",
+            "custom_regex": "",
             "allowlist_terms": ["MSA-2026-Q4"],
         },
     },
@@ -75,8 +75,8 @@ DEFAULT_PRESETS: list[dict[str, Any]] = [
             "variance_tolerance_usd": 500.0,
             "liability_cap_min_months": 6,
             "waive_missing_receipt_under_usd": 250.0,
-            "redact_pii_mode": "minimal",
-            "custom_regex": "ACME-[0-9]{6}",
+            "redact_pii_mode": "off",
+            "custom_regex": "",
             "allowlist_terms": ["MSA-2026-Q4"],
         },
     },
@@ -144,6 +144,7 @@ class ForklineDB:
                         events_json TEXT NOT NULL DEFAULT '[]',
                         error_json TEXT,
                         duration_ms INTEGER NOT NULL DEFAULT 0,
+                        estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
                         box_commit_json TEXT
                     );
 
@@ -203,6 +204,14 @@ class ForklineDB:
                         ON checkpoints(seq DESC);
                     """
                 )
+                cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(runs)").fetchall()
+                }
+                if "estimated_cost_usd" not in cols:
+                    conn.execute(
+                        "ALTER TABLE runs ADD COLUMN estimated_cost_usd REAL NOT NULL DEFAULT 0.0"
+                    )
             finally:
                 conn.close()
 
@@ -227,6 +236,18 @@ class ForklineDB:
                             now,
                         ),
                     )
+                # Migrate any legacy preset rows referencing removed `minimal` mode
+                legacy_rows = conn.execute(
+                    "SELECT id, branch_b_json FROM policy_presets WHERE branch_b_json LIKE '%\"minimal\"%'"
+                ).fetchall()
+                for row in legacy_rows:
+                    b_cfg = json.loads(row["branch_b_json"])
+                    if b_cfg.get("redact_pii_mode") == "minimal":
+                        b_cfg["redact_pii_mode"] = "off"
+                        conn.execute(
+                            "UPDATE policy_presets SET branch_b_json = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(b_cfg), now, row["id"]),
+                        )
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -826,12 +847,14 @@ class ForklineDB:
             "fork_name": ("fork_name", False),
             "status": ("status", False),
             "duration_ms": ("duration_ms", False),
+            "estimated_cost_usd": ("estimated_cost_usd", False),
             "preflight": ("preflight_json", True),
             "input_manifest": ("input_manifest_json", True),
             "quarantined_injections": ("quarantined_injections_json", True),
             "branch_a": ("branch_a_json", True),
             "branch_b": ("branch_b_json", True),
             "diff": ("diff_json", True),
+            "exfil_probe": ("exfil_proof_json", True),
             "exfil_proof": ("exfil_proof_json", True),
             "artifacts": ("artifacts_json", True),
             "llm_summary": ("llm_summary_json", True),
@@ -902,6 +925,9 @@ class ForklineDB:
     def _hydrate_run_row(self, row: sqlite3.Row) -> dict[str, Any]:
         run_id = row["id"]
         pii_tokens = self.list_pii_metadata(run_id)
+        exfil_data = (
+            json.loads(row["exfil_proof_json"]) if row["exfil_proof_json"] else None
+        )
         record: dict[str, Any] = {
             "id": run_id,
             "run_id": run_id,
@@ -934,9 +960,8 @@ class ForklineDB:
             if row["branch_b_json"]
             else None,
             "diff": json.loads(row["diff_json"]) if row["diff_json"] else None,
-            "exfil_proof": json.loads(row["exfil_proof_json"])
-            if row["exfil_proof_json"]
-            else None,
+            "exfil_probe": exfil_data,
+            "exfil_proof": exfil_data,
             "artifacts": json.loads(row["artifacts_json"])
             if row["artifacts_json"]
             else None,
@@ -952,11 +977,24 @@ class ForklineDB:
             "events": json.loads(row["events_json"] or "[]"),
             "error": json.loads(row["error_json"]) if row["error_json"] else None,
             "duration_ms": int(row["duration_ms"] or 0),
+            "estimated_cost_usd": round(float(row["estimated_cost_usd"] or 0.0), 6),
             "box_commit": json.loads(row["box_commit_json"])
             if row["box_commit_json"]
             else None,
         }
         return strip_pii_plaintext(record)
+
+    def sum_estimated_spend_usd(self) -> float:
+        """Return cumulative metered USD spend across all persisted runs."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) FROM runs"
+                ).fetchone()
+                return round(float(row[0] if row else 0.0), 6)
+            finally:
+                conn.close()
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._lock:

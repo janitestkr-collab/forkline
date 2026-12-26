@@ -35,6 +35,18 @@ class PineconeConnector:
     def _tokenize(text: str) -> set[str]:
         return set(_TOKEN_RE.findall(text.lower()))
 
+    @staticmethod
+    def _flatten_metadata(metadata: dict[str, Any]) -> dict[str, str | int | float | bool]:
+        flat: dict[str, str | int | float | bool] = {}
+        for k, v in metadata.items():
+            if k in ("_id", "text"):
+                continue
+            if isinstance(v, (str, int, float, bool)):
+                flat[str(k)] = v
+            elif v is not None:
+                flat[str(k)] = json.dumps(v, ensure_ascii=False)[:512]
+        return flat
+
     async def query_prior_runs(
         self,
         *,
@@ -42,37 +54,65 @@ class PineconeConnector:
         scrubbed_text: str,
         top_k: int = 3,
     ) -> list[dict[str, Any]]:
-        """Query prior scrubbed run fingerprints for cross-run contradictions."""
+        """Query prior scrubbed run fingerprints via Pinecone `2026-10` integrated records search."""
         if not self.settings.is_local_parity or self.gateway._transport is not None:
             index = self.settings.pinecone_index_name
+            conn_id = await self.gateway.resolve_connection_id(
+                "pinecone", self.settings.pinecone_conn_id
+            )
             try:
                 resp = await self.gateway.gateway_request(
                     "POST",
                     "pinecone",
-                    self.settings.pinecone_conn_id,
-                    f"indexes/{index}/query",
-                    headers=self._headers(),
+                    conn_id,
+                    f"indexes/{index}/records/namespaces/default/search",
+                    headers={
+                        **self._headers(),
+                        "Content-Type": "application/json",
+                    },
                     json_body={
-                        "topK": top_k,
-                        "includeMetadata": True,
-                        "filter": {"run_id": {"$ne": run_id}},
-                        "inputs": {"text": scrubbed_text[:2000]},
+                        "query": {
+                            "inputs": {"text": scrubbed_text[:2000]},
+                            "top_k": top_k,
+                            "filter": {"run_id": {"$ne": run_id}},
+                        }
                     },
                     timeout_s=15.0,
                 )
                 if resp.status_code == 200:
-                    matches = resp.json().get("matches", [])
-                    return strip_pii_plaintext(
-                        [
-                            {
-                                "id": m.get("id"),
-                                "score": float(m.get("score", 0.0)),
-                                "metadata": m.get("metadata", {}),
-                                "source": "live_pinecone_gateway",
-                            }
-                            for m in matches
-                        ]
+                    payload = resp.json()
+                    hits = (
+                        payload.get("result", {}).get("hits")
+                        if isinstance(payload.get("result"), dict)
+                        else None
                     )
+                    if isinstance(hits, list):
+                        return strip_pii_plaintext(
+                            [
+                                {
+                                    "id": h.get("_id"),
+                                    "score": float(h.get("_score", 0.0)),
+                                    "metadata": h.get("fields", {}),
+                                    "source": "live_pinecone_gateway",
+                                }
+                                for h in hits
+                                if isinstance(h, dict)
+                            ]
+                        )
+                    matches = payload.get("matches", [])
+                    if isinstance(matches, list):
+                        return strip_pii_plaintext(
+                            [
+                                {
+                                    "id": m.get("id"),
+                                    "score": float(m.get("score", 0.0)),
+                                    "metadata": m.get("metadata", {}),
+                                    "source": "live_pinecone_gateway",
+                                }
+                                for m in matches
+                                if isinstance(m, dict)
+                            ]
+                        )
             except Exception:
                 pass
 
@@ -119,22 +159,26 @@ class PineconeConnector:
 
         if not self.settings.is_local_parity or self.gateway._transport is not None:
             index = self.settings.pinecone_index_name
+            conn_id = await self.gateway.resolve_connection_id(
+                "pinecone", self.settings.pinecone_conn_id
+            )
+            record = {
+                "_id": f"run-{run_id}",
+                "text": scrubbed_text[:2000],
+                **self._flatten_metadata(safe_meta),
+            }
+            ndjson_body = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
             try:
                 resp = await self.gateway.gateway_request(
                     "POST",
                     "pinecone",
-                    self.settings.pinecone_conn_id,
-                    f"indexes/{index}/vectors/upsert",
-                    headers=self._headers(),
-                    json_body={
-                        "vectors": [
-                            {
-                                "id": f"run-{run_id}",
-                                "values": [0.01] * 8,
-                                "metadata": safe_meta,
-                            }
-                        ]
+                    conn_id,
+                    f"indexes/{index}/records/namespaces/default/upsert",
+                    headers={
+                        **self._headers(),
+                        "Content-Type": "application/x-ndjson",
                     },
+                    content=ndjson_body,
                     timeout_s=15.0,
                 )
                 if resp.status_code in (200, 201):

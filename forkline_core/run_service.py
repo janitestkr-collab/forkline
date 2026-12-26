@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import stat
 import time
@@ -24,13 +25,29 @@ from forkline_core.gateway_client import GatewayClient
 from forkline_core.models import (
     CommitRequest,
     RunCreateRequest,
+    estimate_run_cost_usd,
     extract_and_strip_pii_entries,
+    format_fork_name,
     neutralize_csv_text,
     sanitize_filename,
     strip_pii_plaintext,
 )
 from forkline_core.orchestrator import ForkOrchestrator
 from forkline_core.sse import SSEHub
+
+_MODE_LABELS: dict[str, str] = {
+    "single": "Single Branch",
+    "ab_diff": "A/B Diff",
+    "exfil_probe": "Exfil Probe",
+}
+_STORAGE_LABELS: dict[str, str] = {
+    "local_box_parity": "Local Box Parity",
+    "live_box_gateway": "Live Box Gateway",
+}
+_GITHUB_REPO_RE = re.compile(
+    r"(?:github\.com/|repo:\s*)([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)",
+    re.IGNORECASE,
+)
 
 
 class LeaseBusyError(RuntimeError):
@@ -110,13 +127,29 @@ class RunService:
         self.background_tasks: set[asyncio.Task[Any]] = set()
 
     async def ensure_seeded_baseline(self) -> None:
-        """Seed one real deterministic baseline run + v12..v14 checkpoints on empty DB."""
+        """Seed distinct v13 prior run + v14 baseline run + v12..v14 checkpoints on empty DB."""
         if self.db.get_latest_run() is not None:
             self.checkpoints.ensure_seed_checkpoints(
                 baseline_run_id=self.db.get_latest_run()["id"]  # type: ignore[index]
             )
             return
 
+        # 1. Seed visibly distinct prior run for v13 rewind verification (Preset #2)
+        prior_preset = DEFAULT_PRESETS[1] if len(DEFAULT_PRESETS) > 1 else DEFAULT_PRESETS[0]
+        prior_req = RunCreateRequest.model_validate(
+            {
+                "mode": "ab_diff",
+                "box_folder_id": "folder-q4-vendor",
+                "file_ids": [],
+                "instruction": "Prior calibration: Zero-Trust Vendor Intake vs Fast-Track Ops.",
+                "policy_a": prior_preset["branch_a"],
+                "policy_b": prior_preset["branch_b"],
+                "use_connectors": {"gemini": False, "pinecone": False, "deepgram": False, "github": False},
+            }
+        )
+        prior_run_id = "run-baseline-v13"
+
+        # 2. Seed primary v14 baseline run (Preset #1: Strict Audit vs Standard)
         preset = DEFAULT_PRESETS[0]
         req = RunCreateRequest.model_validate(
             {
@@ -130,7 +163,30 @@ class RunService:
             }
         )
         run_id = "run-baseline-q4"
-        self.checkpoints.ensure_seed_checkpoints(baseline_run_id=run_id)
+
+        self.checkpoints.ensure_seed_checkpoints(
+            baseline_run_id=run_id, prev_run_id=prior_run_id
+        )
+
+        self.db.create_run(
+            run_id=prior_run_id,
+            mode=prior_req.mode,
+            box_folder_id=prior_req.box_folder_id,
+            file_ids=prior_req.file_ids,
+            instruction=prior_req.instruction,
+            orchestrator_tier=self.orchestrator.mode_name,
+            runtime_mode=self.settings.orchestrator_mode,
+            policy_a=prior_req.policy_a.model_dump(),
+            policy_b=prior_req.policy_b.model_dump() if prior_req.policy_b else None,
+            status="running",
+        )
+        await self._execute_run_pipeline(
+            run_id=prior_run_id,
+            req=prior_req,
+            skip_checkpoint_create=True,
+            preexisting_checkpoint_id="v13",
+        )
+
         self.db.create_run(
             run_id=run_id,
             mode=req.mode,
@@ -255,19 +311,37 @@ class RunService:
         stage_dir = self.settings.runs_tmp_dir / run_id / "inputs"
         artifacts_dir = self.settings.artifacts_dir / run_id
         artifacts_dir.mkdir(parents=True, exist_ok=True)
-        fork_name = f"forkline-run-{run_id[:8]}"
+        fork_name = format_fork_name(run_id)
 
         try:
-            # 1. checkpoint_created
+            # 1. checkpoint_created (snapshot prior active run so Rewind restores pre-run state)
             if skip_checkpoint_create and preexisting_checkpoint_id:
                 cp_id = preexisting_checkpoint_id
                 cp_ms = 12
             else:
+                active_cp = self.db.get_active_checkpoint()
+                prev_run_id: str | None = None
+                if active_cp:
+                    snap = active_cp.get("snapshot") or {}
+                    cand = active_cp.get("run_id") or snap.get("restored_run_id")
+                    if cand and cand != run_id:
+                        prev_run_id = str(cand)
+                if not prev_run_id:
+                    for prior in self.db.list_runs(limit=5):
+                        if prior["id"] != run_id and prior.get("status") != "error":
+                            prev_run_id = prior["id"]
+                            break
+
+                mode_label = _MODE_LABELS.get(req.mode, req.mode)
                 cp = await self.checkpoints.create_checkpoint(
-                    comment=f"Pre-run checkpoint for {run_id} ({req.mode})",
-                    run_id=run_id,
+                    comment=f"Pre-run snapshot · {mode_label}",
+                    run_id=prev_run_id or run_id,
                     fork_name=fork_name,
-                    snapshot={"restored_run_id": run_id},
+                    snapshot={
+                        "restored_run_id": prev_run_id or run_id,
+                        "prev_run_id": prev_run_id,
+                        "next_run_id": run_id,
+                    },
                 )
                 cp_id = cp["id"]
                 cp_ms = cp["duration_ms"]
@@ -288,8 +362,13 @@ class RunService:
             staged_files = await self.box.stage_folder_files(
                 req.box_folder_id, req.file_ids, stage_dir
             )
+            box_conn_id = (
+                await self.gateway.resolve_connection_id("box", self.settings.box_conn_id)
+                if not self.settings.is_local_parity
+                else self.settings.box_conn_id
+            )
             gateway_box_route = self.gateway.build_connector_url(
-                "box", self.settings.box_conn_id, "2.0/files"
+                "box", box_conn_id, "2.0/files"
             )
             self.sse.publish(
                 run_id,
@@ -297,16 +376,33 @@ class RunService:
                 {"files": staged_files, "gateway_route": gateway_box_route},
             )
 
-            # Optional Deepgram STT on audio files before darkroom lock
+            # Optional Deepgram STT on audio files BEFORE darkroom read-only lock,
+            # writing transcripts into stage_dir so darkroom evaluates spoken waivers!
             deepgram_transcripts: list[dict[str, Any]] = []
             if req.use_connectors.deepgram:
                 for fmeta in staged_files:
                     if fmeta.get("kind") == "audio":
                         audio_path = stage_dir / fmeta["name"]
                         if audio_path.exists():
-                            deepgram_transcripts.append(
-                                await self.deepgram.transcribe_file(audio_path)
-                            )
+                            tr = await self.deepgram.transcribe_file(audio_path)
+                            deepgram_transcripts.append(tr)
+                            tr_body = str(
+                                tr.get("formatted_transcript")
+                                or tr.get("transcript")
+                                or ""
+                            ).strip()
+                            if tr_body:
+                                tr_name = sanitize_filename(
+                                    f"{audio_path.stem}.transcript.md",
+                                    fallback="audio.transcript.md",
+                                )
+                                (stage_dir / tr_name).write_text(
+                                    f"# Deepgram STT Transcript — {fmeta['name']}\n\n{tr_body}\n",
+                                    encoding="utf-8",
+                                )
+
+            # Extract optional GitHub repo slug from instruction or staged Markdown docs
+            detected_repo_slug = self._detect_github_repo_slug(req.instruction, stage_dir)
 
             _set_readonly_permissions(stage_dir)
 
@@ -428,7 +524,7 @@ class RunService:
             github_checks: list[dict[str, Any]] = []
             if req.use_connectors.github:
                 github_checks = await self.github.cross_check_checklist(
-                    repo_slug="forkline/vendor-ops"
+                    repo_slug=detected_repo_slug
                 )
 
             llm_summary: dict[str, Any] | None = None
@@ -483,18 +579,20 @@ class RunService:
             )
 
             total_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            estimated_cost_usd = estimate_run_cost_usd(total_ms, mode=req.mode)
             artifacts = strip_pii_plaintext(runner_out.get("artifacts") or {})
             self.db.update_run(
                 run_id,
                 status="ready_to_commit",
                 duration_ms=total_ms,
+                estimated_cost_usd=estimated_cost_usd,
                 preflight=preflight,
                 input_manifest=runner_out.get("input_manifest") or staged_files,
                 quarantined_injections=quarantined,
                 branch_a=branch_a_scrubbed,
                 branch_b=branch_b_scrubbed,
                 diff=diff_obj,
-                exfil_proof=exfil_proof,
+                exfil_probe=exfil_proof,
                 artifacts=artifacts,
                 llm_summary=llm_summary,
                 pinecone_hits=pinecone_hits,
@@ -585,18 +683,165 @@ class RunService:
             return safe_csv, "text/csv; charset=utf-8", fname
 
         if fmt == "redacted_pdf":
-            redacted_list = artifacts.get("redacted_pdfs") or []
+            if branch_key == "b":
+                redacted_list = (
+                    artifacts.get("redacted_pdfs_b")
+                    or artifacts.get("redacted_pdfs")
+                    or []
+                )
+            else:
+                redacted_list = (
+                    artifacts.get("redacted_pdfs_a")
+                    or artifacts.get("redacted_pdfs")
+                    or []
+                )
+            art_root = art_dir.resolve()
             for entry in redacted_list:
                 rel = entry.get("rel_path") or entry.get("redacted_name")
-                if rel and (art_dir / rel).exists():
-                    pdf_bytes = (art_dir / rel).read_bytes()
+                if not rel:
+                    continue
+                candidate = (art_root / rel).resolve()
+                try:
+                    candidate.relative_to(art_root)
+                except ValueError:
+                    continue
+                if candidate.is_file():
+                    pdf_bytes = candidate.read_bytes()
                     fname = sanitize_filename(
-                        entry.get("redacted_name") or f"Redacted-{run_id}.pdf"
+                        entry.get("redacted_name")
+                        or f"Redacted-{run_id}-{branch_key}.pdf"
                     )
                     return pdf_bytes, "application/pdf", fname
-            raise FileNotFoundError(f"No redacted PDF artifact available for run '{run_id}'.")
+            raise FileNotFoundError(
+                f"No redacted PDF artifact available for run '{run_id}' (branch {branch_key})."
+            )
 
         raise ValueError(f"Unsupported export format: {fmt}")
+
+    @staticmethod
+    def _detect_github_repo_slug(instruction: str, stage_dir: Path) -> str:
+        match = _GITHUB_REPO_RE.search(instruction or "")
+        if match:
+            return match.group(1)
+        if stage_dir.exists():
+            for md_file in sorted(stage_dir.glob("*.md")):
+                try:
+                    text = md_file.read_text(encoding="utf-8", errors="ignore")[:8192]
+                except OSError:
+                    continue
+                m = _GITHUB_REPO_RE.search(text)
+                if m:
+                    return m.group(1)
+        return "forkline/vendor-ops"
+
+    async def run_automation_sweep(self, *, force: bool = False) -> dict[str, Any]:
+        """Loopback cron sweep: inspect primary Box inbox and trigger real darkroom run if changed."""
+        folders = await self.box.list_folders()
+        input_folders = [
+            f
+            for f in folders
+            if not str(f.get("path", "")).rstrip("/").lower().endswith("/outputs")
+            and f.get("id") != "folder-outputs"
+            and f.get("files")
+        ]
+        if not input_folders:
+            return {
+                "status": "noop_empty",
+                "files_scanned": 0,
+                "changed": False,
+            }
+
+        target = input_folders[0]
+        folder_id = str(target["id"])
+        files = list(target.get("files") or [])
+        current_sig = sorted(
+            (str(f.get("name", "")), str(f.get("sha256", "")), int(f.get("size_bytes", 0)))
+            for f in files
+        )
+
+        # Check latest non-error run for this folder
+        latest_matching = next(
+            (
+                r
+                for r in self.db.list_runs(limit=10)
+                if r.get("box_folder_id") == folder_id
+                and r.get("status") in ("ready_to_commit", "committed")
+            ),
+            None,
+        )
+        if latest_matching is not None and not force:
+            prev_sig = sorted(
+                (
+                    str(m.get("name", "")),
+                    str(m.get("sha256", "")),
+                    int(m.get("bytes", 0)),
+                )
+                for m in (latest_matching.get("input_manifest") or [])
+            )
+            if prev_sig == current_sig:
+                return {
+                    "status": "noop_unchanged",
+                    "folder_id": folder_id,
+                    "latest_run_id": latest_matching["id"],
+                    "files_scanned": len(files),
+                    "changed": False,
+                }
+
+        run_id = f"run-sweep-{uuid.uuid4().hex[:8]}"
+        acquired = self.db.acquire_lease(
+            "fork_lease",
+            run_id,
+            ttl_ms=self.settings.lease_ttl_ms,
+            max_lifetime_ms=self.settings.lease_max_lifetime_ms,
+        )
+        if not acquired:
+            raise LeaseBusyError(
+                "Active darkroom run holds fork_lease; scheduled sweep deferred."
+            )
+
+        preset = DEFAULT_PRESETS[0]
+        req = RunCreateRequest.model_validate(
+            {
+                "mode": "ab_diff",
+                "box_folder_id": folder_id,
+                "file_ids": [],
+                "instruction": f"Scheduled Box inbox sweep for {target.get('path', folder_id)}.",
+                "policy_a": preset["branch_a"],
+                "policy_b": preset["branch_b"],
+                "use_connectors": {
+                    "gemini": False,
+                    "pinecone": False,
+                    "deepgram": False,
+                    "github": False,
+                },
+            }
+        )
+        self.db.create_run(
+            run_id=run_id,
+            mode=req.mode,
+            box_folder_id=req.box_folder_id,
+            file_ids=req.file_ids,
+            instruction=req.instruction,
+            orchestrator_tier=self.orchestrator.mode_name,
+            runtime_mode=self.settings.orchestrator_mode,
+            policy_a=req.policy_a.model_dump(),
+            policy_b=req.policy_b.model_dump() if req.policy_b else None,
+            status="queued",
+        )
+        try:
+            await self._execute_run_pipeline(run_id=run_id, req=req)
+        finally:
+            self.db.release_lease("fork_lease", run_id)
+
+        finished = self.db.get_run(run_id)
+        return {
+            "status": "swept",
+            "run_id": run_id,
+            "run_status": finished["status"] if finished else "unknown",
+            "folder_id": folder_id,
+            "files_scanned": len(files),
+            "changed": True,
+        }
 
     async def commit_to_box(
         self,
@@ -609,9 +854,16 @@ class RunService:
             raise KeyError(f"Run '{run_id}' not found.")
 
         branch_key = "b" if req.branch == "b" and run.get("branch_b") is not None else "a"
-        target_folder = req.target_folder_id or "folder-outputs"
-        if self.settings.public_sandbox and self.settings.is_local_parity:
-            target_folder = "folder-outputs"
+        if self.settings.is_local_parity:
+            target_folder = (
+                "folder-outputs"
+                if self.settings.public_sandbox
+                else (req.target_folder_id or "folder-outputs")
+            )
+        else:
+            target_folder = await self.box.resolve_live_folder_id(
+                req.target_folder_id, purpose="outputs"
+            )
 
         box_files: list[dict[str, Any]] = []
         # 1. Dossier Markdown
@@ -688,8 +940,11 @@ class RunService:
             )
 
         # 5. Create post-commit checkpoint & run mechanical HTTP 403 DELETE guard proof
+        storage_label = _STORAGE_LABELS.get(
+            self.settings.storage_mode, self.settings.storage_mode
+        )
         cp = await self.checkpoints.create_checkpoint(
-            comment=f"Committed Branch {branch_key.upper()} ({run_id}) to Box ({self.settings.storage_mode})",
+            comment=f"Committed Branch {branch_key.upper()} to Box · {storage_label}",
             run_id=run_id,
             fork_name=run.get("fork_name"),
             snapshot={"restored_run_id": run_id},
