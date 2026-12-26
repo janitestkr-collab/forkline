@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -368,7 +369,7 @@ def _run_isolated_branch_subprocess(
             raise RuntimeError(f"Branch {branch_tag.upper()} worker failed: {err_msg}")
         return json.loads(result_file.read_text(encoding="utf-8"))
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        _rmtree_retry(work_dir)
 
 
 def _write_readonly_parsed_snapshot(
@@ -397,17 +398,64 @@ def _write_readonly_parsed_snapshot(
         pass
 
 
-def _unlink_readonly_file(path: Path) -> None:
-    if not path.exists():
+def _unlink_readonly_file(path: Path, attempts: int = 15, delay_s: float = 0.05) -> None:
+    for attempt in range(max(1, attempts)):
+        if not path.exists() and not path.is_symlink():
+            return
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        try:
+            path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except (PermissionError, OSError):
+            if attempt + 1 < attempts:
+                time.sleep(delay_s)
+
+
+def _rmtree_retry(path: Path, attempts: int = 15, delay_s: float = 0.05) -> None:
+    """Remove directory tree with read-only clearing and transient Windows lock retries."""
+    if not path.exists() and not path.is_symlink():
         return
-    try:
-        os.chmod(path, 0o666)
-    except OSError:
-        pass
-    try:
-        path.unlink()
-    except OSError:
-        pass
+
+    def _handle_remove_error(func: Any, target_path: str, exc: BaseException) -> None:
+        try:
+            os.chmod(target_path, stat.S_IRWXU)
+        except OSError:
+            pass
+        if func in (os.unlink, os.rmdir, os.remove):
+            try:
+                func(target_path)
+                return
+            except FileNotFoundError:
+                return
+        raise exc
+
+    def _handle_remove_error_legacy(func: Any, target_path: str, exc_info: Any) -> None:
+        exc = (
+            exc_info[1]
+            if isinstance(exc_info, tuple) and len(exc_info) > 1
+            else OSError(target_path)
+        )
+        _handle_remove_error(func, target_path, exc)
+
+    for attempt in range(max(1, attempts)):
+        if not path.exists() and not path.is_symlink():
+            return
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_handle_remove_error)
+            else:
+                shutil.rmtree(path, onerror=_handle_remove_error_legacy)
+            return
+        except FileNotFoundError:
+            return
+        except (PermissionError, OSError):
+            if attempt + 1 < attempts:
+                time.sleep(delay_s)
 
 
 ARTIFACT_BUNDLE_SUBDIRS = ("artifacts", "redacted", "redacted_b")
@@ -726,15 +774,38 @@ def run_darkroom(
                         except OSError:
                             pass
                 if spec.proc.poll() is None:
-                    try:
-                        spec.proc.terminate()
-                        spec.proc.wait(timeout=5)
-                    except (OSError, subprocess.TimeoutExpired):
+                    if os.name == "nt":
                         try:
-                            spec.proc.kill()
+                            subprocess.run(
+                                ["taskkill", "/PID", str(spec.proc.pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                check=False,
+                                timeout=10,
+                            )
+                        except (OSError, subprocess.SubprocessError):
+                            try:
+                                spec.proc.kill()
+                            except OSError:
+                                pass
+                        try:
                             spec.proc.wait(timeout=5)
                         except (OSError, subprocess.TimeoutExpired):
-                            pass
+                            try:
+                                spec.proc.kill()
+                                spec.proc.wait(timeout=5)
+                            except (OSError, subprocess.TimeoutExpired):
+                                pass
+                    else:
+                        try:
+                            spec.proc.terminate()
+                            spec.proc.wait(timeout=5)
+                        except (OSError, subprocess.TimeoutExpired):
+                            try:
+                                spec.proc.kill()
+                                spec.proc.wait(timeout=5)
+                            except (OSError, subprocess.TimeoutExpired):
+                                pass
             for fh in open_handles:
                 if not fh.closed:
                     try:
@@ -743,10 +814,10 @@ def run_darkroom(
                         pass
             if not parallel_ok:
                 for rdir_name in ("redacted", "redacted_b"):
-                    shutil.rmtree(out_resolved / rdir_name, ignore_errors=True)
+                    _rmtree_retry(out_resolved / rdir_name)
             _unlink_readonly_file(snapshot_path)
             for wdir in work_dirs:
-                shutil.rmtree(wdir, ignore_errors=True)
+                _rmtree_retry(wdir)
     else:
         manifest_before = build_input_manifest(inputs_resolved, box_id_map=box_id_map)
         try:
@@ -779,7 +850,7 @@ def run_darkroom(
                 quarantined_all.extend(res_b["quarantined_injections"])
         except Exception:
             for rdir_name in ("redacted", "redacted_b"):
-                shutil.rmtree(out_resolved / rdir_name, ignore_errors=True)
+                _rmtree_retry(out_resolved / rdir_name)
             raise
 
         exfil_probe = run_exfil_probe(local_parity=allow_local_parity)

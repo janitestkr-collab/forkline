@@ -804,3 +804,43 @@ def test_parallel_runner_guards_early_worker_exit_and_large_stderr_without_deadl
     assert not (out_noisy / "_work_a").exists()
     assert not (out_noisy / "_work_b").exists()
     assert not (out_noisy / "_parsed_snapshot.json").exists()
+
+
+def test_rmtree_retry_clears_readonly_and_recovers_from_transient_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-1 regression: _rmtree_retry clears read-only attributes and retries transient locks."""
+    # 1. Read-only nested file is removed cleanly without DeprecationWarning
+    ro_dir = tmp_path / "ro-tree"
+    ro_sub = ro_dir / "nested"
+    ro_sub.mkdir(parents=True)
+    ro_file = ro_sub / "locked.txt"
+    ro_file.write_text("readonly content", encoding="utf-8")
+    os.chmod(ro_file, 0o444)
+
+    runner_mod._rmtree_retry(ro_dir)
+    assert not ro_dir.exists()
+
+    # 2. Transient PermissionError retries until removal succeeds
+    flaky_dir = tmp_path / "flaky-tree"
+    flaky_dir.mkdir()
+    (flaky_dir / "stdout.log").write_text("log", encoding="utf-8")
+
+    real_rmtree = runner_mod.shutil.rmtree
+    call_count = 0
+
+    def _flaky_rmtree(target: object, *args: object, **kwargs: object) -> None:
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            raise PermissionError("transient handle lock")
+        real_rmtree(target, *args, **kwargs)
+
+    monkeypatch.setattr(runner_mod.shutil, "rmtree", _flaky_rmtree)
+    runner_mod._rmtree_retry(flaky_dir, attempts=5, delay_s=0.001)
+    assert call_count == 3
+    assert not flaky_dir.exists()
+
+    # 3. Missing path is a clean no-op
+    runner_mod._rmtree_retry(tmp_path / "nonexistent-dir")

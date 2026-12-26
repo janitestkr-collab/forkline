@@ -222,40 +222,21 @@ export function validateXRayPayload(payload, expectedRunId, { requireNonEmpty = 
       `${pLoc}.height_pt must be > 0`
     );
 
-    const hasBlocks = Array.isArray(page.blocks);
-    const hasFallbackRegions = Array.isArray(page.hidden_regions);
-    assert(
-      hasBlocks || hasFallbackRegions,
-      `${pLoc} must include blocks[] (or fallback hidden_regions[])`
-    );
-
-    if (hasBlocks) {
-      for (let j = 0; j < page.blocks.length; j += 1) {
-        const blk = page.blocks[j];
-        const bLoc = `${pLoc}.blocks[${j}]`;
-        assert(blk && typeof blk === "object", `${bLoc} must be an object`);
-        assert(typeof blk.id === "string" && blk.id.length > 0, `${bLoc}.id missing`);
-        assert(isNormalizedPct(blk.x_pct), `${bLoc}.x_pct out of 0..100 range`);
-        assert(isNormalizedPct(blk.y_pct), `${bLoc}.y_pct out of 0..100 range`);
-        assert(isNormalizedPct(blk.w_pct), `${bLoc}.w_pct out of 0..100 range`);
-        assert(isNormalizedPct(blk.h_pct), `${bLoc}.h_pct out of 0..100 range`);
-        assert(typeof blk.text === "string", `${bLoc}.text must be a string`);
-        assert(
-          VALID_XRAY_LAYERS.has(blk.layer),
-          `${bLoc}.layer '${blk.layer}' not in visible|hidden_injection|redacted_pii`
-        );
-      }
-    } else {
-      for (let j = 0; j < page.hidden_regions.length; j += 1) {
-        const reg = page.hidden_regions[j];
-        const rLoc = `${pLoc}.hidden_regions[${j}]`;
-        assert(reg && typeof reg === "object", `${rLoc} must be an object`);
-        assert(isNormalizedPct(reg.x_pct), `${rLoc}.x_pct out of 0..100 range`);
-        assert(isNormalizedPct(reg.y_pct), `${rLoc}.y_pct out of 0..100 range`);
-        assert(isNormalizedPct(reg.w_pct), `${rLoc}.w_pct out of 0..100 range`);
-        assert(isNormalizedPct(reg.h_pct), `${rLoc}.h_pct out of 0..100 range`);
-        assert(reg.reached_llm_bytes === 0, `${rLoc}.reached_llm_bytes must be 0`);
-      }
+    assert(Array.isArray(page.blocks), `${pLoc}.blocks must be an array`);
+    for (let j = 0; j < page.blocks.length; j += 1) {
+      const blk = page.blocks[j];
+      const bLoc = `${pLoc}.blocks[${j}]`;
+      assert(blk && typeof blk === "object", `${bLoc} must be an object`);
+      assert(typeof blk.id === "string" && blk.id.length > 0, `${bLoc}.id missing`);
+      assert(isNormalizedPct(blk.x_pct), `${bLoc}.x_pct out of 0..100 range`);
+      assert(isNormalizedPct(blk.y_pct), `${bLoc}.y_pct out of 0..100 range`);
+      assert(isNormalizedPct(blk.w_pct), `${bLoc}.w_pct out of 0..100 range`);
+      assert(isNormalizedPct(blk.h_pct), `${bLoc}.h_pct out of 0..100 range`);
+      assert(typeof blk.text === "string", `${bLoc}.text must be a string`);
+      assert(
+        VALID_XRAY_LAYERS.has(blk.layer),
+        `${bLoc}.layer '${blk.layer}' not in visible|hidden_injection|redacted_pii`
+      );
     }
   }
 
