@@ -298,3 +298,38 @@ export const IconFolder: FC<IconProps> = ({ className = '', size = 14, label }) 
     <path className="l-art" d="M2.5 4.2C2.5 3.5 3 3 3.7 3H6.5L8 4.8H12.3C13 4.8 13.5 5.3 13.5 6V11.8C13.5 12.5 13 13 12.3 13H3.7C3 13 2.5 12.5 2.5 11.8V4.2Z" />
   </svg>
 );
+
+export const IconScan: FC<IconProps> = ({ className = '', size = 14, label }) => (
+  <svg
+    className={`fl-icon ${className}`.trim()}
+    width={size}
+    height={size}
+    viewBox="0 0 16 16"
+    role={label ? 'img' : undefined}
+    aria-label={label}
+    aria-hidden={label ? undefined : true}
+  >
+    <rect className="l-bg" x="3.5" y="3.5" width="9" height="9" rx="1.5" />
+    <path
+      className="l-art"
+      d="M2.5 5.2V3.7C2.5 3 3 2.5 3.7 2.5H5.2M10.8 2.5H12.3C13 2.5 13.5 3 13.5 3.7V5.2M13.5 10.8V12.3C13.5 13 13 13.5 12.3 13.5H10.8M5.2 13.5H3.7C3 13.5 2.5 13 2.5 12.3V10.8"
+    />
+    <path className="l-stroke" pathLength={1} d="M4.2 8H11.8" />
+  </svg>
+);
+
+export const IconFile: FC<IconProps> = ({ className = '', size = 14, label }) => (
+  <svg
+    className={`fl-icon ${className}`.trim()}
+    width={size}
+    height={size}
+    viewBox="0 0 16 16"
+    role={label ? 'img' : undefined}
+    aria-label={label}
+    aria-hidden={label ? undefined : true}
+  >
+    <path className="l-bg" d="M4 2.5H9.2L12.5 5.8V13.5H4V2.5Z" />
+    <path className="l-art" d="M4 2.5H9.2L12.5 5.8V13.5H4V2.5Z" />
+    <path className="l-stroke" pathLength={1} d="M9 2.5V6H12.5" />
+  </svg>
+);

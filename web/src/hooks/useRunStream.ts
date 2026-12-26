@@ -19,6 +19,7 @@ export interface RunStreamState {
   stopStream: () => void;
   resetSteps: () => void;
   prependStep: (entry: StreamStepEntry) => void;
+  replaceSteps: (entries: StreamStepEntry[]) => void;
 }
 
 const KNOWN_EVENTS = new Set<StreamEventType>([
@@ -193,6 +194,12 @@ export function useRunStream(callbacks: RunStreamCallbacks = {}): RunStreamState
     setSteps((prev) => [entry, ...prev]);
   }, []);
 
+  const replaceSteps = useCallback((entries: StreamStepEntry[]) => {
+    seenKeysRef.current.clear();
+    setSteps(entries);
+    setErrorMessage(null);
+  }, []);
+
   const startStream = useCallback(
     (streamUrl: string) => {
       stopStream();
@@ -352,5 +359,6 @@ export function useRunStream(callbacks: RunStreamCallbacks = {}): RunStreamState
     stopStream,
     resetSteps,
     prependStep,
+    replaceSteps,
   };
 }

@@ -35,6 +35,20 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
   const prevStepCountRef = useRef<number>(streamSteps.length);
   const prevFirstStepIdRef = useRef<string | null>(streamSteps[0]?.id ?? null);
 
+  // Auto-open Fork stream whenever a live run starts so SSE events stream visibly
+  useEffect(() => {
+    if (isRunning) {
+      setStreamOpen(true);
+    }
+  }, [isRunning]);
+
+  // Collapse stream cleanly when Rewind replaces history with a single rewind step
+  useEffect(() => {
+    if (!isRunning && streamSteps.length === 1 && streamSteps[0]?.type === 'checkpoint_rewound') {
+      setStreamOpen(false);
+    }
+  }, [isRunning, streamSteps]);
+
   useEffect(() => {
     const prevCount = prevStepCountRef.current;
     const prevFirstId = prevFirstStepIdRef.current;
@@ -98,6 +112,7 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
   const policyBName = activeRun?.policy_b?.name ?? 'Standard';
   const egressLabel = activeRun?.preflight.egress_policy ?? 'DENY *';
   const connectorsVisible = activeRun?.preflight.connectors_visible ?? 0;
+  const showPostureFooter = !streamOpen || streamSteps.length === 0;
 
   return (
     <aside
@@ -160,11 +175,6 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
                     <div className="spine-row-left">
                       <span className="mono-id">{cp.id}</span>
                       {cp.active ? <span className="chip chip--success">Active</span> : null}
-                      {!cp.active && cleanComment ? (
-                        <span className="spine-comment" title={cleanComment}>
-                          {cleanComment}
-                        </span>
-                      ) : null}
                     </div>
 
                     {!cp.active ? (
@@ -182,24 +192,34 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
                     ) : null}
                   </div>
 
+                  {!cp.active && cleanComment ? (
+                    <p className="spine-comment-line" title={cleanComment}>
+                      {cleanComment}
+                    </p>
+                  ) : null}
+
                   {cp.active ? (
                     <ul className="spine-branches" aria-label="Ephemeral fork branches">
                       <li className="spine-branch-item">
-                        <span className="spine-branch-name mono-id">fork-a</span>
+                        <div className="spine-branch-head">
+                          <span className="spine-branch-name mono-id">fork-a</span>
+                          <span className="chip chip--success spine-branch-pill mono-code">
+                            {egressLabel}, labels:{connectorsVisible === 0 ? '[]' : `[${connectorsVisible}]`}
+                          </span>
+                        </div>
                         <span className="spine-branch-policy" title={policyAName}>
                           {policyAName}
-                        </span>
-                        <span className="chip chip--success spine-branch-pill mono-code">
-                          {egressLabel}, labels:{connectorsVisible === 0 ? '[]' : `[${connectorsVisible}]`}
                         </span>
                       </li>
                       {mode !== 'single' ? (
                         <li className="spine-branch-item" data-testid="spine-branch-b">
-                          <span className="spine-branch-name mono-id">fork-b</span>
+                          <div className="spine-branch-head">
+                            <span className="spine-branch-name mono-id">fork-b</span>
+                            <span className="chip spine-branch-pill">isolated · Branch B</span>
+                          </div>
                           <span className="spine-branch-policy" title={policyBName}>
                             {policyBName}
                           </span>
-                          <span className="chip spine-branch-pill">isolated · Branch B</span>
                         </li>
                       ) : null}
                     </ul>
@@ -311,6 +331,23 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
                   New {unreadCount}
                 </button>
               ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {showPostureFooter ? (
+          <div className="chamber-posture" data-testid="chamber-posture-footer">
+            <div className="chamber-posture-row">
+              <span className="section-meta">Template</span>
+              <span className="mono-id">darkroom-base@v1</span>
+            </div>
+            <div className="chamber-posture-row">
+              <span className="section-meta">Egress</span>
+              <span className="mono-code">{egressLabel}</span>
+            </div>
+            <div className="chamber-posture-row">
+              <span className="section-meta">Disk</span>
+              <span className="mono-code">--ephemeral-disk</span>
             </div>
           </div>
         ) : null}

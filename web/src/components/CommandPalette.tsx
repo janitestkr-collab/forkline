@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState, type FC, type KeyboardEvent } from 'react';
 import { useOverlayFocus } from '../hooks/useOverlayFocus';
 import { IconClose, IconSearch } from './Icons';
+import '../styles/overlays.css';
 
 export interface PaletteCommand {
   id: string;
@@ -140,3 +141,5 @@ export const CommandPalette: FC<CommandPaletteProps> = ({
     </div>
   );
 };
+
+export default CommandPalette;

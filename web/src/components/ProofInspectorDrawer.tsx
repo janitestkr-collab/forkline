@@ -4,6 +4,7 @@ import { useOverlayFocus } from '../hooks/useOverlayFocus';
 import { formatTimestampShort } from '../lib/format';
 import type { TransientTimerHub } from '../lib/motion';
 import { IconCheck, IconClose, IconCopy, IconShield } from './Icons';
+import '../styles/overlays.css';
 
 interface ProofInspectorDrawerProps {
   isOpen: boolean;
@@ -148,3 +149,5 @@ export const ProofInspectorDrawer: FC<ProofInspectorDrawerProps> = ({
     </div>
   );
 };
+
+export default ProofInspectorDrawer;

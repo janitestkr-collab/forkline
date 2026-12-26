@@ -272,7 +272,7 @@ function recordGate(id, name, violations) {
   recordGate('G10', 'Zero forbidden internal refs, paths, secrets, raw currency, or plaintext PII', violations);
 }
 
-// Gate 11: Self-hosted fonts & built raw bundle size limits (index-*.js <= 195 kB, index-*.css <= 48 kB)
+// Gate 11: Self-hosted fonts & built raw bundle size limits (index-*.js <= 140 kB, index-*.css <= 38 kB)
 {
   const violations = [];
   const requiredFonts = [
@@ -299,20 +299,20 @@ function recordGate(id, name, violations) {
       violations.push('Missing dist/assets/index-*.js build artifact');
     } else {
       const jsBytes = statSync(join(DIST_ASSETS, indexJs)).size;
-      if (jsBytes > 195 * 1024) {
-        violations.push(`${indexJs} is ${(jsBytes / 1024).toFixed(2)} kB (> 195 kB limit)`);
+      if (jsBytes > 140 * 1024) {
+        violations.push(`${indexJs} is ${(jsBytes / 1024).toFixed(2)} kB (> 140 kB limit)`);
       }
     }
     if (!indexCss) {
       violations.push('Missing dist/assets/index-*.css build artifact');
     } else {
       const cssBytes = statSync(join(DIST_ASSETS, indexCss)).size;
-      if (cssBytes > 48 * 1024) {
-        violations.push(`${indexCss} is ${(cssBytes / 1024).toFixed(2)} kB (> 48 kB limit)`);
+      if (cssBytes > 38 * 1024) {
+        violations.push(`${indexCss} is ${(cssBytes / 1024).toFixed(2)} kB (> 38 kB limit)`);
       }
     }
   }
-  recordGate('G11', 'Self-hosted fonts & bundle size caps (JS <= 195 kB, CSS <= 48 kB)', violations);
+  recordGate('G11', 'Self-hosted fonts & bundle size caps (JS <= 140 kB, CSS <= 38 kB)', violations);
 }
 
 const passedCount = gates.filter((g) => g.passed).length;
