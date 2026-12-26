@@ -631,12 +631,67 @@ class RunService:
             _restore_writable_permissions(stage_dir)
             shutil.rmtree(self.settings.runs_tmp_dir / run_id, ignore_errors=True)
 
+    def _resolve_redacted_pdf_entries(
+        self,
+        run_id: str,
+        artifacts: dict[str, Any],
+        branch_key: str,
+        *,
+        source: str | None = None,
+    ) -> list[tuple[dict[str, Any], Path]]:
+        """Return branch-matching redacted PDFs on disk sorted by (-tokens_replaced, source_name)."""
+        if branch_key == "b":
+            raw_list = (
+                artifacts.get("redacted_pdfs_b")
+                or artifacts.get("redacted_pdfs")
+                or []
+            )
+        else:
+            raw_list = (
+                artifacts.get("redacted_pdfs_a")
+                or artifacts.get("redacted_pdfs")
+                or []
+            )
+
+        sorted_entries = sorted(
+            (e for e in raw_list if isinstance(e, dict)),
+            key=lambda entry: (
+                -int(entry.get("tokens_replaced") or 0),
+                str(entry.get("source_name") or ""),
+            ),
+        )
+
+        wanted = (source or "").strip().lower()
+        if wanted:
+            sorted_entries = [
+                entry
+                for entry in sorted_entries
+                if str(entry.get("source_name") or "").strip().lower() == wanted
+                or str(entry.get("redacted_name") or "").strip().lower() == wanted
+            ]
+
+        art_root = (self.settings.artifacts_dir / run_id).resolve()
+        resolved: list[tuple[dict[str, Any], Path]] = []
+        for entry in sorted_entries:
+            rel = entry.get("rel_path") or entry.get("redacted_name")
+            if not rel:
+                continue
+            candidate = (art_root / rel).resolve()
+            try:
+                candidate.relative_to(art_root)
+            except ValueError:
+                continue
+            if candidate.is_file():
+                resolved.append((entry, candidate))
+        return resolved
+
     def build_export_payload(
         self,
         run_id: str,
         *,
         fmt: str,
         branch: str = "a",
+        source: str | None = None,
     ) -> tuple[bytes, str, str]:
         """Return `(content_bytes, media_type, sanitized_filename)` for export download."""
         run = self.db.get_run(run_id)
@@ -683,35 +738,21 @@ class RunService:
             return safe_csv, "text/csv; charset=utf-8", fname
 
         if fmt == "redacted_pdf":
-            if branch_key == "b":
-                redacted_list = (
-                    artifacts.get("redacted_pdfs_b")
-                    or artifacts.get("redacted_pdfs")
-                    or []
+            resolved = self._resolve_redacted_pdf_entries(
+                run_id, artifacts, branch_key, source=source
+            )
+            if resolved:
+                entry, candidate = resolved[0]
+                pdf_bytes = candidate.read_bytes()
+                fname = sanitize_filename(
+                    entry.get("redacted_name")
+                    or f"Redacted-{run_id}-{branch_key}.pdf"
                 )
-            else:
-                redacted_list = (
-                    artifacts.get("redacted_pdfs_a")
-                    or artifacts.get("redacted_pdfs")
-                    or []
+                return pdf_bytes, "application/pdf", fname
+            if source and source.strip():
+                raise FileNotFoundError(
+                    f"No redacted PDF artifact matching source '{source.strip()}' for run '{run_id}' (branch {branch_key})."
                 )
-            art_root = art_dir.resolve()
-            for entry in redacted_list:
-                rel = entry.get("rel_path") or entry.get("redacted_name")
-                if not rel:
-                    continue
-                candidate = (art_root / rel).resolve()
-                try:
-                    candidate.relative_to(art_root)
-                except ValueError:
-                    continue
-                if candidate.is_file():
-                    pdf_bytes = candidate.read_bytes()
-                    fname = sanitize_filename(
-                        entry.get("redacted_name")
-                        or f"Redacted-{run_id}-{branch_key}.pdf"
-                    )
-                    return pdf_bytes, "application/pdf", fname
             raise FileNotFoundError(
                 f"No redacted PDF artifact available for run '{run_id}' (branch {branch_key})."
             )
@@ -898,13 +939,20 @@ class RunService:
             }
         )
 
-        # 3. Physically Redacted PDF (if available)
-        try:
-            pdf_bytes, _mt, _fn = self.build_export_payload(
-                run_id, fmt="redacted_pdf", branch=branch_key
+        # 3. Physically Redacted PDFs (all branch-matching PDFs, highest tokens_replaced first)
+        seen_pdf_names: set[str] = set()
+        for entry, candidate in self._resolve_redacted_pdf_entries(
+            run_id, run.get("artifacts") or {}, branch_key
+        ):
+            upload_name = sanitize_filename(
+                entry.get("redacted_name")
+                or f"Redacted-Source-{branch_key.upper()}.pdf"
             )
+            if upload_name in seen_pdf_names:
+                continue
+            seen_pdf_names.add(upload_name)
             pdf_res = await self.box.upload_file(
-                target_folder, f"Redacted-Source-{branch_key.upper()}.pdf", pdf_bytes
+                target_folder, upload_name, candidate.read_bytes()
             )
             box_files.append(
                 {
@@ -916,8 +964,6 @@ class RunService:
                     "sha256": pdf_res["sha256"],
                 }
             )
-        except FileNotFoundError:
-            pass
 
         # 4. Optional spoken executive brief via Deepgram HTTP /v1/speak
         if req.include_audio_brief:

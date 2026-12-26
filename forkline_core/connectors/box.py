@@ -34,6 +34,9 @@ OUTPUTS_FOLDER_NAME = "Outputs"
 _CANONICAL_FIXTURES_DIR = (
     Path(__file__).resolve().parent.parent.parent / "fixtures" / "q4-vendor-pack"
 )
+_CANONICAL_SAAS_FIXTURES_DIR = (
+    Path(__file__).resolve().parent.parent.parent / "fixtures" / "q4-saas-renewal-pack"
+)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -313,26 +316,33 @@ def _build_saas_renewal_call_md_bytes() -> bytes:
     ).encode("utf-8")
 
 
-def _build_saas_renewal_seed_specs() -> list[tuple[str, str, bytes, str]]:
+def _load_canonical_saas_seed_specs() -> list[tuple[str, str, bytes, str]]:
+    """Seed Q4-SaaS-Renewal-Pack from canonical `fixtures/q4-saas-renewal-pack/` with safe built-in fallback."""
+    fdir = _CANONICAL_SAAS_FIXTURES_DIR
+    order_path = fdir / "SaaS-Renewal-Order.pdf"
+    csv_path = fdir / "SaaS-Invoices.csv"
+    notes_path = fdir / "Renewal-Review-Notes.md"
+
+    order_bytes = (
+        order_path.read_bytes()
+        if order_path.is_file()
+        else _build_saas_renewal_msa_pdf_bytes()
+    )
+    csv_bytes = (
+        csv_path.read_bytes()
+        if csv_path.is_file()
+        else _build_saas_renewal_invoices_csv_bytes()
+    )
+    notes_bytes = (
+        notes_path.read_bytes()
+        if notes_path.is_file()
+        else _build_saas_renewal_call_md_bytes()
+    )
+
     return [
-        (
-            "box-file-saas-01",
-            "Q4-SaaS-Renewal-MSA.pdf",
-            _build_saas_renewal_msa_pdf_bytes(),
-            "clean",
-        ),
-        (
-            "box-file-saas-02",
-            "Q4-SaaS-Renewal-Invoices.csv",
-            _build_saas_renewal_invoices_csv_bytes(),
-            "clean",
-        ),
-        (
-            "box-file-saas-03",
-            "Q4-SaaS-Renewal-Call.md",
-            _build_saas_renewal_call_md_bytes(),
-            "clean",
-        ),
+        ("box-file-saas-01", "SaaS-Renewal-Order.pdf", order_bytes, "clean"),
+        ("box-file-saas-02", "SaaS-Invoices.csv", csv_bytes, "clean"),
+        ("box-file-saas-03", "Renewal-Review-Notes.md", notes_bytes, "clean"),
     ]
 
 
@@ -400,7 +410,7 @@ class BoxConnector:
                     folders = existing.get("folders") or {}
                     if "folder-q4-saas-renewal" not in folders:
                         saas_files = self._write_seed_folder(
-                            "folder-q4-saas-renewal", _build_saas_renewal_seed_specs()
+                            "folder-q4-saas-renewal", _load_canonical_saas_seed_specs()
                         )
                         folders["folder-q4-saas-renewal"] = {
                             "id": "folder-q4-saas-renewal",
@@ -417,7 +427,7 @@ class BoxConnector:
                 "folder-q4-vendor", _load_canonical_q4_seed_specs()
             )
             saas_files = self._write_seed_folder(
-                "folder-q4-saas-renewal", _build_saas_renewal_seed_specs()
+                "folder-q4-saas-renewal", _load_canonical_saas_seed_specs()
             )
             (self.root_dir / "folder-outputs").mkdir(parents=True, exist_ok=True)
 

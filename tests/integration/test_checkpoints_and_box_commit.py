@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import io
+
 import httpx
 import pytest
+from pypdf import PdfReader
 
 
 @pytest.mark.asyncio
@@ -12,7 +15,7 @@ async def test_box_commit_versioned_receipts_and_403_delete_proof(
 ) -> None:
     run_id = (await client.get("/api/bootstrap")).json()["latest_run"]["id"]
 
-    # First commit with audio brief included
+    # First commit with audio brief included uploads md + csv + ALL redacted PDFs + audio brief
     resp1 = await client.post(
         f"/api/runs/{run_id}/commit",
         json={"branch": "a", "include_audio_brief": True},
@@ -21,11 +24,34 @@ async def test_box_commit_versioned_receipts_and_403_delete_proof(
     data1 = resp1.json()
     assert data1["storage_mode"] == "local_box_parity"
     assert data1["checkpoint_id"].startswith("v")
-    assert len(data1["box_files"]) == 4  # md + csv + redacted_pdf + audio brief
+    committed_names = [bf["name"] for bf in data1["box_files"]]
+    assert len(data1["box_files"]) == 5  # md + csv + 2 redacted PDFs + audio brief
+    assert "Redacted-Q4-MSA-Contract.pdf" in committed_names
+    assert "Redacted-Hostile-Invoice-Probe.pdf" in committed_names
+    assert committed_names.index("Redacted-Q4-MSA-Contract.pdf") < committed_names.index(
+        "Redacted-Hostile-Invoice-Probe.pdf"
+    )
     for bf in data1["box_files"]:
         assert bf["http_status"] == 201
         assert bf["version_id"] == "v1"
         assert len(bf["sha256"]) == 64
+
+    # Verify committed Redacted-Q4-MSA-Contract.pdf on parity disk contains [PII:] tokens & zero raw PII
+    outputs_dir = client.app.state.settings.local_box_dir / "folder-outputs"  # type: ignore[attr-defined]
+    committed_msa_bytes = (outputs_dir / "Redacted-Q4-MSA-Contract.pdf").read_bytes()
+    committed_msa_text = "\n".join(
+        page.extract_text() or ""
+        for page in PdfReader(io.BytesIO(committed_msa_bytes)).pages
+    )
+    assert "[PII:" in committed_msa_text
+    assert "DE89 3704 0044 0532 0130 00" not in committed_msa_text
+    assert "123-45-6789" not in committed_msa_text
+    assert "4532-0151-1283-0366" not in committed_msa_text
+    msa_sha_a = next(
+        bf["sha256"]
+        for bf in data1["box_files"]
+        if bf["name"] == "Redacted-Q4-MSA-Contract.pdf"
+    )
 
     del_check = data1["non_destructive_delete_check"]
     assert del_check["gateway_status"] == 403
@@ -41,7 +67,22 @@ async def test_box_commit_versioned_receipts_and_403_delete_proof(
     )
     assert resp2.status_code == 201
     data2 = resp2.json()
+    assert len(data2["box_files"]) == 4  # md + csv + 2 redacted PDFs
+    assert any(bf["name"] == "Redacted-Q4-MSA-Contract.pdf" for bf in data2["box_files"])
     assert all(bf["version_id"] == "v2" for bf in data2["box_files"])
+
+    # Branch B commit uploads Branch B's distinct Redacted-Q4-MSA-Contract.pdf as v3
+    resp_b = await client.post(
+        f"/api/runs/{run_id}/commit",
+        json={"branch": "b", "include_audio_brief": False},
+    )
+    assert resp_b.status_code == 201
+    data_b = resp_b.json()
+    msa_entry_b = next(
+        bf for bf in data_b["box_files"] if bf["name"] == "Redacted-Q4-MSA-Contract.pdf"
+    )
+    assert msa_entry_b["version_id"] == "v3"
+    assert msa_entry_b["sha256"] != msa_sha_a
 
     # Checkpoint comments are humanized (no internal snake_case leaks)
     cps = (await client.get("/api/bootstrap")).json()["checkpoints"]
