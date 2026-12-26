@@ -13,16 +13,16 @@ from forkline_core.connectors.gemini import GeminiConnector
 from forkline_core.db import ForklineDB
 from forkline_core.gateway_client import GatewayClient
 from forkline_core.main import create_app
-from tests.integration.conftest import asgi_client
+from tests.integration.conftest import AsgiAppClient, asgi_client
 
 
 @pytest.mark.asyncio
 async def test_pii_vault_isolation_across_db_http_sse_and_llm(
-    client: httpx.AsyncClient,
+    client: AsgiAppClient,
 ) -> None:
     bootstrap = (await client.get("/api/bootstrap")).json()
     run_id = bootstrap["latest_run"]["id"]
-    db: ForklineDB = client.app.state.db  # type: ignore[attr-defined]
+    db: ForklineDB = client.app.state.db
 
     # 1. Confirm SQLite WAL mode is enabled and `plaintext_local` IS stored strictly in `pii_vault`
     assert db.get_journal_mode() == "wal"
@@ -510,16 +510,16 @@ async def test_live_public_sandbox_box_folder_containment_and_commit_routing(
 
 @pytest.mark.asyncio
 async def test_export_artifact_path_traversal_and_symlink_blocked(
-    client: httpx.AsyncClient,
+    client: AsgiAppClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """G3-P1-1 / SEC-P1-1: Darkroom artifact paths cannot escape artifacts_dir or follow symlinks."""
     from forkline_core.run_service import _resolve_safe_artifact_path
 
     run_id = (await client.get("/api/bootstrap")).json()["latest_run"]["id"]
-    db: ForklineDB = client.app.state.db  # type: ignore[attr-defined]
-    run_svc = client.app.state.run_service  # type: ignore[attr-defined]
-    art_dir = client.app.state.settings.artifacts_dir / run_id  # type: ignore[attr-defined]
+    db: ForklineDB = client.app.state.db
+    run_svc = client.app.state.run_service
+    art_dir = client.app.state.settings.artifacts_dir / run_id
 
     # Store distinctive sentinel plaintext in pii_vault
     db.store_pii_vault_entries(

@@ -1322,15 +1322,16 @@ class BoxConnector:
             if found_entry:
                 break
 
+        if found_entry is None:
+            raise ValueError(
+                f"Box file_id '{target_id}' not found in local sandbox."
+            )
+
         source_intact = False
-        if found_entry is not None:
-            disk_path = self.root_dir / found_entry["rel_path"]
-            if disk_path.exists():
-                current_sha = _sha256_bytes(disk_path.read_bytes())
-                source_intact = current_sha == found_entry["sha256"]
-        else:
-            # If caller passed an ID from another folder or synthetic probe, verify sandbox intact
-            source_intact = True
+        disk_path = self.root_dir / found_entry["rel_path"]
+        if disk_path.exists():
+            current_sha = _sha256_bytes(disk_path.read_bytes())
+            source_intact = current_sha == found_entry["sha256"]
 
         return {
             "attempted_path": attempted_path,

@@ -212,11 +212,24 @@ class SecurityAuditor:
         clean_folder = folder_id.strip() if isinstance(folder_id, str) and folder_id.strip() else None
         clean_file = file_id.strip() if isinstance(file_id, str) and file_id.strip() else None
 
-        if clean_folder is not None and not self.settings.is_local_parity and self.settings.public_sandbox:
-            await self.box.resolve_live_folder_id(clean_folder, purpose="input")
+        if clean_folder is not None:
+            if not _SAFE_BOX_TARGET_RE.fullmatch(clean_folder) or ".." in clean_folder:
+                raise ValueError(f"Invalid Box folder_id '{clean_folder}'.")
+            if self.settings.is_local_parity:
+                folders = await self.box.list_folders()
+                known_folder_ids = {str(folder.get("id") or "") for folder in folders}
+                if clean_folder not in known_folder_ids:
+                    folders = await self.box.list_folders(force_refresh=True)
+                    known_folder_ids = {str(folder.get("id") or "") for folder in folders}
+                if clean_folder not in known_folder_ids:
+                    raise ValueError(
+                        f"Box folder_id '{clean_folder}' not found in local sandbox."
+                    )
+            elif self.settings.public_sandbox:
+                await self.box.resolve_live_folder_id(clean_folder, purpose="input")
 
         if clean_file is not None:
-            if not _SAFE_BOX_TARGET_RE.fullmatch(clean_file):
+            if not _SAFE_BOX_TARGET_RE.fullmatch(clean_file) or ".." in clean_file:
                 raise ValueError(f"Invalid Box file_id '{clean_file}'.")
             if not self.settings.is_local_parity and self.settings.public_sandbox:
                 folders = await self.box.list_folders()
@@ -247,7 +260,9 @@ class SecurityAuditor:
 
         elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
         if (
-            self.settings.bootstrap_cache_ttl_sec > 0.0
+            clean_folder is None
+            and clean_file is None
+            and self.settings.bootstrap_cache_ttl_sec > 0.0
             and result.get("blocked") is True
             and result.get("source_intact") is True
         ):

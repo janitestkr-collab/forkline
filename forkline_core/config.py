@@ -12,7 +12,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 OrchestratorMode = Literal[
     "local_parity",
@@ -164,7 +164,7 @@ class Settings:
                 f"Invalid FORKLINE_ORCHESTRATOR_MODE={mode_raw!r}. "
                 f"Expected one of {sorted(VALID_ORCHESTRATOR_MODES)}."
             )
-        mode: OrchestratorMode = mode_raw  # type: ignore[assignment]
+        mode: OrchestratorMode = cast(OrchestratorMode, mode_raw)
         default_region = "local" if mode == "local_parity" else "iad"
         data_dir_env = os.environ.get("FORKLINE_DATA_DIR")
         data_dir = (
