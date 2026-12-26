@@ -20,6 +20,16 @@ Serverless functions cannot safely dissect hostile multi-layer PDFs, run determi
 
 ---
 
+## Live Console Captures
+
+![Forkline A/B Diff Console (1440x900)](docs/evidence/forkline-ab-diff-desktop.png)
+
+| 4-Point Security & Exfil Probe (1440x900) | Diff-First Mobile Console (390x844) |
+| :---: | :---: |
+| ![Forkline Exfil Probe](docs/evidence/forkline-exfil-probe-desktop.png) | ![Forkline Mobile 390px](docs/evidence/forkline-mobile-390.png) |
+
+---
+
 ## 60-Second 3-Click Walkthrough
 
 1. **Compare Policy Branches (`A/B Diff`)**: Open the console to inspect the 4-row executive diff (`Blocked Exposure`, `Flagged Breaches`, `PII Tokens Scrubbed`, `Auto-Approved Lines`) or expand all 9 deterministic DuckDB metrics (including `Quarantined PDF Injections`). Open **Reasoning Receipt** to audit source file IDs, SHA-256 digests, unit-aware formulas, folded PII vault tokens, and cited summaries—or upload your own PDF/CSV/MD/WAV and customize Branch A/B thresholds in **Policy rules**.
