@@ -222,8 +222,7 @@ export function getRunExfilProbe(run: RunRecord | null | undefined): ExfilProbeR
 export function validateRegexPattern(pattern: string): string | null {
   if (!pattern.trim()) return null;
   try {
-    // eslint-disable-next-line no-new
-    new RegExp(pattern);
+    void new RegExp(pattern);
     return null;
   } catch (err) {
     return err instanceof Error ? err.message : 'Invalid regular expression';

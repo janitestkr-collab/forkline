@@ -139,7 +139,7 @@ node ./ops/sprites/verify-live-sprite.mjs "https://<your-sprite>.sprites.app"
 # Python darkroom + core unit & integration suites
 pytest tests/unit tests/integration -q
 
-# Frontend typecheck, unit tests, production build, 11-gate craft CI, and 38-check 5-viewport CDP E2E
+# Frontend typecheck, unit tests, production build, 11-gate craft CI, and 39-check 5-viewport CDP E2E
 cd web
 npm run typecheck
 npm run test
