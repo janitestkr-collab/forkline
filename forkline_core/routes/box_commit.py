@@ -20,6 +20,8 @@ async def commit_run_to_box(
     state = request.app.state
     try:
         return await state.run_service.commit_to_box(run_id, payload)
+    except HTTPException:
+        raise
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

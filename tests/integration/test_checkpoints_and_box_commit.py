@@ -9,10 +9,12 @@ import httpx
 import pytest
 from pypdf import PdfReader
 
+from tests.integration.conftest import AsgiAppClient
+
 
 @pytest.mark.asyncio
 async def test_box_commit_versioned_receipts_and_403_delete_proof(
-    client: httpx.AsyncClient,
+    client: AsgiAppClient,
 ) -> None:
     run_id = (await client.get("/api/bootstrap")).json()["latest_run"]["id"]
 
@@ -38,7 +40,7 @@ async def test_box_commit_versioned_receipts_and_403_delete_proof(
         assert len(bf["sha256"]) == 64
 
     # Verify committed Redacted-Q4-MSA-Contract.pdf on parity disk contains [PII:] tokens & zero raw PII
-    outputs_dir = client.app.state.settings.local_box_dir / "folder-outputs"  # type: ignore[attr-defined]
+    outputs_dir = client.app.state.settings.local_box_dir / "folder-outputs"
     committed_msa_bytes = (outputs_dir / "Redacted-Q4-MSA-Contract.pdf").read_bytes()
     committed_msa_text = "\n".join(
         page.extract_text() or ""
@@ -94,7 +96,7 @@ async def test_box_commit_versioned_receipts_and_403_delete_proof(
 
 @pytest.mark.asyncio
 async def test_checkpoint_rewind_validation_conflict_and_restore(
-    client: httpx.AsyncClient,
+    client: AsgiAppClient,
 ) -> None:
     boot = (await client.get("/api/bootstrap")).json()
     assert boot["runtime"]["current_checkpoint_id"] == "v14"
@@ -108,7 +110,7 @@ async def test_checkpoint_rewind_validation_conflict_and_restore(
     assert missing.status_code == 404
 
     # Active fork_lease blocks rewind with 409 Conflict
-    db = client.app.state.db  # type: ignore[attr-defined]
+    db = client.app.state.db
     assert db.acquire_lease("fork_lease", "active-run-conflict", ttl_ms=30_000) is True
     try:
         conflict = await client.post("/api/checkpoints/v13/rewind", json={"confirm": True})

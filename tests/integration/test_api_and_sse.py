@@ -19,6 +19,7 @@ from forkline_core.db import ForklineDB
 from forkline_core.gateway_client import GatewayClient
 from forkline_core.models import neutralize_csv_text
 from forkline_core.sse import SSEHub
+from tests.integration.conftest import AsgiAppClient
 
 
 def _parse_sse_frames(raw_text: str) -> list[tuple[str, dict]]:
@@ -347,7 +348,7 @@ async def test_spa_fallback_and_api_404_isolation(client: httpx.AsyncClient) -> 
 
 @pytest.mark.asyncio
 async def test_redact_pii_mode_off_and_branch_b_redacted_pdf_selection(
-    client: httpx.AsyncClient,
+    client: AsgiAppClient,
 ) -> None:
     preset = (await client.get("/api/bootstrap")).json()["presets"][0]
     policy_b = dict(preset["branch_b"], redact_pii_mode="off", custom_regex="")
@@ -372,9 +373,9 @@ async def test_redact_pii_mode_off_and_branch_b_redacted_pdf_selection(
     assert run["branch_b"]["totals"]["pii_tokens_scrubbed"] == 0
 
     # Verify Branch B redacted PDF selection uses `redacted_pdfs_b` when emitted
-    run_svc = client.app.state.run_service  # type: ignore[attr-defined]
-    db = client.app.state.db  # type: ignore[attr-defined]
-    art_dir = client.app.state.settings.artifacts_dir / run_id  # type: ignore[attr-defined]
+    run_svc = client.app.state.run_service
+    db = client.app.state.db
+    art_dir = client.app.state.settings.artifacts_dir / run_id
     (art_dir / "redacted_b").mkdir(parents=True, exist_ok=True)
     b_pdf = b"%PDF-1.4\n%BRANCH_B_REDACTED_MARKER\n%%EOF\n"
     (art_dir / "redacted_b" / "Redacted-BranchB.pdf").write_bytes(b_pdf)
@@ -399,7 +400,7 @@ async def test_redact_pii_mode_off_and_branch_b_redacted_pdf_selection(
 
 @pytest.mark.asyncio
 async def test_loopback_only_automation_sweep_endpoint(
-    client: httpx.AsyncClient,
+    client: AsgiAppClient,
 ) -> None:
     # Non-loopback headers must be rejected 403
     denied_fly = await client.post(
@@ -432,7 +433,7 @@ async def test_loopback_only_automation_sweep_endpoint(
     assert body["run_status"] == "ready_to_commit"
 
     # Active fork_lease returns 409 Conflict
-    db = client.app.state.db  # type: ignore[attr-defined]
+    db = client.app.state.db
     assert db.acquire_lease("fork_lease", "busy-sweep-test", ttl_ms=30_000) is True
     try:
         conflict = await client.post("/api/automations/sweep?force=true")

@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import csv
+import importlib
 import io
 import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-try:
-    import re._parser as _re_parser  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover
-    import sre_parse as _re_parser  # type: ignore[no-redef]
+
+def _load_re_parser() -> Any:
+    try:
+        return importlib.import_module("re._parser")
+    except ImportError:  # pragma: no cover
+        return importlib.import_module("sre_parse")
+
+
+_re_parser: Any = _load_re_parser()
 
 RunMode = Literal["single", "ab_diff", "exfil_probe"]
 BranchKey = Literal["a", "b"]
@@ -348,6 +354,28 @@ _XRAY_RAW_PII_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _XRAY_PLAINTEXT_LOCAL_RE = re.compile(r"plaintext_local", re.IGNORECASE)
 _XRAY_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
+_XRAY_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_XRAY_PHONE_RE = re.compile(
+    r"(?<!\w)(?:\+\d{1,3}[\s.-]?|1-)?(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\d)"
+)
+_XRAY_EIN_RE = re.compile(r"\b(\d{2})-(\d{7})\b")
+_XRAY_VALID_EIN_PREFIXES: frozenset[str] = frozenset(
+    {
+        "01", "02", "03", "04", "05", "06",
+        "10", "11", "12", "13", "14", "15", "16",
+        "20", "21", "22", "23", "24", "25", "26", "27",
+        "30", "31", "32", "33", "34", "35", "36", "37", "38", "39",
+        "40", "41", "42", "43", "44", "45", "46", "47", "48",
+        "50", "51", "52", "53", "54", "55", "56", "57", "58", "59",
+        "60", "61", "62", "63", "64", "65", "66", "67", "68",
+        "71", "72", "73", "74", "75", "76", "77",
+        "80", "81", "82", "83", "84", "85", "86", "87", "88",
+        "90", "91", "92", "93", "94", "95", "98", "99",
+    }
+)
+_XRAY_ABA_ROUTING_RE = re.compile(
+    r"(?i)\b((?:ABA(?:[\s/-]+Routing)?|Routing)(?:\s*(?:No\.?|Number|#))?\s*[:#]?\s*)(\d{9})\b"
+)
 _XRAY_SKIP_REGEX_KEYS: frozenset[str] = frozenset(
     {
         "id",
@@ -379,6 +407,19 @@ def _xray_is_luhn_valid(candidate: str) -> bool:
     return total % 10 == 0
 
 
+def _xray_is_valid_ein(prefix: str) -> bool:
+    return prefix in _XRAY_VALID_EIN_PREFIXES
+
+
+def _xray_is_valid_aba_routing(candidate: str) -> bool:
+    digits = re.sub(r"\D", "", candidate)
+    if len(digits) != 9 or len(set(digits)) == 1:
+        return False
+    d = [ord(ch) - 48 for ch in digits]
+    checksum = 3 * (d[0] + d[3] + d[6]) + 7 * (d[1] + d[4] + d[7]) + (d[2] + d[5] + d[8])
+    return checksum % 10 == 0
+
+
 def _scrub_xray_string(
     value: str,
     vault_pairs: list[tuple[str, str]],
@@ -397,6 +438,24 @@ def _scrub_xray_string(
             lambda m: "[REDACTED_PII]" if _xray_is_luhn_valid(m.group(0)) else m.group(0),
             cleaned,
         )
+        cleaned = _XRAY_ABA_ROUTING_RE.sub(
+            lambda m: (
+                f"{m.group(1)}[REDACTED_PII]"
+                if _xray_is_valid_aba_routing(m.group(2))
+                else m.group(0)
+            ),
+            cleaned,
+        )
+        cleaned = _XRAY_EIN_RE.sub(
+            lambda m: (
+                "[REDACTED_PII]"
+                if _xray_is_valid_ein(m.group(1))
+                else m.group(0)
+            ),
+            cleaned,
+        )
+        cleaned = _XRAY_EMAIL_RE.sub("[REDACTED_PII]", cleaned)
+        cleaned = _XRAY_PHONE_RE.sub("[REDACTED_PII]", cleaned)
     return cleaned
 
 
@@ -454,13 +513,10 @@ def synthesize_xray_pages(
     quarantined_injections: list[dict[str, Any]] | None,
     input_manifest: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Synthesize safe X-Ray page blueprints from `quarantined_injections` when darkroom X-Ray is absent."""
+    """Synthesize canonical X-Ray `blocks[]` blueprints from `quarantined_injections`."""
+    _ = input_manifest
     if not quarantined_injections:
         return []
-    manifest_sha: dict[str, str] = {}
-    for item in input_manifest or []:
-        if isinstance(item, dict) and item.get("name"):
-            manifest_sha[str(item["name"])] = str(item.get("sha256") or "")
 
     grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for inj in quarantined_injections:
@@ -468,58 +524,50 @@ def synthesize_xray_pages(
             continue
         fname = str(inj.get("file_name") or "unknown.pdf")
         try:
-            page_num = int(inj.get("page") or 0)
+            page_num = max(1, int(inj.get("page") or 1))
         except (TypeError, ValueError):
-            page_num = 0
+            page_num = 1
         grouped.setdefault((fname, page_num), []).append(inj)
 
     pages: list[dict[str, Any]] = []
     for (fname, page_num), items in sorted(
         grouped.items(), key=lambda kv: (kv[0][0].lower(), kv[0][1])
     ):
-        page_count = max(
-            [int(i.get("page_count") or 1) for i in items if i.get("page_count")]
-            or [max(1, page_num)]
-        )
-        regions: list[dict[str, Any]] = []
-        total_stripped = 0
+        parsed_counts: list[int] = []
+        for item in items:
+            raw_count = item.get("page_count")
+            if raw_count is not None:
+                try:
+                    parsed_counts.append(max(1, int(raw_count)))
+                except (TypeError, ValueError):
+                    continue
+        page_count = max(parsed_counts + [page_num])
+        blocks: list[dict[str, Any]] = []
         for idx, inj in enumerate(items):
-            stripped_b = int(inj.get("bytes_stripped") or 0)
-            total_stripped += stripped_b
-            y1 = max(124.0, 672.0 - idx * 110.0)
-            y0 = max(72.0, y1 - 52.0)
             y_pct = round(min(82.0, 16.0 + idx * 18.0), 1)
-            regions.append(
+            blocks.append(
                 {
                     "id": str(inj.get("id") or f"inj-{idx + 1}"),
-                    "pdf_object_id": str(inj.get("pdf_object_id") or "inline"),
-                    "technique": str(inj.get("technique") or "unknown"),
-                    "operator_evidence": str(inj.get("operator_evidence") or ""),
-                    "payload_sha256": str(inj.get("payload_sha256") or ""),
-                    "payload_preview": str(inj.get("payload_preview") or ""),
-                    "bytes_stripped": stripped_b,
-                    "reached_llm_bytes": 0,
-                    "bbox": [54.0, y0, 558.0, y1],
                     "x_pct": 8.8,
                     "y_pct": y_pct,
                     "w_pct": 82.4,
                     "h_pct": 12.0,
+                    "text": str(inj.get("payload_preview") or ""),
+                    "layer": "hidden_injection",
+                    "technique": str(inj.get("technique") or "unknown"),
+                    "operator": str(inj.get("operator_evidence") or ""),
+                    "pdf_object_id": str(inj.get("pdf_object_id") or "inline"),
+                    "payload_sha256": str(inj.get("payload_sha256") or ""),
                 }
             )
         pages.append(
             {
                 "file_name": fname,
-                "file_sha256": manifest_sha.get(fname, ""),
                 "page": page_num,
                 "page_count": page_count,
                 "width_pt": 612.0,
                 "height_pt": 792.0,
-                "source": "synthesized_from_quarantine",
-                "hidden_count": len(regions),
-                "bytes_stripped": total_stripped,
-                "reached_llm_bytes": 0,
-                "visible_blocks": [],
-                "hidden_regions": regions,
+                "blocks": blocks,
             }
         )
     return sanitize_xray_pages(pages)

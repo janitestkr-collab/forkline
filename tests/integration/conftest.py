@@ -15,16 +15,22 @@ from forkline_core.config import Settings
 from forkline_core.main import create_app
 
 
+class AsgiAppClient(httpx.AsyncClient):
+    """`httpx.AsyncClient` subclass carrying a typed reference to the ASGI `FastAPI` app."""
+
+    app: FastAPI
+
+
 @asynccontextmanager
-async def asgi_client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
-    """Run FastAPI lifespan and yield an `httpx.AsyncClient` backed by `ASGITransport`."""
+async def asgi_client(app: FastAPI) -> AsyncIterator[AsgiAppClient]:
+    """Run FastAPI lifespan and yield an `AsgiAppClient` backed by `ASGITransport`."""
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(
+        async with AsgiAppClient(
             transport=transport,
             base_url="http://testserver",
         ) as client:
-            client.app = app  # type: ignore[attr-defined]
+            client.app = app
             yield client
 
 
@@ -50,7 +56,7 @@ def test_settings(tmp_path: Path) -> Settings:
 
 
 @pytest_asyncio.fixture()
-async def client(test_settings: Settings) -> AsyncIterator[httpx.AsyncClient]:
+async def client(test_settings: Settings) -> AsyncIterator[AsgiAppClient]:
     app = create_app(settings=test_settings)
     async with asgi_client(app) as ac:
         yield ac
