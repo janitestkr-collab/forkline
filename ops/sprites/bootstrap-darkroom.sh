@@ -6,6 +6,7 @@
 # - Stopped immediately after checkpoint `v1` -> $0.00 active compute
 
 set -euo pipefail
+export MSYS_NO_PATHCONV=1
 
 FLY_ORG="${FLY_ORG:?Set FLY_ORG to your Fly.io organization slug}"
 SPRITES_TOKEN="${SPRITES_TOKEN:?Set SPRITES_TOKEN (fm2_...) for Sprites 2 control-plane calls}"
@@ -13,6 +14,29 @@ DARKROOM_SPRITE="${DARKROOM_SPRITE:-darkroom-base}"
 SPRITES_API="https://api.sprites.dev/v1"
 SPRITES_API_VERSION="2026-12-01"
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+
+parse_checkpoint_id() {
+  local raw="$1"
+  local parsed=""
+  local py
+  for py in python3 python; do
+    if command -v "${py}" >/dev/null 2>&1; then
+      parsed="$(printf '%s' "${raw}" | "${py}" -c 'import sys,json; d=json.load(sys.stdin); print(d.get("id") or "")' 2>/dev/null || true)"
+      if [[ -n "${parsed}" ]]; then
+        printf '%s' "${parsed}"
+        return 0
+      fi
+    fi
+  done
+  if command -v node >/dev/null 2>&1; then
+    parsed="$(printf '%s' "${raw}" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(d.id||""));' 2>/dev/null || true)"
+    if [[ -n "${parsed}" ]]; then
+      printf '%s' "${parsed}"
+      return 0
+    fi
+  fi
+  printf 'v1'
+}
 
 echo "[1/7] Creating zero-label Sprite '${DARKROOM_SPRITE}' in org '${FLY_ORG}'..."
 fly sprites create -o "${FLY_ORG}" "${DARKROOM_SPRITE}" \
@@ -31,10 +55,15 @@ fly sprites exec -o "${FLY_ORG}" -s "${DARKROOM_SPRITE}" --timeout 5m -- bash -l
 '
 
 echo "[3/7] Pushing darkroom/ package via Sprites 2 file push..."
-tar -czf /tmp/forkline-darkroom.tar.gz -C "${REPO_ROOT}" darkroom pyproject.toml
-fly sprites file push -o "${FLY_ORG}" -s "${DARKROOM_SPRITE}" \
-  /tmp/forkline-darkroom.tar.gz /tmp/forkline-darkroom.tar.gz
-rm -f /tmp/forkline-darkroom.tar.gz
+LOCAL_TAR_POSIX="${TMPDIR:-/tmp}/forkline-darkroom.tar.gz"
+LOCAL_TAR_HOST="${LOCAL_TAR_POSIX}"
+if command -v cygpath >/dev/null 2>&1; then
+  LOCAL_TAR_HOST="$(cygpath -m "${LOCAL_TAR_POSIX}")"
+fi
+tar -czf "${LOCAL_TAR_POSIX}" -C "${REPO_ROOT}" darkroom pyproject.toml
+MSYS_NO_PATHCONV=1 fly sprites file push -o "${FLY_ORG}" -s "${DARKROOM_SPRITE}" \
+  "${LOCAL_TAR_HOST}" /tmp/forkline-darkroom.tar.gz
+rm -f "${LOCAL_TAR_POSIX}"
 
 fly sprites exec -o "${FLY_ORG}" -s "${DARKROOM_SPRITE}" --timeout 2m -- bash -lc '
   set -euo pipefail
@@ -62,8 +91,9 @@ CP_RESP="$(curl -fsS -X POST "${SPRITES_API}/sprites/${DARKROOM_SPRITE}/checkpoi
   -H "Sprites-Api-Version: ${SPRITES_API_VERSION}" \
   -H "Content-Type: application/json" \
   -d '{"comment":"darkroom-base golden template v1 (labels:[], egress DENY *)"}')"
-DARKROOM_CP_ID="$(printf '%s' "${CP_RESP}" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("id") or "v1")' 2>/dev/null || echo "v1")"
+DARKROOM_CP_ID="$(parse_checkpoint_id "${CP_RESP}")"
 echo "  -> Captured golden checkpoint ID: ${DARKROOM_CP_ID}"
+echo "DARKROOM_CP_ID=${DARKROOM_CP_ID}"
 
 echo "[7/7] Stopping '${DARKROOM_SPRITE}' so cold template burns \$0.00 active compute..."
 curl -fsS -X POST "${SPRITES_API}/sprites/${DARKROOM_SPRITE}/stop" \

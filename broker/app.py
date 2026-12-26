@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import hmac
 import os
+import re
 import time
 from datetime import datetime
 from typing import Any, Literal
@@ -37,13 +39,21 @@ from pydantic import BaseModel, Field, ValidationError
 SPRITES_API_VERSION = "2026-12-01"
 SPRITES_API_BASE = "https://api.sprites.dev/v1"
 FORK_PREFIX = "forkline-run-"
+FORK_NAME_PATTERN = r"^forkline-run-[a-z0-9][a-z0-9_-]{0,50}$"
+_FORK_NAME_RE = re.compile(FORK_NAME_PATTERN)
 FS_WRITE_MAX_BYTES = 16 * 1024 * 1024
+MAX_INPUTS_B64_BYTES = 24 * 1024 * 1024
 
 BrokerRunMode = Literal["single", "ab_diff", "exfil_probe"]
 
 
 class ForkExecRequest(BaseModel):
-    fork_name: str = Field(..., min_length=len(FORK_PREFIX) + 1, max_length=64)
+    fork_name: str = Field(
+        ...,
+        pattern=FORK_NAME_PATTERN,
+        min_length=len(FORK_PREFIX) + 1,
+        max_length=64,
+    )
     template: str = Field(
         default="darkroom-base",
         pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$",
@@ -55,7 +65,7 @@ class ForkExecRequest(BaseModel):
         max_length=32,
     )
     mode: BrokerRunMode = "ab_diff"
-    inputs_tar_gz_b64: str
+    inputs_tar_gz_b64: str = Field(..., min_length=1, max_length=MAX_INPUTS_B64_BYTES)
     timeout_ms: int = Field(default=45_000, ge=1000, le=60_000)
 
 
@@ -136,10 +146,10 @@ def create_broker_app(
         )
 
     def _assert_fork_prefix(fork_name: str) -> None:
-        if not fork_name.startswith(FORK_PREFIX) or "/" in fork_name or ".." in fork_name:
+        if not _FORK_NAME_RE.fullmatch(fork_name):
             raise HTTPException(
                 status_code=403,
-                detail=f"Broker only permits operations on '{FORK_PREFIX}*' ephemeral forks.",
+                detail=f"Broker only permits valid '{FORK_PREFIX}*' ephemeral fork names.",
             )
 
     def _assert_core_sprite(sprite_name: str) -> None:
@@ -210,10 +220,21 @@ def create_broker_app(
     async def fork_exec(request: Request) -> dict[str, Any]:
         raw_body = await request.body()
         await _verify_hmac(request, raw_body)
+        if len(raw_body) > MAX_INPUTS_B64_BYTES + 1024 * 1024:
+            raise HTTPException(
+                status_code=413,
+                detail="Request body exceeds 24 MiB base64 payload limit.",
+            )
         payload: ForkExecRequest = _parse_json_model(ForkExecRequest, raw_body)
         _assert_fork_prefix(payload.fork_name)
 
-        tar_bytes = base64.b64decode(payload.inputs_tar_gz_b64)
+        try:
+            tar_bytes = base64.b64decode(payload.inputs_tar_gz_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid base64 payload for inputs_tar_gz_b64.",
+            ) from exc
         fork_created = False
         async with _client(
             timeout_s=max(35.0, payload.timeout_ms / 1000.0 + 15.0)

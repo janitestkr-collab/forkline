@@ -84,11 +84,41 @@ if (-not $FlyCmd) {
     }
 }
 
+function Resolve-BashExecutable {
+    $BashCmd = Get-Command bash -ErrorAction SilentlyContinue
+    if ($BashCmd) {
+        return $BashCmd.Source
+    }
+    $Candidates = @(
+        "C:\Program Files\Git\bin\bash.exe",
+        "C:\Program Files\Git\usr\bin\bash.exe"
+    )
+    if ($env:ProgramFiles) {
+        $Candidates = @(
+            (Join-Path $env:ProgramFiles "Git\bin\bash.exe"),
+            (Join-Path $env:ProgramFiles "Git\usr\bin\bash.exe")
+        ) + $Candidates
+    }
+    foreach ($Candidate in ($Candidates | Select-Object -Unique)) {
+        if (Test-Path $Candidate) {
+            return $Candidate
+        }
+    }
+    return $null
+}
+
+$BashExe = Resolve-BashExecutable
+
 if (-not $DryRun -and -not (Test-Path (Join-Path $StaticDir "index.html"))) {
     throw "Missing forkline_core/static/index.html. Run without -SkipFrontendBuild to build web/ SPA first."
 }
 
 if ($DryRun) {
+    if ($BashExe) {
+        Write-Host "[DryRun] Detected Bash: $BashExe (MSYS_NO_PATHCONV=1 will be exported)"
+    } else {
+        Write-Warning "[DryRun] bash not found in PATH or C:\Program Files\Git\bin\bash.exe. Install Git for Windows before live deploy."
+    }
     Write-Host "[DryRun] Verified scripts:"
     Write-Host "  - ops/sprites/bootstrap-darkroom.sh"
     Write-Host "  - ops/sprites/bootstrap-core.sh"
@@ -104,21 +134,33 @@ if (-not $env:SPRITES_TOKEN) {
     throw "Set `$env:SPRITES_TOKEN (fm2_...) in your local deploy shell (NEVER inside Sprite)."
 }
 
-$Bash = Get-Command bash -ErrorAction SilentlyContinue
-if (-not $Bash) {
-    throw "Git Bash / WSL bash is required to run bootstrap-darkroom.sh and bootstrap-core.sh."
+if (-not $BashExe) {
+    throw "Git Bash (C:\Program Files\Git\bin\bash.exe) or WSL bash is required to run bootstrap-darkroom.sh and bootstrap-core.sh."
 }
 
+# Prevent MSYS2/Git Bash from mangling remote Linux paths (/home/sprite/..., /tmp/...) on Windows
+$env:MSYS_NO_PATHCONV = "1"
 $env:FLY_ORG = $FlyOrg
 $env:FORKLINE_ORCHESTRATOR_MODE = $OrchestratorMode
 $env:FORKLINE_SPEND_LIMIT_USD = $SpendLimitUsd
 
-Write-Host "[Forkline Deploy] Running bootstrap-darkroom.sh..."
-& bash (Join-Path $PSScriptRoot "bootstrap-darkroom.sh")
+Write-Host "[Forkline Deploy] Running bootstrap-darkroom.sh via $BashExe (MSYS_NO_PATHCONV=1)..."
+$DarkroomCpId = if ($env:DARKROOM_CP_ID) { $env:DARKROOM_CP_ID } else { "v1" }
+& $BashExe (Join-Path $PSScriptRoot "bootstrap-darkroom.sh") | ForEach-Object {
+    $Line = [string]$_
+    Write-Host $Line
+    if ($Line -match "^DARKROOM_CP_ID=([A-Za-z0-9._-]+)$") {
+        $DarkroomCpId = $Matches[1]
+    }
+}
 if ($LASTEXITCODE -ne 0) { throw "bootstrap-darkroom.sh failed with exit $LASTEXITCODE" }
 
-Write-Host "[Forkline Deploy] Running bootstrap-core.sh..."
-& bash (Join-Path $PSScriptRoot "bootstrap-core.sh")
+$env:DARKROOM_CP_ID = $DarkroomCpId
+$env:FORKLINE_DARKROOM_CHECKPOINT = $DarkroomCpId
+Write-Host "[Forkline Deploy] Propagating DARKROOM_CP_ID=$DarkroomCpId to bootstrap-core.sh..."
+
+Write-Host "[Forkline Deploy] Running bootstrap-core.sh via $BashExe (MSYS_NO_PATHCONV=1)..."
+& $BashExe (Join-Path $PSScriptRoot "bootstrap-core.sh")
 if ($LASTEXITCODE -ne 0) { throw "bootstrap-core.sh failed with exit $LASTEXITCODE" }
 
 Write-Host "[Forkline Deploy] Complete. Next step: node ops/sprites/verify-live-sprite.mjs <LIVE_URL>"
