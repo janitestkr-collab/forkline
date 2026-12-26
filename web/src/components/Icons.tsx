@@ -72,7 +72,7 @@ export const IconStatusNode: FC<IconProps> = ({ className = '', size = 12, label
     aria-hidden={label ? undefined : true}
   >
     <circle className="l-bg" cx="6" cy="6" r="5" />
-    <circle className="l-art" cx="6" cy="6" r="3" />
+    <circle className="l-led" cx="6" cy="6" r="3" />
   </svg>
 );
 

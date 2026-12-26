@@ -30,16 +30,17 @@ describe('useRunStream', () => {
     expect(parsed?.data.vm_secrets).toBe(0);
   });
 
-  it('handles 503 Retry-After reconnect and processes all 9 ordered events', async () => {
+  it('handles 503 Retry-After reconnect, deduplicates duplicate branch_completed frames, and processes ordered events', async () => {
     const frames = [
       'event: checkpoint_created\ndata: {"checkpoint_id":"v15","elapsed_ms":810}\n\n',
       'event: box_pulled\ndata: {"files":[{"id":"f1"}]}\n\n',
-      'event: fork_spawned\ndata: {"fork_name":"forkline-run-9a1c","template":"darkroom-base@v1"}\n\n',
+      'event: fork_spawned\ndata: {"fork_name":"forkline-run-run-9a1c","template":"darkroom-base@v1"}\n\n',
       'event: chamber_preflight\ndata: {"vm_secrets":0,"connectors_visible":0,"egress_policy":"DENY *"}\n\n',
+      'event: branch_completed\ndata: {"branch":"a","findings_count":3,"pii_tokens_scrubbed":14}\n\n',
       'event: branch_completed\ndata: {"branch":"a","findings_count":3,"pii_tokens_scrubbed":14}\n\n',
       'event: branch_completed\ndata: {"branch":"b","findings_count":1,"pii_tokens_scrubbed":0}\n\n',
       'event: diff_ready\ndata: {"metrics":[]}\n\n',
-      'event: exfil_audit\ndata: {"denied_events":[{"domain":"exfil.invalid","action":"deny"}]}\n\n',
+      'event: exfil_audit\ndata: {"denied_events":[{"domain":"exfil.invalid","action":"deny","source":"local_parity"}]}\n\n',
       'event: fork_reaped\ndata: {"fork_name":"forkline-run-9a1c","deleted":true}\n\n',
       'event: done\ndata: {"run_id":"run-9a1c","total_ms":4200}\n\n',
     ];
@@ -85,6 +86,9 @@ describe('useRunStream', () => {
         'fork_reaped',
         'done',
       ]);
+      expect(latestState!.steps[2]?.detail).toContain('forkline-run-9a1c');
+      expect(latestState!.steps[2]?.detail).not.toContain('forkline-run-run-');
+      expect(latestState!.steps[7]?.label).toMatch(/Local parity/i);
       expect(latestState!.reconnecting).toBe(false);
       expect(latestState!.errorMessage).toBeNull();
     } finally {

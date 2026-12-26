@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { parseRetryAfterMs } from '../lib/api';
+import { formatForkName } from '../lib/format';
 import type { StreamEventType, StreamStepEntry } from '../types/schema';
 
 export interface RunStreamCallbacks {
@@ -54,7 +55,7 @@ function summarizeStreamEvent(
     case 'fork_spawned':
       return {
         label: 'Ephemeral fork booted',
-        detail: `${String(payload.fork_name ?? 'forkline-run')} (${String(payload.template ?? 'darkroom-base@v1')})`,
+        detail: `${formatForkName(String(payload.fork_name ?? 'forkline-run'))} (${String(payload.template ?? 'darkroom-base@v1')})`,
         status: 'ok',
       };
     case 'chamber_preflight':
@@ -76,17 +77,25 @@ function summarizeStreamEvent(
         status: 'ok',
       };
     case 'exfil_audit': {
-      const denied = Array.isArray(payload.denied_events) ? payload.denied_events.length : 1;
+      const events = Array.isArray(payload.denied_events) ? payload.denied_events : [];
+      const denied = events.length || 1;
+      const firstSource =
+        events[0] && typeof events[0] === 'object'
+          ? String((events[0] as { source?: unknown }).source ?? '')
+          : '';
+      const isParity = /parity|local/i.test(firstSource);
       return {
-        label: 'Host firewall audit received',
-        detail: `${denied} outbound exfil attempt blocked at host`,
+        label: isParity ? 'Local parity egress refusal' : 'Host firewall audit received',
+        detail: isParity
+          ? `${denied} outbound probe refused (local parity)`
+          : `${denied} outbound exfil attempt blocked at host`,
         status: 'blocked',
       };
     }
     case 'fork_reaped':
       return {
         label: 'Ephemeral fork destroyed',
-        detail: `${String(payload.fork_name ?? 'fork')} reaped, zero cold storage`,
+        detail: `${formatForkName(String(payload.fork_name ?? 'fork'))} reaped, zero cold storage`,
         status: 'ok',
       };
     case 'done':
@@ -238,7 +247,7 @@ export function useRunStream(callbacks: RunStreamCallbacks = {}): RunStreamState
             const parsed = parseSseFrame(frameText);
             if (!parsed) return;
             const dedupKey = `${parsed.event}:${String(parsed.data.branch ?? '')}:${String(parsed.data.checkpoint_id ?? '')}`;
-            if (seenKeysRef.current.has(dedupKey) && parsed.event !== 'branch_completed') {
+            if (seenKeysRef.current.has(dedupKey)) {
               return;
             }
             seenKeysRef.current.add(dedupKey);

@@ -1,6 +1,6 @@
 import type { FC } from 'react';
 import type { RuntimeInfo, SecurityProof } from '../types/schema';
-import { formatUsd } from '../lib/format';
+import { formatMicroUsd, formatUsd } from '../lib/format';
 import { IconBlock, IconGateway, IconLock, IconShield, IconStatusNode } from './Icons';
 
 interface ProofStripProps {
@@ -20,7 +20,7 @@ export const ProofStrip: FC<ProofStripProps> = ({ runtime, proof, onOpenProof })
   const limitUsd = runtime?.spend_limit_usd ?? 0.8;
 
   return (
-    <div className="proof-strip" aria-label="Runtime security proofs">
+    <div className="proof-strip" aria-label="Runtime security proofs" data-testid="proof-strip">
       <div className="proof-pill-group">
         <button
           type="button"
@@ -75,9 +75,9 @@ export const ProofStrip: FC<ProofStripProps> = ({ runtime, proof, onOpenProof })
         <span className="mono-figure">
           {activeSprites}/{maxSprites} Sprites
         </span>
-        <span className="runtime-sep" aria-hidden="true" />
+        <span className="runtime-dot" aria-hidden="true" />
         <span className="mono-figure">
-          {formatUsd(spendUsd)} / {formatUsd(limitUsd)}
+          {formatMicroUsd(spendUsd)} / {formatUsd(limitUsd)}
         </span>
       </button>
     </div>

@@ -65,6 +65,33 @@ export function validateUploadFile(file: File, maxBytes = PUBLIC_MAX_UPLOAD_BYTE
   return null;
 }
 
+function extractApiErrorDetail(body: unknown): string | null {
+  if (!body || typeof body !== 'object') return null;
+  const obj = body as { detail?: unknown; error?: unknown };
+  if (typeof obj.detail === 'string' && obj.detail.trim()) {
+    return obj.detail.trim();
+  }
+  if (Array.isArray(obj.detail) && obj.detail.length > 0) {
+    const parts = obj.detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const rec = item as { loc?: unknown; msg?: unknown };
+          const loc = Array.isArray(rec.loc) ? rec.loc.filter((v) => v !== 'body').join('.') : '';
+          const msg = typeof rec.msg === 'string' ? rec.msg : '';
+          return loc && msg ? `${loc}: ${msg}` : msg || loc;
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join('; ');
+  }
+  if (typeof obj.error === 'string' && obj.error.trim()) {
+    return obj.error.trim();
+  }
+  return null;
+}
+
 async function requestJson<T>(
   input: string,
   init: RequestInit = {},
@@ -94,9 +121,9 @@ async function requestJson<T>(
       let message = `Request failed (${response.status})`;
       let code = 'api_error';
       try {
-        const body = (await response.json()) as { detail?: string; error?: string; code?: string };
-        if (typeof body.detail === 'string' && body.detail.trim()) message = body.detail;
-        else if (typeof body.error === 'string' && body.error.trim()) message = body.error;
+        const body = (await response.json()) as { detail?: unknown; error?: unknown; code?: string };
+        const parsedDetail = extractApiErrorDetail(body);
+        if (parsedDetail) message = parsedDetail;
         if (typeof body.code === 'string') code = body.code;
       } catch {
         // Use HTTP status fallback when response is not JSON.

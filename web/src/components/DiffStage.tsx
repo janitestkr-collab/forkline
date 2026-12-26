@@ -1,7 +1,19 @@
-import { useEffect, useRef, useState, type FC } from 'react';
-import type { CommitResponse, DiffFinding, DiffMetricRow, PiiTokenMetadata, RunMode, RunRecord } from '../types/schema';
+import { useEffect, useMemo, useRef, useState, type FC } from 'react';
+import type {
+  CommitResponse,
+  DiffFinding,
+  DiffMetricRow,
+  PiiTokenMetadata,
+  RunMode,
+  RunRecord,
+} from '../types/schema';
 import { buildExportUrl } from '../lib/api';
-import { formatMetricCell, formatUsd, shortHash } from '../lib/format';
+import {
+  formatFindingValue,
+  formatHeaderTrace,
+  formatMetricCell,
+  shortHash,
+} from '../lib/format';
 import { rollNumericText } from '../lib/motion';
 import { IconCheck, IconChevron, IconDownload, IconLock, IconShield } from './Icons';
 
@@ -16,6 +28,57 @@ interface DiffStageProps {
   onCommitBranch: (branch: 'a' | 'b') => void;
 }
 
+const EXECUTIVE_METRIC_PRIORITY: Record<string, number> = {
+  blocked_exposure_usd: 1,
+  flagged_discrepancy_usd: 2,
+  flagged_count: 3,
+  pii_tokens_scrubbed: 4,
+  pii_scrubbed_tokens: 4,
+  quarantined_injections: 5,
+  variance_usd: 6,
+  tax_delta_usd: 7,
+  verified_spend_usd: 8,
+  invoiced_total_usd: 9,
+  contract_total_usd: 10,
+  auto_approved_count: 11,
+};
+
+function hasMeaningfulDelta(row: DiffMetricRow): boolean {
+  if (row.delta === null || row.delta === undefined || row.delta === '') return false;
+  if (typeof row.delta === 'number') return Math.abs(row.delta) > 0.0001;
+  const trimmed = String(row.delta).trim();
+  return trimmed !== '' && trimmed !== '--' && trimmed !== '0';
+}
+
+function selectExecutiveMetrics(metrics: DiffMetricRow[], maxRows = 4): DiffMetricRow[] {
+  if (metrics.length <= maxRows) return metrics;
+  const rank = (key: string) => EXECUTIVE_METRIC_PRIORITY[key] ?? 50;
+
+  const diverging = metrics
+    .filter((m) => hasMeaningfulDelta(m))
+    .sort((a, b) => rank(a.key) - rank(b.key));
+  const pickedKeys = new Set<string>();
+  const picked: DiffMetricRow[] = [];
+
+  for (const row of diverging) {
+    if (picked.length >= maxRows) break;
+    picked.push(row);
+    pickedKeys.add(row.key);
+  }
+
+  const remaining = metrics
+    .filter((m) => !pickedKeys.has(m.key))
+    .sort((a, b) => rank(a.key) - rank(b.key));
+
+  for (const row of remaining) {
+    if (picked.length >= maxRows) break;
+    picked.push(row);
+    pickedKeys.add(row.key);
+  }
+
+  return picked.sort((a, b) => rank(a.key) - rank(b.key));
+}
+
 export const DiffStage: FC<DiffStageProps> = ({
   run,
   mode,
@@ -27,8 +90,11 @@ export const DiffStage: FC<DiffStageProps> = ({
   onCommitBranch,
 }) => {
   const [reasoningOpen, setReasoningOpen] = useState(false);
+  const [showAllMetrics, setShowAllMetrics] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const previousCountRef = useRef<number>(0);
   const piiCountRef = useRef<HTMLSpanElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
 
   const metrics: DiffMetricRow[] = run?.diff?.metrics ?? [];
   const findings: DiffFinding[] = run?.diff?.findings ?? [];
@@ -37,7 +103,15 @@ export const DiffStage: FC<DiffStageProps> = ({
   const totalPiiScrubbed =
     run?.branch_a?.totals.pii_tokens_scrubbed ?? piiTokens.length;
 
+  const visibleMetrics = useMemo(
+    () => (showAllMetrics ? metrics : selectExecutiveMetrics(metrics, 4)),
+    [metrics, showAllMetrics]
+  );
+
+  const hiddenMetricsCount = Math.max(0, metrics.length - visibleMetrics.length);
+
   useEffect(() => {
+    if (!reasoningOpen) return;
     rollNumericText(
       piiCountRef.current,
       previousCountRef.current,
@@ -45,7 +119,27 @@ export const DiffStage: FC<DiffStageProps> = ({
       (v) => `${Math.round(v)} tokens scrubbed`
     );
     previousCountRef.current = totalPiiScrubbed;
-  }, [totalPiiScrubbed]);
+  }, [totalPiiScrubbed, reasoningOpen]);
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
+        setExportOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setExportOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [exportOpen]);
 
   const branchALabel = `Branch A (${run?.policy_a.name ?? 'Strict Audit'})`;
   const branchBLabel = `Branch B (${run?.policy_b?.name ?? 'Standard'})`;
@@ -57,8 +151,19 @@ export const DiffStage: FC<DiffStageProps> = ({
     ? 'Committing to Box'
     : `Commit Branch ${effectiveBranch.toUpperCase()} to Box`;
 
+  const hasConnectorNotes = Boolean(
+    run?.llm_summary?.summary ||
+      (run?.pinecone_hits && run.pinecone_hits.length > 0) ||
+      (run?.deepgram_transcripts && run.deepgram_transcripts.length > 0) ||
+      (run?.github_checks && run.github_checks.length > 0)
+  );
+
   return (
-    <section className="diff-stage" aria-label="Deterministic diff and evidence receipt">
+    <section
+      className="diff-stage"
+      aria-label="Deterministic diff and evidence receipt"
+      data-testid="diff-stage"
+    >
       <div className="diff-stage-top">
         <h2 className="section-heading">Deterministic Diff &amp; Evidence Receipt</h2>
 
@@ -105,7 +210,7 @@ export const DiffStage: FC<DiffStageProps> = ({
             </tr>
           </thead>
           <tbody>
-            {metrics.length === 0 ? (
+            {visibleMetrics.length === 0 ? (
               <tr>
                 <th scope="row">Awaiting sandbox run</th>
                 <td className="num-cell" data-col-label={branchALabel}>
@@ -123,7 +228,7 @@ export const DiffStage: FC<DiffStageProps> = ({
                 ) : null}
               </tr>
             ) : (
-              metrics.map((row) => (
+              visibleMetrics.map((row) => (
                 <tr key={row.key}>
                   <th scope="row">{row.label}</th>
                   <td
@@ -142,7 +247,7 @@ export const DiffStage: FC<DiffStageProps> = ({
                   ) : null}
                   {!isSingle ? (
                     <td className="num-cell" data-col-label="Delta">
-                      {row.delta !== null && row.delta !== '' && row.delta !== 0 ? (
+                      {hasMeaningfulDelta(row) ? (
                         <span className="delta-highlight mono-figure">
                           {formatMetricCell(row.delta, row.key, true)}
                         </span>
@@ -156,24 +261,29 @@ export const DiffStage: FC<DiffStageProps> = ({
             )}
           </tbody>
         </table>
-      </div>
 
-      <div className="pii-summary-bar" data-testid="pii-summary">
-        <div className="recovery-banner-left">
-          <IconLock className="proof-pill-icon" size={13} />
-          <span>Local PII redaction (vaulted in SQLite WAL, zero plaintext exposed):</span>
-          <span ref={piiCountRef} className="mono-figure">
-            {totalPiiScrubbed} tokens scrubbed
-          </span>
-        </div>
-
-        <div className="pii-token-list">
-          {piiTokens.slice(0, 4).map((item) => (
-            <span key={`${item.token}-${item.sha256}`} className="chip chip--secure mono-code">
-              {item.token}
+        {metrics.length > 4 ? (
+          <div className="diff-table-footer">
+            <button
+              type="button"
+              className="diff-metrics-toggle"
+              aria-expanded={showAllMetrics}
+              onClick={() => setShowAllMetrics((prev) => !prev)}
+              data-testid="diff-metrics-toggle"
+            >
+              <span>
+                {showAllMetrics
+                  ? 'Show top 4 metrics'
+                  : `+ Show all ${metrics.length} metrics`}
+              </span>
+            </button>
+            <span className="section-meta mono-figure">
+              {showAllMetrics
+                ? `${metrics.length} total`
+                : `${hiddenMetricsCount} additional`}
             </span>
-          ))}
-        </div>
+          </div>
+        ) : null}
       </div>
 
       <div className="reasoning-block">
@@ -193,6 +303,10 @@ export const DiffStage: FC<DiffStageProps> = ({
             <span className="chip">
               {findings.length} {findings.length === 1 ? 'citation' : 'citations'}
             </span>
+            <span className="chip chip--secure mono-figure">
+              <IconLock size={11} />
+              <span>{totalPiiScrubbed} PII vaulted</span>
+            </span>
             {firstReasoning ? (
               <span className="section-meta mono-hash">
                 sha256:{shortHash(firstReasoning.input_sha256, 12)}
@@ -209,6 +323,65 @@ export const DiffStage: FC<DiffStageProps> = ({
 
         {reasoningOpen ? (
           <div className="reasoning-drawer" data-testid="reasoning-drawer">
+            <div className="drawer-pii-row" data-testid="pii-summary">
+              <div className="recovery-banner-left">
+                <IconLock className="proof-pill-icon" size={13} />
+                <span>Local PII vault (SQLite WAL, zero plaintext exposed):</span>
+                <span ref={piiCountRef} className="mono-figure">
+                  {totalPiiScrubbed} tokens scrubbed
+                </span>
+              </div>
+
+              {piiTokens.length > 0 ? (
+                <div className="pii-token-list">
+                  {piiTokens.slice(0, 6).map((item) => (
+                    <span
+                      key={`${item.token}-${item.sha256}`}
+                      className="chip chip--secure mono-code"
+                    >
+                      {item.token}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+
+            {hasConnectorNotes ? (
+              <div className="drawer-connector-box" data-testid="connector-summary">
+                <div className="drawer-connector-head">
+                  <span>Executive Summary &amp; Connector Cross-Checks</span>
+                  <span className="chip chip--secure">
+                    {run?.llm_summary?.mode === 'live_gateway'
+                      ? 'Live Gateway'
+                      : 'Local Parity'}
+                  </span>
+                </div>
+
+                {run?.llm_summary?.summary ? (
+                  <p>{run.llm_summary.summary}</p>
+                ) : null}
+
+                {run?.pinecone_hits && run.pinecone_hits.length > 0 ? (
+                  <span className="section-meta mono-code">
+                    Pinecone memory: {run.pinecone_hits.length} prior run match(es)
+                  </span>
+                ) : null}
+
+                {run?.deepgram_transcripts && run.deepgram_transcripts.length > 0 ? (
+                  <span className="section-meta mono-code">
+                    Deepgram audio: {run.deepgram_transcripts.length} transcript(s) cross-checked
+                  </span>
+                ) : null}
+
+                {run?.github_checks?.[0] ? (
+                  <span className="section-meta mono-code">
+                    GitHub read-only: {run.github_checks[0].repo ?? 'repo'} (HTTP{' '}
+                    {run.github_checks[0].status ?? 200})
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+
             <ul className="finding-list">
               {findings.map((finding) => (
                 <li key={finding.id} className="finding-item">
@@ -248,9 +421,7 @@ export const DiffStage: FC<DiffStageProps> = ({
                       <span className="kv-key">Deterministic formula</span>
                       <span className="kv-val mono-code">
                         <mark className="context-mark">{finding.reasoning.formula}</mark> ={' '}
-                        {typeof finding.reasoning.computed_value === 'number'
-                          ? formatUsd(finding.reasoning.computed_value)
-                          : String(finding.reasoning.computed_value)}
+                        {formatFindingValue(finding.reasoning.computed_value, finding.category)}
                       </span>
                     </div>
 
@@ -302,48 +473,84 @@ export const DiffStage: FC<DiffStageProps> = ({
           </ul>
 
           <div className="section-meta">
-            Non-destructive check: <span className="mono-path">{commitReceipt.non_destructive_delete_check.attempted_path}</span> refused by gateway (source intact).
+            Non-destructive check:{' '}
+            <span className="mono-path">
+              {commitReceipt.non_destructive_delete_check.attempted_path}
+            </span>{' '}
+            refused ({formatHeaderTrace(commitReceipt.non_destructive_delete_check.header_trace)}).
           </div>
         </div>
       ) : null}
 
       <div className="stage-footer-bar">
-        <div className="export-group" role="group" aria-label="Export artifacts">
-          {activeRunId ? (
-            <>
+        <div className="popover-anchor" ref={exportMenuRef}>
+          <button
+            type="button"
+            className={`btn btn-compact ${exportOpen ? 'btn-surface' : 'btn-secondary'}`}
+            disabled={!activeRunId}
+            aria-expanded={exportOpen}
+            onClick={() => setExportOpen((prev) => !prev)}
+            data-testid="export-menu-trigger"
+          >
+            <IconDownload size={13} />
+            <span>Export</span>
+            <IconChevron
+              className={`chevron-caret ${exportOpen ? 'is-open' : ''}`}
+              size={12}
+            />
+          </button>
+
+          {exportOpen && activeRunId ? (
+            <div
+              className="export-menu-panel"
+              role="region"
+              aria-label="Export reconciliation artifacts"
+              data-testid="export-menu-panel"
+            >
               <a
-                className="btn btn-secondary btn-compact"
+                className="export-menu-item"
                 href={buildExportUrl(activeRunId, 'md', effectiveBranch)}
                 download
+                onClick={() => setExportOpen(false)}
+                data-testid="export-link-md"
               >
-                <IconDownload size={12} />
-                <span>Dossier MD</span>
+                <span>Audit Dossier</span>
+                <span className="export-menu-ext mono-code">.md</span>
               </a>
               <a
-                className="btn btn-secondary btn-compact"
+                className="export-menu-item"
                 href={buildExportUrl(activeRunId, 'csv', effectiveBranch)}
                 download
+                onClick={() => setExportOpen(false)}
+                data-testid="export-link-csv"
               >
-                <IconDownload size={12} />
-                <span>Ledger CSV</span>
+                <span>Ledger Table</span>
+                <span className="export-menu-ext mono-code">.csv</span>
               </a>
               <a
-                className="btn btn-secondary btn-compact"
+                className="export-menu-item"
                 href={buildExportUrl(activeRunId, 'redacted_pdf', effectiveBranch)}
                 download
+                onClick={() => setExportOpen(false)}
+                data-testid="export-link-redacted_pdf"
               >
-                <IconShield size={12} />
-                <span>Redacted PDF</span>
+                <span className="recovery-banner-left">
+                  <IconShield size={12} />
+                  <span>Redacted PDF</span>
+                </span>
+                <span className="export-menu-ext mono-code">.pdf</span>
               </a>
               <a
-                className="btn btn-secondary btn-compact"
+                className="export-menu-item"
                 href={buildExportUrl(activeRunId, 'json', effectiveBranch)}
                 download
+                onClick={() => setExportOpen(false)}
+                data-testid="export-link-json"
               >
-                <IconDownload size={12} />
-                <span>JSON</span>
+                <span>Full Telemetry</span>
+                <span className="export-menu-ext mono-code">.json</span>
               </a>
-            </>
+            </div>
           ) : null}
         </div>
 
