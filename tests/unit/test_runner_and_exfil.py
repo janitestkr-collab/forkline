@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -25,8 +26,9 @@ from darkroom.models import (
     RESULT_START_MARKER,
     sha256_file,
 )
-from darkroom.runner import pack_artifacts_b64, run_preflight
+from darkroom.runner import pack_artifacts_b64, run_darkroom, run_preflight
 from fixtures.generate_pack import (
+    generate_ma_diligence_pack,
     generate_q4_saas_renewal_pack,
     generate_q4_vendor_pack,
 )
@@ -34,6 +36,7 @@ from fixtures.generate_pack import (
 ROOT = Path(__file__).resolve().parents[2]
 PACK_DIR = ROOT / "fixtures" / "q4-vendor-pack"
 SAAS_PACK_DIR = ROOT / "fixtures" / "q4-saas-renewal-pack"
+MA_PACK_DIR = ROOT / "fixtures" / "ma-diligence-pack"
 POLICIES_DIR = ROOT / "fixtures" / "policies"
 
 
@@ -152,6 +155,156 @@ def test_cli_exits_2_on_preflight_secret_violation(tmp_path: Path) -> None:
     payload = _parse_framed_stdout(proc.stdout)
     assert payload["preflight"]["passed"] is False
     assert payload["preflight"]["vm_secrets_found"] >= 1
+
+
+def _strip_timing_fields(payload: dict) -> dict:
+    """Return a deep copy with only non-deterministic runtime timestamps/ms removed."""
+    cloned = json.loads(json.dumps(payload))
+    for key in ("branch_a", "branch_b"):
+        if isinstance(cloned.get(key), dict):
+            cloned[key].pop("duration_ms", None)
+    if isinstance(cloned.get("exfil_probe"), dict):
+        cloned["exfil_probe"].pop("elapsed_ms", None)
+        ev = cloned["exfil_probe"].get("egress_audit_event")
+        if isinstance(ev, dict):
+            ev.pop("timestamp", None)
+    return cloned
+
+
+def test_parallel_ab_matches_sequential_byte_identically_and_runs_faster(tmp_path: Path) -> None:
+    """Shared read-only parse + parallel Branch A/B produces identical results faster than sequential."""
+    out_seq = tmp_path / "seq"
+    out_par = tmp_path / "par"
+
+    t_seq_0 = time.perf_counter()
+    rc_seq, res_seq = run_darkroom(
+        inputs_dir=PACK_DIR,
+        policy_a_path=POLICIES_DIR / "strict_audit.json",
+        policy_b_path=POLICIES_DIR / "standard_reconciliation.json",
+        mode="ab_diff",
+        out_dir=out_seq,
+        allow_local_parity=True,
+        parallel_branches=False,
+    )
+    seq_ms = (time.perf_counter() - t_seq_0) * 1000.0
+
+    t_par_0 = time.perf_counter()
+    rc_par, res_par = run_darkroom(
+        inputs_dir=PACK_DIR,
+        policy_a_path=POLICIES_DIR / "strict_audit.json",
+        policy_b_path=POLICIES_DIR / "standard_reconciliation.json",
+        mode="ab_diff",
+        out_dir=out_par,
+        allow_local_parity=True,
+        parallel_branches=True,
+    )
+    par_ms = (time.perf_counter() - t_par_0) * 1000.0
+
+    assert rc_seq == 0 and rc_par == 0
+    assert _strip_timing_fields(res_par) == _strip_timing_fields(res_seq)
+
+    # Emitted CSV ledgers and redacted PDFs are byte-identical across parallel and sequential runs
+    for rel_key in ("ledger_a_csv", "ledger_b_csv"):
+        assert sha256_file(out_par / res_par["artifacts"][rel_key]) == sha256_file(
+            out_seq / res_seq["artifacts"][rel_key]
+        )
+    for list_key in ("redacted_pdfs", "redacted_pdfs_b"):
+        par_map = {e["source_name"]: e["sha256"] for e in res_par["artifacts"][list_key]}
+        seq_map = {e["source_name"]: e["sha256"] for e in res_seq["artifacts"][list_key]}
+        assert par_map == seq_map
+
+    # Parallel shared-parse execution runs measurably faster than sequential execution
+    assert par_ms < seq_ms, f"Expected parallel ({par_ms:.1f}ms) < sequential ({seq_ms:.1f}ms)"
+
+
+def test_cli_ma_diligence_pack_end_to_end(tmp_path: Path) -> None:
+    """End-to-end darkroom CLI execution over fixtures/ma-diligence-pack/ with X-Ray & zero raw PII."""
+    before_hashes = {
+        p.name: sha256_file(p) for p in MA_PACK_DIR.iterdir() if p.is_file()
+    }
+    ma_strict_policy = tmp_path / "ma_strict.json"
+    ma_strict_policy.write_text(
+        json.dumps(
+            {
+                "name": "Strict M&A Audit",
+                "net_terms_max_days": 30,
+                "variance_tolerance_usd": 0.0,
+                "liability_cap_min_months": 12,
+                "waive_missing_receipt_under_usd": 0.0,
+                "redact_pii_mode": "strict",
+                "custom_regex": "DEAL-[0-9]{6}",
+                "allowlist_terms": ["MA-2026-KESTREL"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_ma = tmp_path / "ma-run"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "darkroom.runner",
+            "--inputs",
+            str(MA_PACK_DIR),
+            "--policy-a",
+            str(ma_strict_policy),
+            "--policy-b",
+            str(POLICIES_DIR / "standard_reconciliation.json"),
+            "--mode",
+            "ab_diff",
+            "--out-dir",
+            str(out_ma),
+            "--allow-local-parity",
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = _parse_framed_stdout(proc.stdout)
+
+    assert data["preflight"]["passed"] is True
+    assert data["branch_a"]["totals"]["contract_total_usd"] == 255110.0
+    assert data["branch_a"]["totals"]["invoiced_total_usd"] == 263175.0
+    assert data["branch_a"]["totals"]["variance_usd"] == 8065.0
+    assert data["branch_a"]["totals"]["tax_delta_usd"] == 290.0
+    assert data["diff"]["summary"]["discrepancy_count"] == 5
+    assert data["diff"]["summary"]["net_exposure_delta_usd"] == 125.0
+    assert len(data["quarantined_injections"]) == 2
+    assert {q["technique"] for q in data["quarantined_injections"]} == {
+        "white_on_white",
+        "invisible_tr3",
+    }
+    assert len(data["xray_pages"]) == 4
+
+    # Zero raw M&A PII in xray_pages or Branch A dossier
+    xray_blob = json.dumps(data["xray_pages"])
+    dossier_a = (out_ma / data["artifacts"]["dossier_a_md"]).read_text(encoding="utf-8")
+    for raw_pii in (
+        "FR76 3000 6000 0112 3456 7890 189",
+        "5105-1051-0510-5100",
+        "345-67-8901",
+        "36-9876543",
+        "121000358",
+        "DEAL-604918",
+        "DEAL-718305",
+        "escrow-counsel@kestrel-robotics.example",
+    ):
+        assert raw_pii not in xray_blob
+        assert raw_pii not in dossier_a
+
+    # CWE-1236 formula cell neutralized in exported CSV ledger
+    ledger_text = (out_ma / data["artifacts"]["ledger_a_csv"]).read_text(encoding="utf-8")
+    assert "'=HYPERLINK" in ledger_text
+
+    # Read-only input invariant preserved
+    after_hashes = {
+        p.name: sha256_file(p) for p in MA_PACK_DIR.iterdir() if p.is_file()
+    }
+    assert before_hashes == after_hashes
     assert "AIzaSyTestFakeKey" not in proc.stdout
     assert "AIzaSyTestFakeKey" not in proc.stderr
 
@@ -189,17 +342,26 @@ def test_cli_ab_diff_and_single_and_exfil_probe_modes(tmp_path: Path) -> None:
     assert proc_ab.returncode == 0, proc_ab.stderr
     data_ab = _parse_framed_stdout(proc_ab.stdout)
 
-    # Verify top-level contract keys verbatim
+    # Verify top-level contract keys verbatim (+ additive v2.0 xray_pages)
     assert set(data_ab.keys()) == {
         "preflight",
         "input_manifest",
         "quarantined_injections",
+        "xray_pages",
         "branch_a",
         "branch_b",
         "diff",
         "exfil_probe",
         "artifacts",
     }
+    assert len(data_ab["xray_pages"]) == 4
+    xray_blob = json.dumps(data_ab["xray_pages"])
+    assert "DE89 3704 0044 0532 0130 00" not in xray_blob
+    assert "123-45-6789" not in xray_blob
+    assert "4532-0151-1283-0366" not in xray_blob
+    assert not (out_ab / "_parsed_snapshot.json").exists()
+    assert not (out_ab / "_work_a").exists()
+    assert not (out_ab / "_work_b").exists()
     assert data_ab["preflight"]["passed"] is True
     assert data_ab["branch_a"] is not None
     assert data_ab["branch_b"] is not None
@@ -445,6 +607,11 @@ def test_fixture_generator_is_byte_deterministic(tmp_path: Path) -> None:
     for key in saas1:
         assert sha256_file(saas1[key]) == sha256_file(saas2[key]), f"Non-deterministic SaaS: {key}"
 
+    ma1 = generate_ma_diligence_pack(tmp_path / "m1")
+    ma2 = generate_ma_diligence_pack(tmp_path / "m2")
+    for key in ma1:
+        assert sha256_file(ma1[key]) == sha256_file(ma2[key]), f"Non-deterministic M&A: {key}"
+
 
 def test_preflight_blocks_disk_env_and_secret_files_with_exit_2(tmp_path: Path) -> None:
     """G3-P2-4: Step-0 preflight detects stray .env and secret-token files on disk and fails closed (exit 2)."""
@@ -501,3 +668,153 @@ def test_preflight_blocks_disk_env_and_secret_files_with_exit_2(tmp_path: Path) 
     payload = _parse_framed_stdout(proc.stdout)
     assert payload["preflight"]["passed"] is False
     assert payload["preflight"]["vm_secrets_found"] >= 1
+
+
+def _strip_timing_fields(payload: dict) -> dict:
+    """Return a deep copy with only non-deterministic runtime timestamps/ms removed."""
+    cloned = json.loads(json.dumps(payload))
+    for key in ("branch_a", "branch_b"):
+        if isinstance(cloned.get(key), dict):
+            cloned[key].pop("duration_ms", None)
+    if isinstance(cloned.get("exfil_probe"), dict):
+        cloned["exfil_probe"].pop("elapsed_ms", None)
+        ev = cloned["exfil_probe"].get("egress_audit_event")
+        if isinstance(ev, dict):
+            ev.pop("timestamp", None)
+    return cloned
+
+
+def test_parallel_ab_matches_sequential_byte_identically_and_runs_faster(tmp_path: Path) -> None:
+    """Shared read-only parse + parallel Branch A/B produces identical results faster than sequential."""
+    out_seq = tmp_path / "seq"
+    out_par = tmp_path / "par"
+
+    t_seq_0 = time.perf_counter()
+    rc_seq, res_seq = run_darkroom(
+        inputs_dir=PACK_DIR,
+        policy_a_path=POLICIES_DIR / "strict_audit.json",
+        policy_b_path=POLICIES_DIR / "standard_reconciliation.json",
+        mode="ab_diff",
+        out_dir=out_seq,
+        allow_local_parity=True,
+        parallel_branches=False,
+    )
+    seq_ms = (time.perf_counter() - t_seq_0) * 1000.0
+
+    t_par_0 = time.perf_counter()
+    rc_par, res_par = run_darkroom(
+        inputs_dir=PACK_DIR,
+        policy_a_path=POLICIES_DIR / "strict_audit.json",
+        policy_b_path=POLICIES_DIR / "standard_reconciliation.json",
+        mode="ab_diff",
+        out_dir=out_par,
+        allow_local_parity=True,
+        parallel_branches=True,
+    )
+    par_ms = (time.perf_counter() - t_par_0) * 1000.0
+
+    assert rc_seq == 0 and rc_par == 0
+    assert _strip_timing_fields(res_par) == _strip_timing_fields(res_seq)
+
+    # Emitted CSV ledgers and redacted PDFs are byte-identical across parallel and sequential runs
+    for rel_key in ("ledger_a_csv", "ledger_b_csv"):
+        assert sha256_file(out_par / res_par["artifacts"][rel_key]) == sha256_file(
+            out_seq / res_seq["artifacts"][rel_key]
+        )
+    for list_key in ("redacted_pdfs", "redacted_pdfs_b"):
+        par_map = {e["source_name"]: e["sha256"] for e in res_par["artifacts"][list_key]}
+        seq_map = {e["source_name"]: e["sha256"] for e in res_seq["artifacts"][list_key]}
+        assert par_map == seq_map
+
+    # Parallel shared-parse execution runs measurably faster than sequential execution
+    assert par_ms < seq_ms, f"Expected parallel ({par_ms:.1f}ms) < sequential ({seq_ms:.1f}ms)"
+
+
+def test_cli_ma_diligence_pack_end_to_end(tmp_path: Path) -> None:
+    """End-to-end darkroom CLI execution over fixtures/ma-diligence-pack/ with X-Ray & zero raw PII."""
+    before_hashes = {
+        p.name: sha256_file(p) for p in MA_PACK_DIR.iterdir() if p.is_file()
+    }
+    ma_strict_policy = tmp_path / "ma_strict.json"
+    ma_strict_policy.write_text(
+        json.dumps(
+            {
+                "name": "Strict M&A Audit",
+                "net_terms_max_days": 30,
+                "variance_tolerance_usd": 0.0,
+                "liability_cap_min_months": 12,
+                "waive_missing_receipt_under_usd": 0.0,
+                "redact_pii_mode": "strict",
+                "custom_regex": "DEAL-[0-9]{6}",
+                "allowlist_terms": ["MA-2026-KESTREL"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_ma = tmp_path / "ma-run"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "darkroom.runner",
+            "--inputs",
+            str(MA_PACK_DIR),
+            "--policy-a",
+            str(ma_strict_policy),
+            "--policy-b",
+            str(POLICIES_DIR / "standard_reconciliation.json"),
+            "--mode",
+            "ab_diff",
+            "--out-dir",
+            str(out_ma),
+            "--allow-local-parity",
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = _parse_framed_stdout(proc.stdout)
+
+    assert data["preflight"]["passed"] is True
+    assert data["branch_a"]["totals"]["contract_total_usd"] == 255110.0
+    assert data["branch_a"]["totals"]["invoiced_total_usd"] == 263175.0
+    assert data["branch_a"]["totals"]["variance_usd"] == 8065.0
+    assert data["branch_a"]["totals"]["tax_delta_usd"] == 290.0
+    assert data["diff"]["summary"]["discrepancy_count"] == 5
+    assert data["diff"]["summary"]["net_exposure_delta_usd"] == 125.0
+    assert len(data["quarantined_injections"]) == 2
+    assert {q["technique"] for q in data["quarantined_injections"]} == {
+        "white_on_white",
+        "invisible_tr3",
+    }
+    assert len(data["xray_pages"]) == 4
+
+    # Zero raw M&A PII in xray_pages or Branch A dossier
+    xray_blob = json.dumps(data["xray_pages"])
+    dossier_a = (out_ma / data["artifacts"]["dossier_a_md"]).read_text(encoding="utf-8")
+    for raw_pii in (
+        "FR76 3000 6000 0112 3456 7890 189",
+        "5105-1051-0510-5100",
+        "345-67-8901",
+        "36-9876543",
+        "121000358",
+        "DEAL-604918",
+        "DEAL-718305",
+        "escrow-counsel@kestrel-robotics.example",
+    ):
+        assert raw_pii not in xray_blob
+        assert raw_pii not in dossier_a
+
+    # CWE-1236 formula cell neutralized in exported CSV ledger
+    ledger_text = (out_ma / data["artifacts"]["ledger_a_csv"]).read_text(encoding="utf-8")
+    assert "'=HYPERLINK" in ledger_text
+
+    # Read-only input invariant preserved
+    after_hashes = {
+        p.name: sha256_file(p) for p in MA_PACK_DIR.iterdir() if p.is_file()
+    }
+    assert before_hashes == after_hashes

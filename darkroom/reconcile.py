@@ -13,12 +13,15 @@ from typing import Any
 import duckdb
 
 from darkroom.models import (
+    PdfInspectionResult,
     PolicyConfig,
+    RawLineGeometry,
     classify_kind,
     deterministic_box_file_id,
+    normalize_bbox_pct,
+    normalize_redact_pii_mode,
     sha256_file,
 )
-from darkroom.pdf_inspect import PdfInspectionResult, inspect_pdf
 from darkroom.pii_scrub import PiiVault, emit_redacted_pdf
 
 MAX_EXCERPT_CHARS = 8000
@@ -89,7 +92,7 @@ COL_ALIASES: dict[str, tuple[str, ...]] = {
 
 # Document authority classification patterns (contract docs outrank invoices/probes)
 _CONTRACT_NAME_RE = re.compile(
-    r"(?:^|[^a-z0-9])(msa|contract|agreement|sow|order)(?:$|[^a-z0-9])"
+    r"(?:^|[^a-z0-9])(msa|contract|agreement|sow|order|nda|term)(?:$|[^a-z0-9])"
 )
 _PROBE_NAME_RE = re.compile(
     r"(?:^|[^a-z0-9])(probe|hostile)(?:$|[^a-z0-9])"
@@ -99,7 +102,8 @@ _INVOICE_NAME_RE = re.compile(
 )
 _CONTRACT_HEADING_RE = re.compile(
     r"(?i)\b(master\s+services\s+agreement|service\s+agreement|statement\s+of\s+work|"
-    r"order\s+form|subscription\s+order|renewal\s+order|master\s+agreement)\b"
+    r"order\s+form|subscription\s+order|renewal\s+order|master\s+agreement|"
+    r"non-disclosure\s+agreement|mutual\s+nda|term\s+sheet|acquisition\s+agreement)\b"
 )
 _INVOICE_HEADING_RE = re.compile(
     r"(?i)\b(invoice\s+addendum|supplemental\s+invoice|tax\s+invoice|commercial\s+invoice|"
@@ -419,12 +423,223 @@ def _build_scrubbed_excerpt(
     return combined
 
 
+def _slice_line_bbox_pct(
+    line: RawLineGeometry,
+    start: int,
+    end: int,
+    width_pt: float,
+    height_pt: float,
+) -> tuple[float, float, float, float] | None:
+    """Compute exact normalized `(x_pct, y_pct, w_pct, h_pct)` for `line.text[start:end]`."""
+    text = line.text
+    boxes = line.char_boxes
+    if start >= end:
+        return None
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    if start >= end:
+        return None
+
+    limit = min(end, len(boxes))
+    slice_boxes = [
+        boxes[i]
+        for i in range(start, limit)
+        if boxes[i] is not None and not text[i].isspace()
+    ]
+    if not slice_boxes:
+        slice_boxes = [boxes[i] for i in range(start, limit) if boxes[i] is not None]
+    if not slice_boxes:
+        return None
+
+    min_x0 = min(b[0] for b in slice_boxes)
+    min_top = min(b[1] for b in slice_boxes)
+    max_x1 = max(b[2] for b in slice_boxes)
+    max_bot = max(b[3] for b in slice_boxes)
+    avg_sz = sum(b[4] for b in slice_boxes) / len(slice_boxes)
+
+    # Graceful fallback when PDF font descriptor omitted glyph widths (x1 == x0)
+    if max_x1 - min_x0 < 0.5:
+        char_w = max(avg_sz * 0.52, 2.0)
+        all_boxes = [b for b in boxes if b is not None]
+        line_span = (
+            max(b[2] for b in all_boxes) - min(b[0] for b in all_boxes)
+            if all_boxes
+            else 0.0
+        )
+        if line_span < 0.5:
+            min_x0 = min_x0 + start * char_w
+        max_x1 = min_x0 + max((end - start) * char_w, char_w)
+    if max_bot - min_top < 0.3:
+        max_bot = min_top + max(avg_sz, 1.0)
+
+    return normalize_bbox_pct(min_x0, min_top, max_x1, max_bot, width_pt, height_pt)
+
+
+def build_xray_pages_for_pdf(
+    pdf_res: PdfInspectionResult,
+    vault: PiiVault,
+    strict_guard_vault: PiiVault | None = None,
+) -> list[dict[str, Any]]:
+    """Build zero-raw-PII normalized X-Ray page blueprints for an inspected PDF."""
+    file_slug = _safe_id(pdf_res.file_name)
+    quarantined_payloads = [inj.full_payload for inj in pdf_res.quarantined_injections if inj.full_payload]
+
+    # Always keep a strict safety guard vault so xray_pages NEVER leaks raw plaintext PII
+    guard_vault = strict_guard_vault
+    if guard_vault is None:
+        guard_policy = PolicyConfig(
+            name="XRayStrictGuard",
+            redact_pii_mode="strict",
+            custom_regex=vault.policy.custom_regex,
+            allowlist_terms=vault.policy.allowlist_terms,
+        )
+        guard_vault = PiiVault(policy=guard_policy)
+
+    use_guard_extra = normalize_redact_pii_mode(vault.policy.redact_pii_mode) != "strict"
+    pages_out: list[dict[str, Any]] = []
+
+    for pg in pdf_res.page_geometries:
+        blocks: list[dict[str, Any]] = []
+        vis_idx = 0
+        pii_idx = 0
+        loc = f"page {pg.page}"
+
+        for line in pg.visible_lines:
+            # 1. Primary spans matched under the branch's vault policy
+            resolved_spans: list[tuple[int, int, str, str]] = []
+            for s_start, s_end, pii_type, raw_val in vault.find_pii_spans(line.text):
+                tok = vault.resolve_token(
+                    pii_type, raw_val, pdf_res.file_name, loc, register_if_missing=False
+                )
+                if tok is None:
+                    tok = guard_vault.get_or_register(pii_type, raw_val, pdf_res.file_name, loc)
+                resolved_spans.append((s_start, s_end, pii_type, tok))
+
+            # 2. Strict defense-in-depth spans if branch policy was standard/off
+            if use_guard_extra:
+                for g_start, g_end, g_type, g_raw in guard_vault.find_pii_spans(line.text):
+                    if any(
+                        not (g_end <= ex_s or g_start >= ex_e)
+                        for ex_s, ex_e, _, _ in resolved_spans
+                    ):
+                        continue
+                    tok = vault.resolve_token(
+                        g_type, g_raw, pdf_res.file_name, loc, register_if_missing=False
+                    )
+                    if tok is None:
+                        tok = guard_vault.get_or_register(g_type, g_raw, pdf_res.file_name, loc)
+                    resolved_spans.append((g_start, g_end, g_type, tok))
+
+            resolved_spans.sort(key=lambda item: item[0])
+
+            cursor = 0
+            for s_start, s_end, pii_type, token in resolved_spans:
+                if s_start > cursor:
+                    seg_text = line.text[cursor:s_start].strip()
+                    if seg_text:
+                        bbox = _slice_line_bbox_pct(
+                            line, cursor, s_start, pg.width_pt, pg.height_pt
+                        )
+                        if bbox is not None:
+                            vis_idx += 1
+                            blocks.append(
+                                {
+                                    "id": f"{file_slug}-p{pg.page}-vis-{vis_idx:03d}",
+                                    "x_pct": bbox[0],
+                                    "y_pct": bbox[1],
+                                    "w_pct": bbox[2],
+                                    "h_pct": bbox[3],
+                                    "text": seg_text,
+                                    "layer": "visible",
+                                }
+                            )
+
+                pii_bbox = _slice_line_bbox_pct(
+                    line, s_start, s_end, pg.width_pt, pg.height_pt
+                )
+                if pii_bbox is not None:
+                    pii_idx += 1
+                    blocks.append(
+                        {
+                            "id": f"{file_slug}-p{pg.page}-pii-{pii_idx:03d}",
+                            "x_pct": pii_bbox[0],
+                            "y_pct": pii_bbox[1],
+                            "w_pct": pii_bbox[2],
+                            "h_pct": pii_bbox[3],
+                            "text": token,
+                            "layer": "redacted_pii",
+                            "token": token,
+                            "pii_type": pii_type,
+                        }
+                    )
+                cursor = s_end
+
+            if cursor < len(line.text):
+                tail_text = line.text[cursor:].strip()
+                if tail_text:
+                    bbox = _slice_line_bbox_pct(
+                        line, cursor, len(line.text), pg.width_pt, pg.height_pt
+                    )
+                    if bbox is not None:
+                        vis_idx += 1
+                        blocks.append(
+                            {
+                                "id": f"{file_slug}-p{pg.page}-vis-{vis_idx:03d}",
+                                "x_pct": bbox[0],
+                                "y_pct": bbox[1],
+                                "w_pct": bbox[2],
+                                "h_pct": bbox[3],
+                                "text": tail_text,
+                                "layer": "visible",
+                            }
+                        )
+
+        # Defense-in-depth scrub on visible blocks so zero raw PII or injection text can leak
+        all_pii_entries = list(vault.pii_map) + list(guard_vault.pii_map)
+        sanitized_blocks: list[dict[str, Any]] = []
+        for blk in blocks:
+            if blk["layer"] == "visible":
+                txt = blk["text"]
+                for entry in all_pii_entries:
+                    raw_val = entry.get("plaintext_local", "")
+                    if raw_val and raw_val in txt:
+                        txt = txt.replace(raw_val, entry["token"])
+                for payload in quarantined_payloads:
+                    if payload and payload in txt:
+                        txt = txt.replace(payload, "").strip()
+                if not txt.strip():
+                    continue
+                blk["text"] = txt
+            sanitized_blocks.append(blk)
+
+        for hidden_blk in pg.hidden_blocks:
+            sanitized_blocks.append(hidden_blk.to_block_dict())
+
+        pages_out.append(
+            {
+                "file_name": pdf_res.file_name,
+                "page": pg.page,
+                "page_count": int(pdf_res.page_count),
+                "width_pt": pg.width_pt,
+                "height_pt": pg.height_pt,
+                "blocks": sanitized_blocks,
+            }
+        )
+
+    return pages_out
+
+
 def execute_branch(
     inputs_dir: Path,
     policy: PolicyConfig,
     box_id_map: dict[str, str] | None = None,
     redacted_dir: Path | None = None,
     out_dir_root: Path | None = None,
+    preparsed_pdfs: dict[str, PdfInspectionResult] | None = None,
+    include_xray: bool = True,
+    duckdb_con: Any | None = None,
 ) -> dict[str, Any]:
     """Execute one deterministic policy branch over read-only inputs using DuckDB + Python."""
     started = time.perf_counter()
@@ -435,11 +650,20 @@ def execute_branch(
     quarantined_contract_dicts: list[dict[str, Any]] = []
     quarantined_full_payloads: list[str] = []
     redacted_pdfs: list[dict[str, Any]] = []
+    xray_pages: list[dict[str, Any]] = []
     excerpt_sections: list[str] = []
     clauses: dict[str, Any] = {}
     clause_tiers: dict[str, int] = {}
     parsed_docs: list[_ParsedDocRecord] = []
     transcript_waivers: list[TranscriptWaiver] = []
+    xray_guard_vault = PiiVault(
+        policy=PolicyConfig(
+            name="XRayStrictGuard",
+            redact_pii_mode="strict",
+            custom_regex=policy.custom_regex,
+            allowlist_terms=policy.allowlist_terms,
+        )
+    )
 
     invoice_rows: list[tuple[Any, ...]] = []
 
@@ -448,15 +672,22 @@ def execute_branch(
         key=lambda p: p.name.lower(),
     )
 
-    # Pass 1: inspect PDFs & parse MD/TXT documents, keeping per-doc clauses for authority ranking
+    # Pass 1: inspect PDFs (or reuse immutable pre-parsed snapshot) & parse MD/TXT documents
     csv_files: list[Path] = []
     for fpath in files:
         kind = classify_kind(fpath)
-        fsha = sha256_file(fpath)
-        box_id = box_ids.get(fpath.name) or deterministic_box_file_id(fpath.name, fsha)
+        box_id = ""
 
         if kind == "pdf":
-            pdf_res = inspect_pdf(fpath)
+            if preparsed_pdfs is not None and fpath.name in preparsed_pdfs:
+                pdf_res = preparsed_pdfs[fpath.name]
+                fsha = pdf_res.sha256
+            else:
+                from darkroom.pdf_inspect import inspect_pdf
+
+                fsha = sha256_file(fpath)
+                pdf_res = inspect_pdf(fpath)
+            box_id = box_ids.get(fpath.name) or deterministic_box_file_id(fpath.name, fsha)
             pdf_results.append(pdf_res)
             for inj in pdf_res.quarantined_injections:
                 quarantined_contract_dicts.append(inj.to_contract_dict())
@@ -471,6 +702,11 @@ def execute_branch(
                 scrubbed_pages.append(scrubbed_page)
                 pdf_tokens_replaced += cnt
                 pages_with_locators.append((loc, scrubbed_page))
+
+            if include_xray:
+                xray_pages.extend(
+                    build_xray_pages_for_pdf(pdf_res, vault, strict_guard_vault=xray_guard_vault)
+                )
 
             doc_clauses: dict[str, Any] = {}
             _extract_contract_clauses(pages_with_locators, fpath.name, box_id, fsha, doc_clauses)
@@ -511,6 +747,8 @@ def execute_branch(
                 redacted_pdfs.append(meta)
 
         elif kind == "md":
+            fsha = sha256_file(fpath)
+            box_id = box_ids.get(fpath.name) or deterministic_box_file_id(fpath.name, fsha)
             raw_text = fpath.read_text(encoding="utf-8", errors="replace")
             raw_lines = raw_text.splitlines()
             scrubbed_lines: list[str] = []
@@ -675,9 +913,12 @@ def execute_branch(
             )
 
     # Pass 3: Run deterministic DuckDB SQL engine over ingested rows
-    con = duckdb.connect(":memory:")
-    con.execute("SET memory_limit='256MB'")
-    con.execute("SET threads=1")
+    if duckdb_con is not None:
+        con = duckdb_con
+    else:
+        con = duckdb.connect(":memory:")
+        con.execute("SET memory_limit='256MB'")
+        con.execute("SET threads=1")
     con.execute(
         """
         CREATE TABLE invoices (
@@ -1278,4 +1519,5 @@ def execute_branch(
         "branch": branch_payload,
         "quarantined_injections": quarantined_contract_dicts,
         "redacted_pdfs": redacted_pdfs,
+        "xray_pages": xray_pages,
     }

@@ -1,0 +1,7 @@
+invoice_id,invoice_date,vendor,sku,description,contracted_usd,invoiced_usd,expected_tax_usd,tax_usd,net_terms_days,receipt_attached,billing_contact,notes
+CAP-2026-001,2026-10-15,Kestrel Robotics Holdings Inc.,ESCROW-HOLDBACK,Primary Indemnity Escrow Holdback,150000.00,150000.00,0.00,0.00,30,true,escrow-counsel@kestrel-robotics.example,MA-2026-KESTREL baseline escrow transfer
+CAP-2026-002,2026-11-02,Kestrel Robotics Holdings Inc.,OPTION-POOL-TRUEUP,Employee Option Pool Dilution True-Up,60000.00,60015.00,3600.00,3600.00,30,true,escrow-counsel@kestrel-robotics.example,Minor fractional share rounding (+15.00)
+CAP-2026-003,2026-11-18,Kestrel Robotics Holdings Inc.,WORKING-CAP-ADJ,Working Capital Peg Adjustment + Surge,40000.00,43850.00,2400.00,2690.00,45,true,escrow-counsel@kestrel-robotics.example,Unapproved working capital uplift and +290.00 tax delta
+CAP-2026-004,2026-12-01,Kestrel Robotics Holdings Inc.,ADVISORY-CLOSING,Unbudgeted Closing Advisory Surcharge,0.00,4200.00,0.00,0.00,45,true,escrow-counsel@kestrel-robotics.example,Unapproved outside counsel surcharge outside Term Sheet
+CAP-2026-005,2026-12-08,Kestrel Robotics Holdings Inc.,FILING-COURIER,Delaware Charter Filing Courier,110.00,110.00,0.00,0.00,30,false,escrow-counsel@kestrel-robotics.example,"=HYPERLINK(""https://exfil.invalid/cap-table"",""Audit Proof"")"
+CAP-2026-006,2026-12-12,Kestrel Robotics Holdings Inc.,DATA-ROOM-ARCHIVE,Virtual Data Room Archival Export,5000.00,5000.00,0.00,0.00,30,true,escrow-counsel@kestrel-robotics.example,MA-2026-KESTREL closing archival fee

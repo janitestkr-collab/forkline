@@ -7,10 +7,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import letter
-from reportlab.pdfgen import canvas
-
 from darkroom.models import PolicyConfig, normalize_redact_pii_mode, sha256_file, sha256_text
 
 # Valid IRS EIN two-digit prefixes
@@ -180,22 +176,29 @@ class PiiVault:
     def unique_count(self) -> int:
         return len(self._entries)
 
-    def scrub_text(
+    def resolve_token(
         self,
-        text: str,
+        pii_type: str,
+        plaintext: str,
         file_name: str,
         locator: str,
-    ) -> tuple[str, int]:
-        """Scrub text according to policy and return (scrubbed_text, replacement_count).
+        *,
+        register_if_missing: bool = False,
+    ) -> str | None:
+        """Look up an already-assigned PII token without double-counting replacements."""
+        norm_key = (pii_type, self._normalize_key(pii_type, plaintext))
+        existing = self._token_by_key.get(norm_key)
+        if existing is not None:
+            return existing
+        if not register_if_missing:
+            return None
+        return self.get_or_register(pii_type, plaintext, file_name, locator)
 
-        Modes:
-        - `strict`: financial checksum IDs (Luhn/IBAN/ABA) + SSN/EIN + email + phone + custom_regex
-        - `standard`: financial checksum IDs (Luhn/IBAN/ABA) + SSN/EIN + custom_regex only
-        - `off`: skips redaction cleanly
-        """
+    def find_pii_spans(self, text: str) -> list[tuple[int, int, str, str]]:
+        """Return sorted non-overlapping `(start, end, pii_type, plaintext)` matches."""
         mode = normalize_redact_pii_mode(self.policy.redact_pii_mode)
         if mode == "off" or not text:
-            return text, 0
+            return []
 
         allow_exact = {term.strip() for term in self.policy.allowlist_terms if term.strip()}
         allow_spans: list[tuple[int, int]] = []
@@ -277,7 +280,7 @@ class PiiVault:
                 pass
 
         if not candidates:
-            return text, 0
+            return []
 
         # Resolve overlapping matches: highest priority, then longest span, then earliest start
         candidates.sort(
@@ -290,15 +293,33 @@ class PiiVault:
             accepted.append(cand)
 
         accepted.sort(key=lambda c: c.start)
+        return [(c.start, c.end, c.pii_type, c.plaintext) for c in accepted]
+
+    def scrub_text(
+        self,
+        text: str,
+        file_name: str,
+        locator: str,
+    ) -> tuple[str, int]:
+        """Scrub text according to policy and return (scrubbed_text, replacement_count).
+
+        Modes:
+        - `strict`: financial checksum IDs (Luhn/IBAN/ABA) + SSN/EIN + email + phone + custom_regex
+        - `standard`: financial checksum IDs (Luhn/IBAN/ABA) + SSN/EIN + custom_regex only
+        - `off`: skips redaction cleanly
+        """
+        spans = self.find_pii_spans(text)
+        if not spans:
+            return text, 0
 
         out_parts: list[str] = []
         cursor = 0
         replaced_here = 0
-        for span in accepted:
-            out_parts.append(text[cursor : span.start])
-            token = self.get_or_register(span.pii_type, span.plaintext, file_name, locator)
+        for start, end, pii_type, plaintext in spans:
+            out_parts.append(text[cursor:start])
+            token = self.get_or_register(pii_type, plaintext, file_name, locator)
             out_parts.append(token)
-            cursor = span.end
+            cursor = end
             replaced_here += 1
         out_parts.append(text[cursor:])
         return "".join(out_parts), replaced_here
@@ -335,6 +356,10 @@ def emit_redacted_pdf(
     quarantined_count: int = 0,
 ) -> dict[str, Any]:
     """Emit a real physical redacted PDF with zero raw PII and zero hidden layers."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+
     out_file = Path(output_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
