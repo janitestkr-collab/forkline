@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+} from 'react';
 import {
   ApiError,
   commitRun,
@@ -8,8 +17,10 @@ import {
   getSecurityProof,
   rewindCheckpoint,
   uploadBoxFile,
+  validateUploadFile,
 } from './lib/api';
 import {
+  formatFolderLeafName,
   formatForkName,
   normalizeRedactPiiMode,
   validateRegexPattern,
@@ -34,10 +45,15 @@ import { RecoveryBanner, type BannerNotice } from './components/RecoveryBanner';
 import { CommandStrip } from './components/CommandStrip';
 import { CheckpointSpine } from './components/CheckpointSpine';
 import { DiffStage } from './components/DiffStage';
-import { ExfilProbePanel } from './components/ExfilProbePanel';
 import { ProofStrip } from './components/ProofStrip';
-import { ProofInspectorDrawer } from './components/ProofInspectorDrawer';
-import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
+import { IconUpload } from './components/Icons';
+import type { PaletteCommand } from './components/CommandPalette';
+
+const ExfilProbePanel = lazy(() => import('./components/ExfilProbePanel'));
+const CommandPalette = lazy(() => import('./components/CommandPalette'));
+const ProofInspectorDrawer = lazy(() => import('./components/ProofInspectorDrawer'));
+const DocumentXRayInspector = lazy(() => import('./components/DocumentXRayInspector'));
+const BoxCommitDrawer = lazy(() => import('./components/BoxCommitDrawer'));
 
 const DEFAULT_INSTRUCTION =
   'Reconcile vendor contract PDF against invoice CSV, scrub PII locally, and quarantine hidden layers.';
@@ -87,6 +103,7 @@ export function App() {
   const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
   const [securityProof, setSecurityProof] = useState<SecurityProof | null>(null);
   const [commitReceipt, setCommitReceipt] = useState<CommitResponse | null>(null);
+  const [committedBranch, setCommittedBranch] = useState<'a' | 'b'>('a');
 
   const [selectedFolderId, setSelectedFolderId] = useState<string>('');
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
@@ -105,8 +122,10 @@ export function App() {
   const [uploading, setUploading] = useState<boolean>(false);
   const [committing, setCommitting] = useState<boolean>(false);
   const [rewindingCheckpointId, setRewindingCheckpointId] = useState<string | null>(null);
+  const [isDragOver, setIsDragOver] = useState<boolean>(false);
 
   const pendingRunIdRef = useRef<string | null>(null);
+  const dragDepthRef = useRef<number>(0);
   const timerHubRef = useRef<TransientTimerHub>(new TransientTimerHub());
 
   const loadWorkspace = useCallback(async () => {
@@ -361,6 +380,54 @@ export function App() {
     [selectedFolderId]
   );
 
+  const handleStageDragEnter = useCallback((event: DragEvent<HTMLElement>) => {
+    if (!event.dataTransfer?.types?.includes('Files')) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragOver(true);
+  }, []);
+
+  const handleStageDragOver = useCallback((event: DragEvent<HTMLElement>) => {
+    if (!event.dataTransfer?.types?.includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  }, []);
+
+  const handleStageDragLeave = useCallback((event: DragEvent<HTMLElement>) => {
+    if (!event.dataTransfer?.types?.includes('Files')) return;
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragOver(false);
+    }
+  }, []);
+
+  const handleStageDrop = useCallback(
+    (event: DragEvent<HTMLElement>) => {
+      event.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDragOver(false);
+      const droppedFiles = Array.from(event.dataTransfer?.files ?? []);
+      if (droppedFiles.length === 0) return;
+
+      const invalid = droppedFiles.find((f) => validateUploadFile(f) !== null);
+      if (invalid) {
+        setBanner({
+          tone: 'error',
+          message: validateUploadFile(invalid) ?? 'Unsupported file dropped.',
+        });
+        return;
+      }
+
+      void (async () => {
+        for (const file of droppedFiles) {
+          await handleUploadFile(file);
+        }
+      })();
+    },
+    [handleUploadFile]
+  );
+
   const hasInvalidRegex = useMemo(() => {
     if (validateRegexPattern(policyA.custom_regex)) return true;
     if (mode !== 'single' && validateRegexPattern(policyB.custom_regex)) return true;
@@ -456,6 +523,8 @@ export function App() {
           branch,
         });
         setCommitReceipt(receipt);
+        setCommittedBranch(branch);
+        setActiveOverlay('commit');
         setBanner({
           tone: 'success',
           message: `Committed Branch ${branch.toUpperCase()} (${receipt.box_files.length} files, HTTP 201; DELETE ${receipt.non_destructive_delete_check.gateway_status} blocked).`,
@@ -498,18 +567,20 @@ export function App() {
           if (restoredRun.policy_a) setPolicyA(sanitizePolicy(restoredRun.policy_a));
           if (restoredRun.policy_b) setPolicyB(sanitizePolicy(restoredRun.policy_b));
         }
-        runStream.prependStep({
-          id: `rewind-${res.rewinding_to}-${Date.now()}`,
-          type: 'checkpoint_rewound',
-          label: `Rewound to ${res.rewinding_to}`,
-          detail: `Restored POSIX disk & SQLite WAL from ${res.previous_checkpoint}`,
-          timestamp: new Date().toISOString(),
-          status: 'ok',
-          payload: {
-            checkpoint_id: res.rewinding_to,
-            previous_checkpoint: res.previous_checkpoint,
+        runStream.replaceSteps([
+          {
+            id: `rewind-${res.rewinding_to}-${Date.now()}`,
+            type: 'checkpoint_rewound',
+            label: `Rewound to ${res.rewinding_to}`,
+            detail: `Restored POSIX disk & SQLite WAL from ${res.previous_checkpoint}`,
+            timestamp: new Date().toISOString(),
+            status: 'ok',
+            payload: {
+              checkpoint_id: res.rewinding_to,
+              previous_checkpoint: res.previous_checkpoint,
+            },
           },
-        });
+        ]);
         setBanner({
           tone: 'success',
           message: `Restored workspace to checkpoint ${res.rewinding_to} (previous ${res.previous_checkpoint}).`,
@@ -524,9 +595,6 @@ export function App() {
     [runStream]
   );
 
-  // Strict Single Primary CTA Invariant:
-  // In Single / A/B Diff with a ready run, bottom "Commit Branch X to Box" holds the single primary #5e6ad2 CTA.
-  // In Exfil Probe, while running, or before a run exists, TopNav holds the single primary #5e6ad2 CTA.
   const hasCommittableDiff =
     mode !== 'exfil_probe' && activeRun !== null && !isRunning;
   const topActionIsPrimary = !hasCommittableDiff;
@@ -543,6 +611,12 @@ export function App() {
         run: () => {
           void handleStartRun();
         },
+      },
+      {
+        id: 'open-xray',
+        label: 'Inspect Document X-Ray (Visible / Hidden / Redacted)',
+        category: 'Forensics',
+        run: () => setActiveOverlay('xray'),
       },
       {
         id: 'mode-ab',
@@ -587,6 +661,15 @@ export function App() {
       });
     }
 
+    if (commitReceipt) {
+      items.push({
+        id: 'open-commit-receipt',
+        label: 'Open Box Commit Receipt & DELETE 403 Proof',
+        category: 'Box',
+        run: () => setActiveOverlay('commit'),
+      });
+    }
+
     if (priorCheckpoint) {
       items.push({
         id: 'rewind-prior',
@@ -614,6 +697,7 @@ export function App() {
     policyOpen,
     activeRun,
     selectedBranch,
+    commitReceipt,
     presets,
     handleStartRun,
     handleCommitBranch,
@@ -659,10 +743,25 @@ export function App() {
           <RecoveryBanner notice={banner} onDismiss={() => setBanner(null)} />
 
           <section
-            className="console-stage"
+            className={`console-stage ${isDragOver ? 'console-stage--drop-active' : ''}`.trim()}
             aria-label="Forkline interactive sandbox console"
             data-testid="signature-stage"
+            data-drop-active={isDragOver ? 'true' : 'false'}
+            onDragEnter={handleStageDragEnter}
+            onDragOver={handleStageDragOver}
+            onDragLeave={handleStageDragLeave}
+            onDrop={handleStageDrop}
           >
+            {isDragOver ? (
+              <div className="stage-drop-notice" role="status" data-testid="stage-drop-notice">
+                <IconUpload size={14} />
+                <span>
+                  Drop .pdf, .csv, .md, .txt, .m4a, or .wav to stage into{' '}
+                  {formatFolderLeafName(currentFolder?.path ?? 'Box folder')}
+                </span>
+              </div>
+            ) : null}
+
             <CommandStrip
               folders={folders}
               selectedFolderId={selectedFolderId}
@@ -694,13 +793,16 @@ export function App() {
             />
 
             {mode === 'exfil_probe' ? (
-              <ExfilProbePanel
-                run={activeRun}
-                runtime={bootstrap?.runtime ?? null}
-                proof={securityProof}
-                timerHub={timerHubRef.current}
-                onOpenFullProof={() => setActiveOverlay('proof')}
-              />
+              <Suspense fallback={null}>
+                <ExfilProbePanel
+                  run={activeRun}
+                  runtime={bootstrap?.runtime ?? null}
+                  proof={securityProof}
+                  timerHub={timerHubRef.current}
+                  onOpenFullProof={() => setActiveOverlay('proof')}
+                  onOpenXRay={() => setActiveOverlay('xray')}
+                />
+              </Suspense>
             ) : (
               <div className="stage-split">
                 <CheckpointSpine
@@ -726,6 +828,8 @@ export function App() {
                   onCommitBranch={(branch) => {
                     void handleCommitBranch(branch);
                   }}
+                  onOpenXRay={() => setActiveOverlay('xray')}
+                  onOpenCommitReceipt={() => setActiveOverlay('commit')}
                 />
               </div>
             )}
@@ -747,21 +851,49 @@ export function App() {
         </footer>
       </div>
 
-      <CommandPalette
-        isOpen={activeOverlay === 'palette'}
-        commands={paletteCommands}
-        onClose={() => setActiveOverlay('none')}
-      />
+      <Suspense fallback={null}>
+        {activeOverlay === 'palette' ? (
+          <CommandPalette
+            isOpen
+            commands={paletteCommands}
+            onClose={() => setActiveOverlay('none')}
+          />
+        ) : null}
 
-      <ProofInspectorDrawer
-        isOpen={activeOverlay === 'proof'}
-        proof={securityProof}
-        timerHub={timerHubRef.current}
-        onClose={() => setActiveOverlay('none')}
-        onRefresh={() => {
-          void refreshProof(activeRun?.id ?? activeRun?.run_id);
-        }}
-      />
+        {activeOverlay === 'proof' ? (
+          <ProofInspectorDrawer
+            isOpen
+            proof={securityProof}
+            timerHub={timerHubRef.current}
+            onClose={() => setActiveOverlay('none')}
+            onRefresh={() => {
+              void refreshProof(activeRun?.id ?? activeRun?.run_id);
+            }}
+          />
+        ) : null}
+
+        {activeOverlay === 'xray' ? (
+          <DocumentXRayInspector
+            isOpen
+            run={activeRun}
+            selectedBranch={selectedBranch}
+            initialMode="injection"
+            timerHub={timerHubRef.current}
+            onClose={() => setActiveOverlay('none')}
+          />
+        ) : null}
+
+        {activeOverlay === 'commit' ? (
+          <BoxCommitDrawer
+            isOpen
+            receipt={commitReceipt}
+            committedBranch={committedBranch}
+            folderId={selectedFolderId}
+            timerHub={timerHubRef.current}
+            onClose={() => setActiveOverlay('none')}
+          />
+        ) : null}
+      </Suspense>
     </div>
   );
 }

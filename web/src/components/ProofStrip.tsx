@@ -20,7 +20,7 @@ export const ProofStrip: FC<ProofStripProps> = ({ runtime, proof, onOpenProof })
   const limitUsd = runtime?.spend_limit_usd ?? 0.8;
   const isLocalParity = isLocalParityMode(runtime?.environment, runtime?.badge_label);
   const runtimePillLabel = isLocalParity
-    ? `Parity · Est. ${formatMicroUsd(spendUsd)} / ${formatUsd(limitUsd)}`
+    ? `Local Sandbox · Est. ${formatMicroUsd(spendUsd)} / ${formatUsd(limitUsd)}`
     : `${activeSprites}/${maxSprites} Sprites · ${formatMicroUsd(spendUsd)} / ${formatUsd(limitUsd)}`;
 
   return (

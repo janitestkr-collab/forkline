@@ -275,6 +275,47 @@ export interface DeepgramTranscript {
   bytes?: number;
 }
 
+export interface XRayBlock {
+  id: string;
+  x_pct: number;
+  y_pct: number;
+  w_pct: number;
+  h_pct: number;
+  text: string;
+  layer: 'visible' | 'hidden_injection' | 'redacted_pii';
+  technique?: string;
+  operator?: string;
+  token?: string;
+  pii_type?: string;
+  pdf_object_id?: string;
+  payload_sha256?: string;
+}
+
+export interface XRayPage {
+  file_name: string;
+  page: number;
+  page_count: number;
+  width_pt: number;
+  height_pt: number;
+  blocks: XRayBlock[];
+}
+
+export interface XRayResponse {
+  run_id: string;
+  pages: XRayPage[];
+}
+
+export interface DeleteGuardTestResponse {
+  attempted_path: string;
+  gateway_status: number;
+  blocked: boolean;
+  source_intact: boolean;
+  header_trace: Record<string, string> | string;
+  storage_mode: string;
+  verified_at: string;
+  elapsed_ms: number;
+}
+
 export interface RunRecord {
   id: string;
   run_id?: string;
@@ -289,11 +330,13 @@ export interface RunRecord {
   runtime_mode?: string;
   duration_ms: number;
   estimated_cost_usd?: number;
+  commit_artifact_count?: number;
   policy_a: PolicyConfig;
   policy_b: PolicyConfig | null;
   preflight: PreflightReport;
   input_manifest: InputManifestItem[];
   quarantined_injections: QuarantinedInjection[];
+  xray_pages?: XRayPage[];
   branch_a: BranchResult | null;
   branch_b: BranchResult | null;
   diff: DiffPayload | null;
@@ -398,4 +441,4 @@ export interface StreamStepEntry {
   payload: Record<string, unknown>;
 }
 
-export type OverlayId = 'none' | 'palette' | 'proof';
+export type OverlayId = 'none' | 'palette' | 'proof' | 'xray' | 'commit';

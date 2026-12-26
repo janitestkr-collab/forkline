@@ -3,11 +3,13 @@ import type {
   CommitResponse,
   CreateRunRequest,
   CreateRunResponse,
+  DeleteGuardTestResponse,
   HealthResponse,
   RewindResponse,
   RunRecord,
   SecurityProof,
   UploadBoxResponse,
+  XRayResponse,
 } from '../types/schema';
 
 export const ALLOWED_UPLOAD_EXTENSIONS = new Set([
@@ -195,6 +197,20 @@ export async function rewindCheckpoint(
 export async function getSecurityProof(runId?: string): Promise<SecurityProof> {
   const suffix = runId ? `?run_id=${encodeURIComponent(runId)}` : '';
   return requestJson<SecurityProof>(`/api/security/proof${suffix}`);
+}
+
+export async function getRunXRay(runId: string): Promise<XRayResponse> {
+  return requestJson<XRayResponse>(`/api/runs/${encodeURIComponent(runId)}/xray`, {
+    method: 'GET',
+  }, { maxRetries: 0 });
+}
+
+export async function testDeleteGuard(folderId?: string): Promise<DeleteGuardTestResponse> {
+  return requestJson<DeleteGuardTestResponse>('/api/security/test-delete-guard', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(folderId ? { folder_id: folderId } : {}),
+  });
 }
 
 export function buildExportUrl(

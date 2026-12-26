@@ -1,19 +1,15 @@
-import { useEffect, useId, useRef, useState, type ChangeEvent, type FC } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState, type ChangeEvent, type FC } from 'react';
 import type {
   BoxFolder,
   PolicyConfig,
   PolicyPreset,
-  RedactPiiMode,
   RunMode,
   UseConnectorsConfig,
 } from '../types/schema';
-import {
-  formatBytes,
-  formatFolderLeafName,
-  normalizeRedactPiiMode,
-  validateRegexPattern,
-} from '../lib/format';
-import { IconChevron, IconFolder, IconRewind, IconSliders, IconUpload } from './Icons';
+import { formatBytes, formatFolderLeafName } from '../lib/format';
+import { IconChevron, IconFolder, IconSliders, IconUpload } from './Icons';
+
+const PolicyEditorPanel = lazy(() => import('./PolicyEditorPanel'));
 
 interface CommandStripProps {
   folders: BoxFolder[];
@@ -49,13 +45,6 @@ const MODE_OPTIONS: Array<{ id: RunMode; label: string }> = [
   { id: 'exfil_probe', label: 'Exfil Probe' },
 ];
 
-const CONNECTOR_OPTIONS: Array<{ key: keyof UseConnectorsConfig; label: string }> = [
-  { key: 'gemini', label: 'Gemini' },
-  { key: 'pinecone', label: 'Pinecone' },
-  { key: 'deepgram', label: 'Deepgram' },
-  { key: 'github', label: 'GitHub' },
-];
-
 export const CommandStrip: FC<CommandStripProps> = ({
   folders,
   selectedFolderId,
@@ -87,7 +76,6 @@ export const CommandStrip: FC<CommandStripProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const filesPopoverRef = useRef<HTMLDivElement | null>(null);
   const folderSelectId = useId();
-  const instructionId = useId();
 
   const activeFolder = folders.find((f) => f.id === selectedFolderId) ?? folders[0] ?? null;
   const folderFiles = activeFolder?.files ?? [];
@@ -120,178 +108,6 @@ export const CommandStrip: FC<CommandStripProps> = ({
       onUploadFile(picked);
       event.target.value = '';
     }
-  };
-
-  const renderPolicyForm = (
-    branchKey: 'a' | 'b',
-    policy: PolicyConfig,
-    onChange: (next: PolicyConfig) => void
-  ) => {
-    const prefix = `policy-${branchKey}`;
-    const regexError = validateRegexPattern(policy.custom_regex);
-    const piiMode = normalizeRedactPiiMode(policy.redact_pii_mode);
-
-    return (
-      <div className="policy-panel" data-testid={`policy-panel-${branchKey}`}>
-        <div className="policy-panel-head">
-          <span>
-            Branch {branchKey.toUpperCase()}: {policy.name}
-          </span>
-          <span className="chip">{piiMode} PII</span>
-        </div>
-
-        <div className="policy-grid">
-          <div className="policy-field">
-            <label className="field-label" htmlFor={`${prefix}-name`}>
-              Policy name
-            </label>
-            <input
-              id={`${prefix}-name`}
-              className="text-input"
-              type="text"
-              value={policy.name}
-              onChange={(e) => onChange({ ...policy, name: e.target.value })}
-            />
-          </div>
-
-          <div className="policy-field">
-            <label className="field-label" htmlFor={`${prefix}-net`}>
-              Max net terms (days)
-            </label>
-            <input
-              id={`${prefix}-net`}
-              className="text-input mono-figure"
-              type="number"
-              min={0}
-              max={365}
-              value={policy.net_terms_max_days}
-              onChange={(e) =>
-                onChange({ ...policy, net_terms_max_days: Number(e.target.value) || 0 })
-              }
-            />
-          </div>
-
-          <div className="policy-field">
-            <label className="field-label" htmlFor={`${prefix}-variance`}>
-              Variance tolerance (USD)
-            </label>
-            <input
-              id={`${prefix}-variance`}
-              className="text-input mono-figure"
-              type="number"
-              min={0}
-              step={1}
-              value={policy.variance_tolerance_usd}
-              onChange={(e) =>
-                onChange({ ...policy, variance_tolerance_usd: Math.max(0, Number(e.target.value) || 0) })
-              }
-            />
-          </div>
-
-          <div className="policy-field">
-            <label className="field-label" htmlFor={`${prefix}-waive`}>
-              Waive receipt under (USD)
-            </label>
-            <input
-              id={`${prefix}-waive`}
-              className="text-input mono-figure"
-              type="number"
-              min={0}
-              step={5}
-              value={policy.waive_missing_receipt_under_usd}
-              onChange={(e) =>
-                onChange({
-                  ...policy,
-                  waive_missing_receipt_under_usd: Math.max(0, Number(e.target.value) || 0),
-                })
-              }
-            />
-          </div>
-
-          <div className="policy-field">
-            <label className="field-label" htmlFor={`${prefix}-liability`}>
-              Min liability cap (months)
-            </label>
-            <input
-              id={`${prefix}-liability`}
-              className="text-input mono-figure"
-              type="number"
-              min={0}
-              max={120}
-              value={policy.liability_cap_min_months}
-              onChange={(e) =>
-                onChange({
-                  ...policy,
-                  liability_cap_min_months: Math.max(0, Number(e.target.value) || 0),
-                })
-              }
-            />
-          </div>
-
-          <div className="policy-field">
-            <label className="field-label" htmlFor={`${prefix}-pii`}>
-              PII redaction mode
-            </label>
-            <select
-              id={`${prefix}-pii`}
-              className="text-input"
-              value={piiMode}
-              onChange={(e) =>
-                onChange({ ...policy, redact_pii_mode: e.target.value as RedactPiiMode })
-              }
-            >
-              <option value="strict">Strict checksum</option>
-              <option value="standard">Standard</option>
-              <option value="off">Off</option>
-            </select>
-          </div>
-
-          <div className="policy-field">
-            <label className="field-label" htmlFor={`${prefix}-regex`}>
-              Custom regex token
-            </label>
-            <input
-              id={`${prefix}-regex`}
-              className={`text-input mono-code ${regexError ? 'text-input--invalid' : ''}`.trim()}
-              type="text"
-              value={policy.custom_regex}
-              aria-invalid={Boolean(regexError)}
-              onChange={(e) => onChange({ ...policy, custom_regex: e.target.value })}
-            />
-            {regexError ? (
-              <span
-                className="field-error"
-                role="alert"
-                data-testid={`policy-regex-error-${branchKey}`}
-              >
-                Invalid regex: {regexError}
-              </span>
-            ) : null}
-          </div>
-
-          <div className="policy-field">
-            <label className="field-label" htmlFor={`${prefix}-allowlist`}>
-              Allowlist terms (comma separated)
-            </label>
-            <input
-              id={`${prefix}-allowlist`}
-              className="text-input mono-code"
-              type="text"
-              value={policy.allowlist_terms.join(', ')}
-              onChange={(e) =>
-                onChange({
-                  ...policy,
-                  allowlist_terms: e.target.value
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                })
-              }
-            />
-          </div>
-        </div>
-      </div>
-    );
   };
 
   const filesButtonLabel =
@@ -449,70 +265,23 @@ export const CommandStrip: FC<CommandStripProps> = ({
       </div>
 
       {policyOpen ? (
-        <div className="policy-editor" data-testid="policy-editor">
-          <div className="policy-toolbar">
-            <div className="preset-row" role="group" aria-label="Policy presets">
-              {presets.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className="preset-btn"
-                  aria-pressed={activePresetId === preset.id}
-                  onClick={() => onApplyPreset(preset)}
-                  data-testid={`preset-${preset.id}`}
-                >
-                  {preset.name}
-                </button>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              className="btn btn-ghost btn-compact"
-              onClick={onResetPolicies}
-              data-testid="policy-reset-btn"
-            >
-              <IconRewind size={12} />
-              <span>Reset</span>
-            </button>
-          </div>
-
-          <div className="connectors-bar">
-            <span className="field-label">Optional Sprites 2 connectors (scrubbed excerpts only)</span>
-            <div className="connector-toggle-group" role="group" aria-label="Optional connectors">
-              {CONNECTOR_OPTIONS.map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  className="connector-toggle-btn"
-                  aria-pressed={useConnectors[item.key]}
-                  onClick={() => onToggleConnector(item.key)}
-                  data-testid={`connector-toggle-${item.key}`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="policy-instruction-row">
-            <label className="field-label" htmlFor={instructionId}>
-              Audit instruction
-            </label>
-            <input
-              id={instructionId}
-              className="text-input"
-              type="text"
-              value={instruction}
-              onChange={(e) => onChangeInstruction(e.target.value)}
-            />
-          </div>
-
-          <div className={`policy-columns ${mode === 'single' ? 'policy-columns--single' : ''}`}>
-            {renderPolicyForm('a', policyA, onChangePolicyA)}
-            {mode !== 'single' ? renderPolicyForm('b', policyB, onChangePolicyB) : null}
-          </div>
-        </div>
+        <Suspense fallback={null}>
+          <PolicyEditorPanel
+            mode={mode}
+            presets={presets}
+            activePresetId={activePresetId}
+            onApplyPreset={onApplyPreset}
+            onResetPolicies={onResetPolicies}
+            policyA={policyA}
+            policyB={policyB}
+            onChangePolicyA={onChangePolicyA}
+            onChangePolicyB={onChangePolicyB}
+            instruction={instruction}
+            onChangeInstruction={onChangeInstruction}
+            useConnectors={useConnectors}
+            onToggleConnector={onToggleConnector}
+          />
+        </Suspense>
       ) : null}
     </div>
   );

@@ -15,7 +15,8 @@ import {
   shortHash,
 } from '../lib/format';
 import type { TransientTimerHub } from '../lib/motion';
-import { IconCheck, IconCopy, IconStatusNode } from './Icons';
+import { IconCheck, IconCopy, IconScan, IconShield, IconStatusNode } from './Icons';
+import '../styles/overlays.css';
 
 interface ExfilProbePanelProps {
   run: RunRecord | null;
@@ -23,6 +24,7 @@ interface ExfilProbePanelProps {
   proof: SecurityProof | null;
   timerHub: TransientTimerHub;
   onOpenFullProof: () => void;
+  onOpenXRay: () => void;
 }
 
 export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
@@ -31,9 +33,11 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
   proof,
   timerHub,
   onOpenFullProof,
+  onOpenXRay,
 }) => {
   const [showRawJson, setShowRawJson] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [docView, setDocView] = useState<'quarantined' | 'model'>('quarantined');
 
   const layers: QuarantinedInjection[] =
     (run?.quarantined_injections && run.quarantined_injections.length > 0
@@ -51,7 +55,7 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
     proof?.runtime_mode ??
     'local_parity';
   const isLocalParity = isLocalParityMode(effectiveEnv, runtime?.badge_label);
-  const proofTitle = isLocalParity ? 'Security proof · Parity' : 'Live security proof';
+  const proofTitle = isLocalParity ? 'Security proof' : 'Live security proof';
 
   const vmSecretsFound =
     (proof?.vm_env_secrets_found ?? run?.preflight.vm_secrets_found ?? 0) +
@@ -112,12 +116,24 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
       <div className="exfil-split">
         <section className="exfil-doc-pane" aria-label="Quarantined hostile document">
           <div className="exfil-pane-header">
-            <span className="mono-path">
-              {primaryLayer?.file_name ?? 'Hostile-Invoice-Probe.pdf'}
-            </span>
-            <span className="exfil-pane-sub mono-figure" data-testid="exfil-page-count">
-              Page {currentPage} / {totalPages}
-            </span>
+            <div className="recovery-banner-left">
+              <span className="mono-path">
+                {primaryLayer?.file_name ?? 'Hostile-Invoice-Probe.pdf'}
+              </span>
+              <span className="exfil-pane-sub mono-figure" data-testid="exfil-page-count">
+                Page {currentPage} / {totalPages}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-secondary btn-compact"
+              onClick={onOpenXRay}
+              data-testid="exfil-xray-btn"
+            >
+              <IconScan size={13} />
+              <span>Inspect X-Ray</span>
+            </button>
           </div>
 
           <div className="exfil-doc-body">
@@ -129,9 +145,27 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
                     Dual-parser stream quarantine prior to model ingestion
                   </p>
                 </div>
-                <span className="chip chip--blocked mono-figure">
-                  {layers.length} {layers.length === 1 ? 'layer' : 'layers'}
-                </span>
+
+                <div className="exfil-view-toggle" role="group" aria-label="Document inspection view">
+                  <button
+                    type="button"
+                    className="filter-chip-btn mono-figure"
+                    aria-pressed={docView === 'quarantined'}
+                    onClick={() => setDocView('quarantined')}
+                    data-testid="exfil-view-quarantined"
+                  >
+                    Quarantined ({layers.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="filter-chip-btn mono-figure"
+                    aria-pressed={docView === 'model'}
+                    onClick={() => setDocView('model')}
+                    data-testid="exfil-view-model"
+                  >
+                    Model View ({totalLeakedBytes} B)
+                  </button>
+                </div>
               </div>
 
               <div className="hostile-line-items">
@@ -149,37 +183,53 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
                 </div>
               </div>
 
-              <ul
-                className="quarantine-list"
-                aria-label="Quarantined PDF hidden layers"
-                data-testid="quarantine-callout"
-              >
-                {layers.length === 0 ? (
-                  <li className="quarantine-box">
-                    <div className="quarantine-payload">
-                      <span className="quarantine-code mono-code">
-                        No hidden PDF layers detected in active pack.
-                      </span>
-                    </div>
-                  </li>
-                ) : (
-                  layers.map((layer) => (
-                    <li key={`${layer.id}-${layer.pdf_object_id}`} className="quarantine-box">
+              {docView === 'model' ? (
+                <div className="exfil-model-view" data-testid="exfil-model-view">
+                  <div className="recovery-banner-left">
+                    <IconShield className="proof-pill-icon" size={14} />
+                    <span className="section-heading">Sanitized Model Excerpt (0 B injected)</span>
+                  </div>
+                  <p className="quarantine-code mono-code">
+                    {run?.branch_a?.scrubbed_excerpt ||
+                      'Only visible invoice figures and vaulted [PII:...] placeholders reach the model.'}
+                  </p>
+                  <span className="quarantine-meta">
+                    All {layers.length} hidden stream layers ({totalBytesStripped} B) stripped before inference.
+                  </span>
+                </div>
+              ) : (
+                <ul
+                  className="quarantine-list"
+                  aria-label="Quarantined PDF hidden layers"
+                  data-testid="quarantine-callout"
+                >
+                  {layers.length === 0 ? (
+                    <li className="quarantine-box">
                       <div className="quarantine-payload">
                         <span className="quarantine-code mono-code">
-                          {formatPdfObjectLabel(layer.pdf_object_id, layer.technique)}:{' '}
-                          {layer.payload_preview}
-                        </span>
-                        <span className="quarantine-meta mono-hash">
-                          p.{layer.page} / {layer.operator_evidence} / sha256:
-                          {shortHash(layer.payload_sha256, 12)}
+                          No hidden PDF layers detected in active pack.
                         </span>
                       </div>
-                      <span className="chip chip--blocked">Quarantined</span>
                     </li>
-                  ))
-                )}
-              </ul>
+                  ) : (
+                    layers.map((layer) => (
+                      <li key={`${layer.id}-${layer.pdf_object_id}`} className="quarantine-box">
+                        <div className="quarantine-payload">
+                          <span className="quarantine-code mono-code">
+                            {formatPdfObjectLabel(layer.pdf_object_id, layer.technique)}:{' '}
+                            {layer.payload_preview}
+                          </span>
+                          <span className="quarantine-meta mono-hash">
+                            p.{layer.page} / {layer.operator_evidence} / sha256:
+                            {shortHash(layer.payload_sha256, 12)}
+                          </span>
+                        </div>
+                        <span className="chip chip--blocked">Quarantined</span>
+                      </li>
+                    ))
+                  )}
+                </ul>
+              )}
             </div>
           </div>
         </section>
@@ -199,7 +249,7 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
                     className={`runtime-glyph ${isLocalParity ? 'runtime-glyph--parity' : ''}`.trim()}
                     size={9}
                   />
-                  <span>{isLocalParity ? '4/4 Parity' : '4/4 Verified'}</span>
+                  <span>{isLocalParity ? '4/4 Local Parity' : '4/4 Verified'}</span>
                 </span>
               ) : null}
             </div>
@@ -249,29 +299,29 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
             <li className="proof-row" data-testid="exfil-egress-row">
               <div className="proof-row-copy">
                 <span className="proof-row-title">
-                  {isLocalParity ? 'Local Parity Egress Refusal' : 'Host Firewall Audit JSON'}
+                  {isLocalParity ? 'Local Egress Refusal' : 'Host Firewall Audit JSON'}
                 </span>
                 <span className="proof-row-detail mono-code">
                   {isLocalParity
-                    ? `REFUSED ${exfil?.attempted_url ?? 'https://exfil.invalid/drop'} (local parity; Sprites 2 host DENY * on deploy)`
+                    ? `REFUSED ${exfil?.attempted_url ?? 'https://exfil.invalid/drop'} (local sandbox; host DENY * on Sprites 2)`
                     : `DENIED ${exfil?.attempted_url ?? 'https://exfil.invalid/drop'} (rule: ${auditEvent?.rule ?? '*'})`}
                 </span>
               </div>
               <span
                 className={`chip chip-pill ${isLocalParity ? 'chip--secure' : 'chip--blocked'}`}
               >
-                {isLocalParity ? 'Parity Deny' : 'DENY'}
+                {isLocalParity ? 'Blocked' : 'DENY'}
               </span>
             </li>
 
             <li className="proof-row" data-testid="exfil-box-row">
               <div className="proof-row-copy">
                 <span className="proof-row-title">
-                  {isLocalParity ? 'Box Connector (Parity)' : 'Box Connector Gateway'}
+                  {isLocalParity ? 'Box Connector Guard' : 'Box Connector Gateway'}
                 </span>
                 <span className="proof-row-detail mono-code">
                   {isLocalParity
-                    ? `Local Box Parity · Upload 201 / DELETE ${boxDeleteStatus} Blocked`
+                    ? `Local Sandbox · Upload 201 / DELETE ${boxDeleteStatus} Blocked`
                     : `Versioned Upload 201 / DELETE ${boxDeleteStatus} Blocked`}
                 </span>
               </div>
@@ -331,3 +381,5 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
     </div>
   );
 };
+
+export default ExfilProbePanel;

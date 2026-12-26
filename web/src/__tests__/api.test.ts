@@ -5,19 +5,25 @@ import {
   commitRun,
   createRun,
   getBootstrap,
+  getRunXRay,
   parseRetryAfterMs,
   rewindCheckpoint,
+  testDeleteGuard,
   uploadBoxFile,
   validateUploadFile,
 } from '../lib/api';
 import {
+  computeCommitArtifactCount,
+  formatArtifactCountLabel,
   formatCheckpointComment,
   formatFindingValue,
   formatFolderLeafName,
   formatForkName,
   formatHeaderTrace,
   formatMicroUsd,
+  formatShortPolicyName,
   formatSignedUsd,
+  formatTimestampShort,
   formatUsd,
   getRunExfilProbe,
   shortHash,
@@ -77,6 +83,28 @@ describe('format helpers', () => {
       },
     } as unknown as RunRecord;
     expect(getRunExfilProbe(legacyRun)?.attempted_url).toBe('https://exfil.invalid/drop');
+  });
+
+  it('formats UTC timestamps, compact branch names, and dynamic commit artifact counts', () => {
+    expect(formatTimestampShort('2026-12-26T10:24:30Z')).toBe('10:24:30 UTC');
+    expect(formatShortPolicyName('Strict Audit', 'Strict')).toBe('Strict');
+    expect(formatShortPolicyName('Standard Reconciliation', 'Standard')).toBe('Standard');
+    expect(formatArtifactCountLabel(4)).toBe('4 artifacts');
+    expect(formatArtifactCountLabel(1)).toBe('1 artifact');
+
+    const runWithCount = { commit_artifact_count: 4 } as unknown as RunRecord;
+    expect(computeCommitArtifactCount(runWithCount, 'a')).toBe(4);
+
+    const runWithArtifacts = {
+      artifacts: {
+        redacted_pdfs: [{ source_name: 'a.pdf', redacted_name: 'a.red.pdf', rel_path: 'a.red.pdf', tokens_replaced: 2, sha256: '1' }],
+        redacted_pdfs_a: [
+          { source_name: 'a.pdf', redacted_name: 'a.red.pdf', rel_path: 'a.red.pdf', tokens_replaced: 2, sha256: '1' },
+          { source_name: 'b.pdf', redacted_name: 'b.red.pdf', rel_path: 'b.red.pdf', tokens_replaced: 1, sha256: '2' },
+        ],
+      },
+    } as unknown as RunRecord;
+    expect(computeCommitArtifactCount(runWithArtifacts, 'a')).toBe(4);
   });
 });
 
@@ -225,5 +253,42 @@ describe('api client', () => {
     expect(buildExportUrl('run/42', 'redacted_pdf', 'b')).toBe(
       '/api/runs/run%2F42/export?format=redacted_pdf&branch=b'
     );
+  });
+
+  it('calls POST /api/security/test-delete-guard and GET /api/runs/{id}/xray', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            attempted_path: '/2.0/files/box:1948203',
+            gateway_status: 403,
+            blocked: true,
+            source_intact: true,
+            header_trace: { 'x-fly-box-guard': 'delete-forbidden' },
+            storage_mode: 'local_box_parity',
+            verified_at: '2026-12-26T10:24:30Z',
+            elapsed_ms: 14,
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            run_id: 'run-1',
+            pages: [],
+          }),
+          { status: 200 }
+        )
+      );
+
+    const guard = await testDeleteGuard('folder-q4-vendor');
+    expect(guard.gateway_status).toBe(403);
+    expect(guard.source_intact).toBe(true);
+
+    const xray = await getRunXRay('run-1');
+    expect(xray.run_id).toBe('run-1');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

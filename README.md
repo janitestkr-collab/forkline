@@ -34,9 +34,9 @@ Serverless functions cannot safely dissect hostile multi-layer PDFs, run determi
 
 ## 60-Second 3-Click Walkthrough
 
-1. **Compare Policy Branches (`A/B Diff`)**: Open the console to inspect the 4-row executive diff (`Blocked Exposure`, `Flagged Breaches`, `PII Tokens Scrubbed`, `Auto-Approved Lines`) or expand all 9 deterministic DuckDB metrics (including `Quarantined PDF Injections`). Open **Reasoning Receipt** to audit source file IDs, SHA-256 digests, unit-aware formulas, folded PII vault tokens, and cited summaries—or upload your own PDF/CSV/MD/WAV and customize Branch A/B thresholds in **Policy rules**.
-2. **Commit & Rewind (`Box` + `Checkpoints`)**: Click **Commit Branch A to Box** to write versioned artifacts (`HTTP 201`) and verify the mechanical **`Box DELETE 403 Blocked`** non-destructive guardrail receipt, or open **[Export]** to download Markdown dossier, neutralized CSV ledger, physically redacted PDF, and JSON telemetry. Trigger 2-step **Rewind** on any prior checkpoint (`v13`) to roll back POSIX disk and SQLite WAL state cleanly.
-3. **Inspect Live Security Proof (`Exfil Probe`)**: Switch to **Exfil Probe** to examine all quarantined hidden PDF layers (`Page X / Y`), `0` VM secrets, egress denial telemetry, `Box DELETE 403`, and the verbatim raw JSON proof inspector (also accessible anytime via `Cmd/Ctrl + K`).
+1. **Compare Policy Branches (`A/B Diff`) & Inspect X-Ray**: Switch across the 3 Box sandbox packs (`Q4-Vendor-Pack`, `Q4-SaaS-Renewal-Pack`, and `MA-Diligence-DataRoom`), drag-and-drop your own `.pdf/.csv/.md/.wav` onto the console stage, or compile Branch A/B thresholds in one line using the deterministic **Policy rules** NL quick-compiler (`Net <= 30d, variance $0, liability >= 12mo, redact ACME-[0-9]{6}`). Expand **Reasoning Receipt** to filter citations (`All`, `Disagreements`, `Financial`, `Security`) and search SHA-256 receipts, or open **X-Ray** to toggle `Visible Layer`, `Injection X-Ray`, and `Redacted Output` directly over vector PDF geometry.
+2. **Commit & Verify Non-Destructive Guardrail (`Box` + `Checkpoints`)**: Select `Branch A` or `Branch B` as the Commit target and click the unified **Commit Branch to Box** CTA to open the **Box Commit Receipt Drawer** listing every versioned artifact (`HTTP 201`, version ID, SHA-256 copy chip) alongside a 1-click **`Test DELETE 403`** guardrail verifier (`POST /api/security/test-delete-guard` -> `403 Blocked · source_intact: true`). Trigger 2-step **Rewind** on any prior checkpoint (`v13`) to roll back POSIX disk and SQLite WAL state cleanly.
+3. **Inspect Live Security Proof (`Exfil Probe`)**: Switch to **Exfil Probe** to toggle `Quarantined` vs `Model View (0 B)` across all isolated hidden PDF layers, launch **Inspect X-Ray**, verify `0` VM secrets, host `DENY *` egress refusal, `Box DELETE 403`, and the wrapped verbatim JSON proof inspector (`Cmd/Ctrl + K`).
 
 ---
 
@@ -139,7 +139,7 @@ node ./ops/sprites/verify-live-sprite.mjs "https://<your-sprite>.sprites.app"
 # Python darkroom + core unit & integration suites
 pytest tests/unit tests/integration -q
 
-# Frontend typecheck, unit tests, production build, 11-gate craft CI, and 39-check 5-viewport CDP E2E
+# Frontend typecheck, unit tests, production build, 11-gate craft CI, and 46-check 5-viewport CDP E2E
 cd web
 npm run typecheck
 npm run test
