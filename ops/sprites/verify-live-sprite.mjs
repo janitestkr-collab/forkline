@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
 /**
  * End-to-end live verifier for Forkline Core (Sprites 2 live URL or local parity).
  * Zero external dependencies — uses native Node 18+ fetch.
@@ -9,6 +12,53 @@
  */
 
 const baseUrl = (process.argv[2] || "http://127.0.0.1:8080").replace(/\/+$/, "");
+const SYNTHETIC_SEED_FORKS = new Set([
+  "forkline-run-seed12",
+  "forkline-run-basev13",
+  "forkline-run-baseq4",
+]);
+
+/**
+ * Dynamically pick a non-active checkpoint ID for Step 7 rewind verification.
+ * Prefers `v13` when present (in local parity or when `v13` is a real live checkpoint),
+ * else picks the first non-active prior live Sprites 2 checkpoint ID (e.g. `v1`, `v2`).
+ */
+export function selectRewindTarget(
+  checkpoints,
+  { activeCheckpointId = null, runtimeEnvironment = null } = {}
+) {
+  if (!Array.isArray(checkpoints) || checkpoints.length === 0) {
+    return null;
+  }
+  const nonActive = checkpoints.filter(
+    (cp) =>
+      cp &&
+      typeof cp.id === "string" &&
+      cp.id.length > 0 &&
+      cp.active !== true &&
+      cp.id !== activeCheckpointId
+  );
+  if (nonActive.length === 0) {
+    const fallback = checkpoints[checkpoints.length - 1];
+    return typeof fallback?.id === "string" && fallback.id.length > 0 ? fallback.id : null;
+  }
+
+  let candidates = nonActive;
+  if (runtimeEnvironment && runtimeEnvironment !== "local_parity") {
+    const liveNonSeed = nonActive.filter(
+      (cp) => !SYNTHETIC_SEED_FORKS.has(String(cp.fork_name || ""))
+    );
+    if (liveNonSeed.length > 0) {
+      candidates = liveNonSeed;
+    }
+  }
+
+  const preferredV13 = candidates.find((cp) => cp.id === "v13");
+  if (preferredV13) {
+    return preferredV13.id;
+  }
+  return candidates[0].id;
+}
 
 function assert(cond, msg) {
   if (!cond) {
@@ -141,8 +191,18 @@ async function main() {
   assert(commit.json.non_destructive_delete_check?.gateway_status === 403, "Commit DELETE check not 403");
   console.log(`[verify] PASS /api/runs/{id}/commit (${commit.json.storage_mode}, ${commit.json.box_files.length} files)`);
 
-  // 7. Rewind checkpoint
-  const targetCp = boot.json.checkpoints[boot.json.checkpoints.length - 1].id;
+  // 7. Rewind checkpoint (dynamically choose first non-active checkpoint; prefer v13 when valid, else prior live v1+ ID)
+  const latestBoot = await fetchJson("/api/bootstrap");
+  assert(latestBoot.status === 200, `/api/bootstrap (pre-rewind) status ${latestBoot.status}`);
+  const cpList =
+    Array.isArray(latestBoot.json.checkpoints) && latestBoot.json.checkpoints.length > 0
+      ? latestBoot.json.checkpoints
+      : boot.json.checkpoints;
+  const targetCp = selectRewindTarget(cpList, {
+    activeCheckpointId: latestBoot.json.runtime?.current_checkpoint_id ?? null,
+    runtimeEnvironment: latestBoot.json.runtime?.environment ?? null,
+  });
+  assert(Boolean(targetCp), "No rewind target checkpoint available from /api/bootstrap");
   const rewind = await fetchJson(`/api/checkpoints/${targetCp}/rewind`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -155,7 +215,12 @@ async function main() {
   console.log("[verify] ALL LIVE VERIFICATION CHECKS PASSED.");
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

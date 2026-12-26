@@ -5,15 +5,40 @@
 # - Host-enforced egress lockdown (`DENY *`), public `:8080` wake-on-request, cron sweep
 
 set -euo pipefail
+export MSYS_NO_PATHCONV=1
 
 FLY_ORG="${FLY_ORG:?Set FLY_ORG to your Fly.io organization slug}"
 SPRITES_TOKEN="${SPRITES_TOKEN:?Set SPRITES_TOKEN (fm2_...) for Sprites 2 control-plane calls}"
 CORE_SPRITE="${CORE_SPRITE:-forkline-core}"
 ORCHESTRATOR_MODE="${FORKLINE_ORCHESTRATOR_MODE:-custom_api}"
 SPEND_LIMIT_USD="${FORKLINE_SPEND_LIMIT_USD:-0.80}"
+DARKROOM_CP_ID="${DARKROOM_CP_ID:-${FORKLINE_DARKROOM_CHECKPOINT:-v1}}"
 SPRITES_API="https://api.sprites.dev/v1"
 SPRITES_API_VERSION="2026-12-01"
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+
+parse_checkpoint_id() {
+  local raw="$1"
+  local parsed=""
+  local py
+  for py in python3 python; do
+    if command -v "${py}" >/dev/null 2>&1; then
+      parsed="$(printf '%s' "${raw}" | "${py}" -c 'import sys,json; d=json.load(sys.stdin); print(d.get("id") or "")' 2>/dev/null || true)"
+      if [[ -n "${parsed}" ]]; then
+        printf '%s' "${parsed}"
+        return 0
+      fi
+    fi
+  done
+  if command -v node >/dev/null 2>&1; then
+    parsed="$(printf '%s' "${raw}" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(d.id||""));' 2>/dev/null || true)"
+    if [[ -n "${parsed}" ]]; then
+      printf '%s' "${parsed}"
+      return 0
+    fi
+  fi
+  printf 'v1'
+}
 
 echo "[1/8] Creating Sprite '${CORE_SPRITE}' with label 'forkline-core'..."
 fly sprites create -o "${FLY_ORG}" "${CORE_SPRITE}" \
@@ -37,10 +62,15 @@ if [[ ! -f "${REPO_ROOT}/forkline_core/static/index.html" ]]; then
   exit 1
 fi
 TAR_ITEMS=(forkline_core contracts pyproject.toml)
-tar -czf /tmp/forkline-core.tar.gz -C "${REPO_ROOT}" "${TAR_ITEMS[@]}"
-fly sprites file push -o "${FLY_ORG}" -s "${CORE_SPRITE}" \
-  /tmp/forkline-core.tar.gz /tmp/forkline-core.tar.gz
-rm -f /tmp/forkline-core.tar.gz
+LOCAL_TAR_POSIX="${TMPDIR:-/tmp}/forkline-core.tar.gz"
+LOCAL_TAR_HOST="${LOCAL_TAR_POSIX}"
+if command -v cygpath >/dev/null 2>&1; then
+  LOCAL_TAR_HOST="$(cygpath -m "${LOCAL_TAR_POSIX}")"
+fi
+tar -czf "${LOCAL_TAR_POSIX}" -C "${REPO_ROOT}" "${TAR_ITEMS[@]}"
+MSYS_NO_PATHCONV=1 fly sprites file push -o "${FLY_ORG}" -s "${CORE_SPRITE}" \
+  "${LOCAL_TAR_HOST}" /tmp/forkline-core.tar.gz
+rm -f "${LOCAL_TAR_POSIX}"
 
 fly sprites exec -o "${FLY_ORG}" -s "${CORE_SPRITE}" --timeout 2m -- bash -lc '
   set -euo pipefail
@@ -49,7 +79,7 @@ fly sprites exec -o "${FLY_ORG}" -s "${CORE_SPRITE}" --timeout 2m -- bash -lc '
   sudo chown -R sprite:sprite /home/sprite/app /home/sprite/data /home/sprite/venv
 '
 
-echo "[4/8] Registering Sprites 2 HTTP service on :8080..."
+echo "[4/8] Registering Sprites 2 HTTP service on :8080 (darkroom checkpoint: ${DARKROOM_CP_ID:-v1})..."
 fly sprites services register -o "${FLY_ORG}" -s "${CORE_SPRITE}" http \
   --port 8080 \
   --protocol http \
@@ -57,6 +87,7 @@ fly sprites services register -o "${FLY_ORG}" -s "${CORE_SPRITE}" http \
   env FORKLINE_ORCHESTRATOR_MODE="${ORCHESTRATOR_MODE}" \
       FORKLINE_DATA_DIR="/home/sprite/data" \
       FORKLINE_SPRITE_NAME="${CORE_SPRITE}" \
+      FORKLINE_DARKROOM_CHECKPOINT="${DARKROOM_CP_ID:-v1}" \
       PYTHONPATH="/home/sprite/app" \
   /home/sprite/venv/bin/uvicorn forkline_core.main:app --host 0.0.0.0 --port 8080
 
@@ -90,8 +121,9 @@ CORE_CP_RESP="$(curl -fsS -X POST "${SPRITES_API}/sprites/${CORE_SPRITE}/checkpo
   -H "Sprites-Api-Version: ${SPRITES_API_VERSION}" \
   -H "Content-Type: application/json" \
   -d '{"comment":"forkline-core initial production baseline"}')"
-CORE_CP_ID="$(printf '%s' "${CORE_CP_RESP}" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("id") or "v1")' 2>/dev/null || echo "v1")"
+CORE_CP_ID="$(parse_checkpoint_id "${CORE_CP_RESP}")"
 echo "  -> Captured core baseline checkpoint ID: ${CORE_CP_ID}"
+echo "CORE_CP_ID=${CORE_CP_ID}"
 
 LIVE_URL="$(fly sprites url -o "${FLY_ORG}" "${CORE_SPRITE}")"
-echo "DONE: Forkline Core live at ${LIVE_URL} (checkpoint ${CORE_CP_ID}, 0 VM secrets, spend-limit \$${SPEND_LIMIT_USD}, 30s idle auto-sleep)."
+echo "DONE: Forkline Core live at ${LIVE_URL} (checkpoint ${CORE_CP_ID}, darkroom ${DARKROOM_CP_ID:-v1}, 0 VM secrets, spend-limit \$${SPEND_LIMIT_USD}, 30s idle auto-sleep)."

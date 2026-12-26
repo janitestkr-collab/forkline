@@ -1,6 +1,8 @@
-# Optional Tier-2 Control Broker Fly Machine (deploy ONLY with `fly deploy --ha=false`)
+# Optional Tier-2 Control Broker Fly Machine (deploy ONLY when Tier-1 custom_api hairpinning is blocked).
 # Fits Fly.io Free Plan 3-Machine cap and suspends when idle (<$0.005 / 7 days).
-app = "forkline-broker"
+# Build from the ./broker context and pass an org-scoped app name via -a / --app to avoid global name collisions:
+#   fly deploy ./broker --config broker/fly.toml -a "forkline-broker-${FLY_ORG}" --ha=false
+# app = "forkline-broker"
 primary_region = "iad"
 
 [build]

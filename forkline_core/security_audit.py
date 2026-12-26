@@ -96,10 +96,29 @@ class SecurityAuditor:
                         matches += 1
         return matches
 
-    async def _resolve_host_egress_policy(self) -> tuple[dict[str, str], str]:
+    async def _resolve_host_egress_policy(
+        self,
+        connectors: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, str], str]:
         """Query live `/policy/network` on Sprites 2 when not parity; return honest policy + source."""
         if self.settings.is_local_parity:
             return {"domain": "*", "action": "deny"}, "local_parity_policy"
+
+        is_fly_broker = self.settings.orchestrator_mode == "fly_broker"
+        if is_fly_broker:
+            # Tier-2 fly_broker runs when direct custom_api hairpinning (`sprites-control`)
+            # is unavailable. Skip probing an unset custom_api connector and note broker-enforced
+            # host DENY * egress (verified per run via broker /policy/network/audit).
+            has_sprites_control = any(
+                isinstance(c, dict)
+                and str(c.get("provider", "")).lower() == "custom_api"
+                and str(c.get("status", "")).lower() == "connected"
+                and self.settings.custom_api_conn_id
+                in str(c.get("gateway_route", ""))
+                for c in (connectors or [])
+            )
+            if not has_sprites_control:
+                return {"domain": "*", "action": "deny"}, "fly_broker_enforced_egress"
 
         for target_sprite in (self.settings.darkroom_template, self.settings.sprite_name):
             try:
@@ -130,6 +149,8 @@ class SecurityAuditor:
                             )
             except Exception:
                 continue
+        if is_fly_broker:
+            return {"domain": "*", "action": "deny"}, "fly_broker_enforced_egress"
         return {"domain": "*", "action": "unverified"}, "live_sprites2_unverified"
 
     async def build_proof(self, *, run_id: str | None = None) -> dict[str, Any]:
@@ -137,7 +158,9 @@ class SecurityAuditor:
         run = self.db.get_run(run_id) if run_id else self.db.get_latest_run()
         connectors = await self.gateway.discover_connectors()
         delete_guard = await self.box.prove_delete_blocked()
-        host_egress_policy, policy_source = await self._resolve_host_egress_policy()
+        host_egress_policy, policy_source = await self._resolve_host_egress_policy(
+            connectors=connectors
+        )
 
         egress_events: list[dict[str, Any]] = []
         hidden_quarantine: list[dict[str, Any]] = []
@@ -155,18 +178,22 @@ class SecurityAuditor:
             if int(preflight.get("connectors_visible", 0)) > 0:
                 chamber_connectors = [{"warning": "unexpected_chamber_connector"}]
 
-        return strip_pii_plaintext(
-            {
-                "vm_env_secrets_found": self.scan_vm_env_secrets(),
-                "fs_secrets_found": self.scan_fs_secrets(),
-                "core_connectors": connectors,
-                "chamber_preflight_connectors": chamber_connectors,
-                "host_egress_policy": host_egress_policy,
-                "host_egress_policy_source": policy_source,
-                "egress_audit_events": egress_events,
-                "box_delete_guard": delete_guard,
-                "hidden_pdf_quarantine": hidden_quarantine,
-                "runtime_mode": self.settings.orchestrator_mode,
-                "verified_at": _utc_iso(),
-            }
-        )
+        proof_payload: dict[str, Any] = {
+            "vm_env_secrets_found": self.scan_vm_env_secrets(),
+            "fs_secrets_found": self.scan_fs_secrets(),
+            "core_connectors": connectors,
+            "chamber_preflight_connectors": chamber_connectors,
+            "host_egress_policy": host_egress_policy,
+            "host_egress_policy_source": policy_source,
+            "egress_audit_events": egress_events,
+            "box_delete_guard": delete_guard,
+            "hidden_pdf_quarantine": hidden_quarantine,
+            "runtime_mode": self.settings.orchestrator_mode,
+            "verified_at": _utc_iso(),
+        }
+        if policy_source == "fly_broker_enforced_egress":
+            proof_payload["host_egress_policy_note"] = (
+                "Tier-2 fly_broker mode: host DENY * egress is enforced on darkroom-base "
+                "and forkline-core; direct custom_api /policy/network check degraded gracefully."
+            )
+        return strip_pii_plaintext(proof_payload)

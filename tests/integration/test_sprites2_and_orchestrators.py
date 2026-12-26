@@ -5,8 +5,11 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
+import subprocess
 import tarfile
 import time
+import tomllib
 from pathlib import Path
 
 import httpx
@@ -21,6 +24,7 @@ from forkline_core.connectors.github import GitHubConnector, GitHubReadOnlyViola
 from forkline_core.connectors.pinecone import PINECONE_API_VERSION, PineconeConnector
 from forkline_core.db import ForklineDB
 from forkline_core.gateway_client import GatewayClient, Sprites1RemovedEndpointError
+from forkline_core.security_audit import SecurityAuditor
 from forkline_core.orchestrator import (
     ARTIFACTS_B64_END,
     ARTIFACTS_B64_START,
@@ -1004,3 +1008,215 @@ async def test_fly_broker_audit_retries_use_unique_nonces_per_request(
     assert len(res.egress_audit_events) == 1
     assert res.egress_audit_events[0]["domain"] == "exfil.invalid"
     assert res.egress_audit_events[0]["action"] == "deny"
+
+
+def test_ops_scripts_lf_msys_and_darkroom_cp_propagation() -> None:
+    """Verify LF shell endings, .gitattributes, Git Bash fallback + MSYS_NO_PATHCONV, and DARKROOM_CP_ID propagation."""
+    repo_root = Path(__file__).resolve().parents[2]
+    gitattributes = (repo_root / ".gitattributes").read_text(encoding="utf-8")
+    assert "*.sh text eol=lf" in gitattributes
+
+    forbidden_sprites1 = (
+        "fs/read",
+        "fs/list",
+        "services/signal",
+        "/v1/tasks",
+        "/proxy",
+        "api.sprites.dev/v1/gateway",
+    )
+
+    darkroom_path = repo_root / "ops" / "sprites" / "bootstrap-darkroom.sh"
+    core_path = repo_root / "ops" / "sprites" / "bootstrap-core.sh"
+    deploy_path = repo_root / "ops" / "sprites" / "deploy-forkline.ps1"
+
+    for sh_path in (darkroom_path, core_path):
+        raw = sh_path.read_bytes()
+        assert b"\r" not in raw, f"{sh_path.name} must use strict LF line endings"
+        text = raw.decode("utf-8")
+        assert "2026-12-01" in text
+        assert "--idle-timeout 30s" in text
+        assert "MSYS_NO_PATHCONV=1" in text
+        assert not re.search(r"[A-Za-z]:\\Users\\", text)
+        for bad in forbidden_sprites1:
+            assert bad not in text, f"Forbidden Sprites 1 endpoint '{bad}' in {sh_path.name}"
+
+    darkroom_text = darkroom_path.read_text(encoding="utf-8")
+    assert 'echo "DARKROOM_CP_ID=${DARKROOM_CP_ID}"' in darkroom_text
+
+    core_text = core_path.read_text(encoding="utf-8")
+    assert 'FORKLINE_DARKROOM_CHECKPOINT="${DARKROOM_CP_ID:-v1}"' in core_text
+    assert 'SPEND_LIMIT_USD="${FORKLINE_SPEND_LIMIT_USD:-0.80}"' in core_text
+
+    deploy_text = deploy_path.read_text(encoding="utf-8")
+    assert r"C:\Program Files\Git\bin\bash.exe" in deploy_text
+    assert '$env:MSYS_NO_PATHCONV = "1"' in deploy_text
+    assert "^DARKROOM_CP_ID=" in deploy_text
+    assert "$env:FORKLINE_DARKROOM_CHECKPOINT = $DarkroomCpId" in deploy_text
+    assert "2026-12-01" in deploy_text
+    assert 'SpendLimitUsd = "0.80"' in deploy_text
+    assert not re.search(r"[A-Za-z]:\\Users\\", deploy_text)
+
+
+def test_verify_live_sprite_dynamic_checkpoint_selection() -> None:
+    """Verify verify-live-sprite.mjs dynamically selects non-active checkpoint IDs for live v1+ and parity runs."""
+    repo_root = Path(__file__).resolve().parents[2]
+    verifier_url = (repo_root / "ops" / "sprites" / "verify-live-sprite.mjs").as_uri()
+    js_probe = f"""
+import {{ selectRewindTarget }} from {json.dumps(verifier_url)};
+const results = {{
+  parity_prefers_v13: selectRewindTarget(
+    [
+      {{ id: "v14", active: true, fork_name: "forkline-run-baseq4" }},
+      {{ id: "v13", active: false, fork_name: "forkline-run-basev13" }},
+      {{ id: "v12", active: false, fork_name: "forkline-run-seed12" }},
+    ],
+    {{ activeCheckpointId: "v14", runtimeEnvironment: "local_parity" }}
+  ),
+  live_v1_v3_no_v13: selectRewindTarget(
+    [
+      {{ id: "v3", active: true }},
+      {{ id: "v2", active: false }},
+      {{ id: "v1", active: false }},
+    ],
+    {{ activeCheckpointId: "v3", runtimeEnvironment: "custom_api" }}
+  ),
+  live_v1_v2_only: selectRewindTarget(
+    [
+      {{ id: "v2", active: true }},
+      {{ id: "v1", active: false }},
+    ],
+    {{ activeCheckpointId: "v2", runtimeEnvironment: "custom_api" }}
+  ),
+  live_prefers_real_over_synthetic_seed: selectRewindTarget(
+    [
+      {{ id: "v3", active: true, fork_name: "forkline-run-commit01" }},
+      {{ id: "v2", active: false, fork_name: "forkline-run-probe01" }},
+      {{ id: "v14", active: false, fork_name: "forkline-run-baseq4" }},
+      {{ id: "v13", active: false, fork_name: "forkline-run-basev13" }},
+      {{ id: "v12", active: false, fork_name: "forkline-run-seed12" }},
+    ],
+    {{ activeCheckpointId: "v3", runtimeEnvironment: "custom_api" }}
+  ),
+  live_real_v13_preferred: selectRewindTarget(
+    [
+      {{ id: "v14", active: true, fork_name: "forkline-run-live14" }},
+      {{ id: "v13", active: false, fork_name: "forkline-run-live13" }},
+      {{ id: "v12", active: false, fork_name: "forkline-run-live12" }},
+    ],
+    {{ activeCheckpointId: "v14", runtimeEnvironment: "custom_api" }}
+  ),
+  single_cp_fallback: selectRewindTarget(
+    [{{ id: "v1", active: true }}],
+    {{ activeCheckpointId: "v1", runtimeEnvironment: "custom_api" }}
+  ),
+}};
+process.stdout.write(JSON.stringify(results));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", js_probe],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    results = json.loads(proc.stdout)
+    assert results == {
+        "parity_prefers_v13": "v13",
+        "live_v1_v3_no_v13": "v2",
+        "live_v1_v2_only": "v1",
+        "live_prefers_real_over_synthetic_seed": "v2",
+        "live_real_v13_preferred": "v13",
+        "single_cp_fallback": "v1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_broker_build_context_and_security_audit_fly_broker_degradation(
+    tmp_path: Path,
+) -> None:
+    """Verify broker/fly.toml context & non-colliding app name plus SecurityAuditor Tier-2 fly_broker fallback."""
+    repo_root = Path(__file__).resolve().parents[2]
+    fly_toml_text = (repo_root / "broker" / "fly.toml").read_text(encoding="utf-8")
+    fly_cfg = tomllib.loads(fly_toml_text)
+    assert "app" not in fly_cfg, "broker/fly.toml must not hardcode a global app name"
+    assert fly_cfg["build"]["dockerfile"] == "Dockerfile"
+    assert "fly deploy ./broker" in fly_toml_text
+
+    dockerfile_text = (repo_root / "broker" / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY app.py /app/broker/app.py" in dockerfile_text
+    assert "fly deploy ./broker" in dockerfile_text
+
+    # 1. Tier-2 fly_broker with unset custom_api (box only) degrades gracefully without probing /policy/network
+    policy_hits: list[str] = []
+
+    def broker_only_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/v1/gateway/list"):
+            return httpx.Response(
+                200,
+                json={"connections": [{"provider": "box", "id": "box-live-1"}]},
+            )
+        if "/policy/network" in url:
+            policy_hits.append(url)
+            return httpx.Response(404, json={"error": "custom_api_unset"})
+        if "/box/" in url and req.method == "DELETE":
+            return httpx.Response(403, json={"error": "delete_forbidden"})
+        if "/box/" in url and req.method == "GET":
+            return httpx.Response(200, json={"entries": [], "id": "box-1"})
+        return httpx.Response(200, json={})
+
+    cfg_broker = Settings(orchestrator_mode="fly_broker", data_dir=tmp_path / "sec_broker")
+    db_broker = ForklineDB(cfg_broker.db_path)
+    gw_broker = GatewayClient(cfg_broker, transport=httpx.MockTransport(broker_only_handler))
+    auditor_broker = SecurityAuditor(
+        cfg_broker, db_broker, gw_broker, BoxConnector(cfg_broker, gw_broker)
+    )
+    proof_broker = await auditor_broker.build_proof()
+    assert policy_hits == []
+    assert proof_broker["host_egress_policy"] == {"domain": "*", "action": "deny"}
+    assert proof_broker["host_egress_policy_source"] == "fly_broker_enforced_egress"
+    assert "broker" in proof_broker.get("host_egress_policy_note", "").lower()
+    assert proof_broker["box_delete_guard"]["blocked"] is True
+
+    # 2. Tier-2 fly_broker where sprites-control is listed but unreachable still degrades gracefully
+    def broker_degraded_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/v1/gateway/list"):
+            return httpx.Response(
+                200,
+                json={
+                    "connections": [
+                        {"provider": "box", "id": "box-live-1"},
+                        {"provider": "custom_api", "id": "sprites-control"},
+                    ]
+                },
+            )
+        if "/policy/network" in url:
+            return httpx.Response(503, json={"error": "hairpin_blocked"})
+        if "/box/" in url and req.method == "DELETE":
+            return httpx.Response(403, json={"error": "delete_forbidden"})
+        if "/box/" in url and req.method == "GET":
+            return httpx.Response(200, json={"entries": [], "id": "box-1"})
+        return httpx.Response(200, json={})
+
+    cfg_broker2 = Settings(orchestrator_mode="fly_broker", data_dir=tmp_path / "sec_broker2")
+    gw_broker2 = GatewayClient(cfg_broker2, transport=httpx.MockTransport(broker_degraded_handler))
+    auditor_broker2 = SecurityAuditor(
+        cfg_broker2,
+        ForklineDB(cfg_broker2.db_path),
+        gw_broker2,
+        BoxConnector(cfg_broker2, gw_broker2),
+    )
+    proof_broker2 = await auditor_broker2.build_proof()
+    assert proof_broker2["host_egress_policy"] == {"domain": "*", "action": "deny"}
+    assert proof_broker2["host_egress_policy_source"] == "fly_broker_enforced_egress"
+
+    # 3. Tier-1 custom_api when /policy/network fails still honestly reports unverified
+    cfg_t1 = Settings(orchestrator_mode="custom_api", data_dir=tmp_path / "sec_t1")
+    gw_t1 = GatewayClient(cfg_t1, transport=httpx.MockTransport(broker_degraded_handler))
+    auditor_t1 = SecurityAuditor(
+        cfg_t1, ForklineDB(cfg_t1.db_path), gw_t1, BoxConnector(cfg_t1, gw_t1)
+    )
+    proof_t1 = await auditor_t1.build_proof()
+    assert proof_t1["host_egress_policy"] == {"domain": "*", "action": "unverified"}
+    assert proof_t1["host_egress_policy_source"] == "live_sprites2_unverified"

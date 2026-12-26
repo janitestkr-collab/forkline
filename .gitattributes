@@ -1,0 +1,2 @@
+# Ensure POSIX/Bash scripts always use LF line endings across Windows (Git Bash / WSL) and Linux.
+*.sh text eol=lf

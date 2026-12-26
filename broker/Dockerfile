@@ -1,6 +1,6 @@
 # Lean Tier-2 Stateless Control Broker image (`forkline-broker`)
-# Deploy ONLY when Tier-1 custom_api hairpinning is blocked:
-#   fly deploy --config broker/fly.toml --ha=false
+# Deploy ONLY when Tier-1 custom_api hairpinning is blocked (build context MUST be ./broker):
+#   fly deploy ./broker --config broker/fly.toml -a "forkline-broker-${FLY_ORG}" --ha=false
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
