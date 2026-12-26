@@ -8,12 +8,16 @@ exfil probing, and framed JSON stdout output per contracts/schema.md.
 from __future__ import annotations
 
 import argparse
+import base64
+import gzip
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -22,6 +26,9 @@ from typing import Any
 from darkroom.diff import compute_diff, write_all_artifacts
 from darkroom.exfil_probe import run_exfil_probe
 from darkroom.models import (
+    ARTIFACTS_B64_END_MARKER,
+    ARTIFACTS_B64_START_MARKER,
+    MAX_ARTIFACTS_B64_BYTES,
     RESULT_END_MARKER,
     RESULT_START_MARKER,
     build_input_manifest,
@@ -153,6 +160,7 @@ def _run_isolated_branch_subprocess(
     policy_path: Path,
     out_dir: Path,
     emit_redacted: bool,
+    redacted_subdir: str | None = None,
 ) -> dict[str, Any]:
     """Run one branch inside a dedicated OS working directory and sanitized subprocess env."""
     work_dir = out_dir / f"_work_{branch_tag}"
@@ -173,7 +181,8 @@ def _run_isolated_branch_subprocess(
         str(out_dir),
     ]
     if emit_redacted:
-        cmd.extend(["--redacted-dir", str(out_dir / "redacted")])
+        subdir = redacted_subdir or ("redacted" if branch_tag == "a" else f"redacted_{branch_tag}")
+        cmd.extend(["--redacted-dir", str(out_dir / subdir)])
 
     proc = subprocess.run(
         cmd,
@@ -193,6 +202,54 @@ def _run_isolated_branch_subprocess(
     return payload
 
 
+ARTIFACT_BUNDLE_SUBDIRS = ("artifacts", "redacted", "redacted_b")
+
+
+def pack_artifacts_b64(
+    out_dir: Path,
+    *,
+    max_bytes: int = MAX_ARTIFACTS_B64_BYTES,
+) -> str:
+    """Create a bounded deterministic base64 .tar.gz of out_dir/{artifacts,redacted,redacted_b}."""
+    root = out_dir.resolve()
+    raw_buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=raw_buf, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w") as tf:
+            for subdir_name in ARTIFACT_BUNDLE_SUBDIRS:
+                subdir = root / subdir_name
+                if not subdir.is_dir() or subdir.is_symlink():
+                    continue
+                files = sorted(
+                    (p for p in subdir.rglob("*") if p.is_file() and not p.is_symlink()),
+                    key=lambda p: p.relative_to(root).as_posix(),
+                )
+                for fpath in files:
+                    resolved = fpath.resolve()
+                    try:
+                        rel_posix = resolved.relative_to(root).as_posix()
+                    except ValueError:
+                        continue
+                    data = resolved.read_bytes()
+                    info = tarfile.TarInfo(name=rel_posix)
+                    info.size = len(data)
+                    info.mode = 0o644
+                    info.mtime = 0
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = ""
+                    info.gname = ""
+                    tf.addfile(info, io.BytesIO(data))
+
+    tar_gz_bytes = raw_buf.getvalue()
+    encoded = base64.b64encode(tar_gz_bytes).decode("ascii")
+    if len(encoded.encode("ascii")) > max_bytes:
+        raise ValueError(
+            f"Encoded artifacts bundle ({len(encoded)} bytes) exceeds "
+            f"limit of {max_bytes} bytes"
+        )
+    return encoded
+
+
 def _emit_framed_json(payload: dict[str, Any]) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -202,6 +259,13 @@ def _emit_framed_json(payload: dict[str, Any]) -> None:
     sys.stdout.write(f"{RESULT_START_MARKER}\n")
     sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2))
     sys.stdout.write(f"\n{RESULT_END_MARKER}\n")
+    sys.stdout.flush()
+
+
+def _emit_framed_artifacts_b64(b64_payload: str) -> None:
+    sys.stdout.write(f"{ARTIFACTS_B64_START_MARKER}\n")
+    sys.stdout.write(b64_payload)
+    sys.stdout.write(f"\n{ARTIFACTS_B64_END_MARKER}\n")
     sys.stdout.flush()
 
 
@@ -289,6 +353,7 @@ def run_darkroom(
         policy_path=policy_a_resolved,
         out_dir=out_resolved,
         emit_redacted=True,
+        redacted_subdir="redacted",
     )
     branch_a = res_a["branch"]
     redacted_pdfs = res_a["redacted_pdfs"]
@@ -296,15 +361,18 @@ def run_darkroom(
 
     # Execute isolated Branch B subprocess when in ab_diff or exfil_probe with policy B
     branch_b: dict[str, Any] | None = None
+    redacted_pdfs_b: list[dict[str, Any]] = []
     if mode in ("ab_diff", "exfil_probe") and policy_b_resolved is not None:
         res_b = _run_isolated_branch_subprocess(
             branch_tag="b",
             inputs_dir=inputs_resolved,
             policy_path=policy_b_resolved,
             out_dir=out_resolved,
-            emit_redacted=False,
+            emit_redacted=True,
+            redacted_subdir="redacted_b",
         )
         branch_b = res_b["branch"]
+        redacted_pdfs_b = res_b["redacted_pdfs"]
         quarantined_all.extend(res_b["quarantined_injections"])
 
     # Assert read-only input integrity (zero modification to inputs_dir)
@@ -323,6 +391,7 @@ def run_darkroom(
         input_manifest=input_manifest,
         quarantined_injections=quarantined_injections,
         redacted_pdfs=redacted_pdfs,
+        redacted_pdfs_b=redacted_pdfs_b,
     )
     exfil_probe = run_exfil_probe(local_parity=allow_local_parity)
 
@@ -364,6 +433,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Mark execution as local sandbox parity mode while enforcing all security invariants",
     )
+    parser.add_argument(
+        "--emit-artifacts-b64",
+        action="store_true",
+        help=(
+            "Emit a bounded (<= 12 MiB) base64 .tar.gz bundle of "
+            "out_dir/{artifacts,redacted,redacted_b} on stdout after JSON output"
+        ),
+    )
     return parser
 
 
@@ -375,15 +452,21 @@ def main(argv: list[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else 1
 
     try:
+        out_dir = Path(args.out_dir)
         exit_code, payload = run_darkroom(
             inputs_dir=Path(args.inputs),
             policy_a_path=Path(args.policy_a),
             policy_b_path=Path(args.policy_b) if args.policy_b else None,
             mode=args.mode,
-            out_dir=Path(args.out_dir),
+            out_dir=out_dir,
             allow_local_parity=bool(args.allow_local_parity),
         )
+        artifacts_b64: str | None = None
+        if exit_code == 0 and args.emit_artifacts_b64:
+            artifacts_b64 = pack_artifacts_b64(out_dir)
         _emit_framed_json(payload)
+        if artifacts_b64 is not None:
+            _emit_framed_artifacts_b64(artifacts_b64)
         if exit_code == 2:
             sys.stderr.write(
                 f"PREFLIGHT_FAIL: vm_secrets_found={payload['preflight']['vm_secrets_found']}, "

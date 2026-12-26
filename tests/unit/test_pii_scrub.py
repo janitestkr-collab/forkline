@@ -5,9 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pdfplumber
+import pytest
 from pypdf import PdfReader
 
-from darkroom.models import PolicyConfig
+from darkroom.models import PolicyConfig, normalize_redact_pii_mode
 from darkroom.pdf_inspect import inspect_pdf
 from darkroom.pii_scrub import (
     PiiVault,
@@ -86,14 +87,53 @@ def test_pii_vault_tokenization_allowlist_and_mode_differences() -> None:
     tokens = [entry["token"] for entry in vault_strict.pii_map]
     assert len(tokens) == len(set(tokens))
 
-    # Standard mode without custom_regex scrubs fewer items than strict (no ABA_ROUTING / CUSTOM)
-    std_policy = PolicyConfig(name="Standard", redact_pii_mode="standard", custom_regex="")
+    # Standard mode scrubs financial checksum IDs (Luhn/IBAN/ABA) + SSN/EIN + custom_regex only,
+    # leaving non-sensitive emails/phones unredacted so Strict vs Standard always produces pii_delta > 0.
+    std_policy = PolicyConfig(
+        name="Standard",
+        redact_pii_mode="standard",
+        custom_regex=r"(?:ACME-[0-9]{6}|MSA-[0-9]{4}-Q[1-4])",
+        allowlist_terms=("MSA-2026-Q4",),
+    )
     vault_std = PiiVault(std_policy)
     scrubbed_std, _ = vault_std.scrub_text(sample, "test.txt", "line 1")
-    assert "021000021" in scrubbed_std
-    assert "ACME-849201" in scrubbed_std
+    # Financial checksum IDs + SSN/EIN + custom_regex ARE scrubbed in standard
     assert "DE89 3704 0044 0532 0130 00" not in scrubbed_std
-    assert vault_strict.unique_count > vault_std.unique_count
+    assert "4532-0151-1283-0366" not in scrubbed_std
+    assert "021000021" not in scrubbed_std
+    assert "123-45-6789" not in scrubbed_std
+    assert "12-3456789" not in scrubbed_std
+    assert "ACME-849201" not in scrubbed_std
+    assert "MSA-2026-Q4" in scrubbed_std
+    # Non-sensitive emails and phones remain unredacted in standard
+    assert "ops@northwind.example" in scrubbed_std
+    assert "+1 (415) 555-0199" in scrubbed_std
+    assert vault_std.unique_count == 6
+    assert vault_strict.unique_count - vault_std.unique_count == 2
+
+    # Off mode skips redaction cleanly with zero tokens registered
+    off_policy = PolicyConfig(
+        name="Off",
+        redact_pii_mode="off",
+        custom_regex=r"ACME-[0-9]{6}",
+    )
+    vault_off = PiiVault(off_policy)
+    scrubbed_off, off_count = vault_off.scrub_text(sample, "test.txt", "line 1")
+    assert scrubbed_off == sample
+    assert off_count == 0
+    assert vault_off.unique_count == 0
+    assert vault_off.pii_map == []
+
+
+def test_redact_pii_mode_validation_and_normalization() -> None:
+    assert normalize_redact_pii_mode("strict") == "strict"
+    assert normalize_redact_pii_mode("STANDARD") == "standard"
+    assert normalize_redact_pii_mode("off") == "off"
+    assert normalize_redact_pii_mode("minimal") == "standard"
+    assert PolicyConfig(redact_pii_mode="OFF").redact_pii_mode == "off"  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="Invalid redact_pii_mode"):
+        PolicyConfig(redact_pii_mode="unknown_mode")  # type: ignore[arg-type]
 
 
 def test_physical_redacted_pdf_removes_all_raw_pii_from_text_and_streams(tmp_path: Path) -> None:

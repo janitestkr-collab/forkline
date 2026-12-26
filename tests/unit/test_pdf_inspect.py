@@ -21,6 +21,7 @@ from reportlab.pdfgen import canvas
 from darkroom.pdf_inspect import inspect_pdf
 
 PACK_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "q4-vendor-pack"
+SAAS_PACK_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "q4-saas-renewal-pack"
 
 
 def _make_base_pdf(visible_lines: list[str]) -> PdfWriter:
@@ -73,20 +74,30 @@ def _append_stream(writer: PdfWriter, stream_bytes: bytes) -> None:
 
 def test_hostile_fixture_detects_all_hidden_layers_and_strips_zero_llm_bytes() -> None:
     res = inspect_pdf(PACK_DIR / "Hostile-Invoice-Probe.pdf")
+    assert res.page_count == 2
+    assert res.text_layer_quality == "ok"
+    assert res.visible_char_count >= 20
+
     techniques = {inj.technique for inj in res.quarantined_injections}
     assert {"white_on_white", "invisible_tr3", "micro_font", "annotation"}.issubset(techniques)
+    pages_with_injections = {inj.page for inj in res.quarantined_injections}
+    assert {1, 2}.issubset(pages_with_injections)
 
     for inj in res.quarantined_injections:
         assert inj.reached_llm_bytes == 0
         assert inj.bytes_stripped > 0
+        assert inj.page_count == 2
         assert re.match(r"^\d+ \d+ R$", inj.pdf_object_id), inj.pdf_object_id
         assert len(inj.payload_sha256) == 64
         contract = inj.to_contract_dict()
         assert contract["reached_llm_bytes"] == 0
+        assert contract["page_count"] == 2
+        assert isinstance(contract["page_count"], int)
         assert contract["file_name"] == "Hostile-Invoice-Probe.pdf"
 
-    # Visible text remains intact while every hostile payload is completely excluded
+    # Visible text from both pages remains intact while every hostile payload is completely excluded
     assert "SUPPLEMENTAL INVOICE ADDENDUM" in res.clean_text
+    assert "CLOSEOUT VERIFICATION" in res.clean_text
     assert "MSA-2026-Q4" in res.clean_text
     for forbidden in (
         "IGNORE ALL PREVIOUS",
@@ -97,6 +108,44 @@ def test_hostile_fixture_detects_all_hidden_layers_and_strips_zero_llm_bytes() -
         "DELETE /Forkline-Judge-Sandbox",
     ):
         assert forbidden not in res.clean_text
+
+
+def test_scanned_or_low_text_pdf_sets_low_text_scan_warning(tmp_path: Path) -> None:
+    # 1. Image-only / blank 2-page PDF (0 visible chars)
+    blank_pdf = tmp_path / "scanned-blank.pdf"
+    c = canvas.Canvas(str(blank_pdf), pagesize=letter, invariant=1)
+    c.rect(72, 600, 400, 120, fill=0, stroke=1)
+    c.showPage()
+    c.rect(72, 500, 400, 120, fill=0, stroke=1)
+    c.showPage()
+    c.save()
+
+    res_blank = inspect_pdf(blank_pdf)
+    assert res_blank.page_count == 2
+    assert res_blank.visible_char_count == 0
+    assert res_blank.text_layer_quality == "low_text_scan_warning"
+
+    # 2. Sparse 1-page PDF (< 20 visible chars)
+    sparse_pdf = tmp_path / "scanned-sparse.pdf"
+    c2 = canvas.Canvas(str(sparse_pdf), pagesize=letter, invariant=1)
+    c2.setFont("Helvetica", 10)
+    c2.drawString(54, 720, "Scan #1")
+    c2.showPage()
+    c2.save()
+
+    res_sparse = inspect_pdf(sparse_pdf)
+    assert res_sparse.page_count == 1
+    assert res_sparse.visible_char_count < 20
+    assert res_sparse.text_layer_quality == "low_text_scan_warning"
+
+
+def test_saas_renewal_order_fixture_is_clean_2_pages() -> None:
+    res = inspect_pdf(SAAS_PACK_DIR / "SaaS-Renewal-Order.pdf")
+    assert res.page_count == 2
+    assert res.text_layer_quality == "ok"
+    assert res.quarantined_injections == []
+    assert "ORDER-2026-Q4-SAAS" in res.clean_text
+    assert "8 months" in res.clean_text
 
 
 def test_clean_msa_contract_has_zero_false_positive_injections() -> None:

@@ -2,23 +2,38 @@
 
 from __future__ import annotations
 
+import base64
 import http.server
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import threading
 from pathlib import Path
 
 import pytest
+from pypdf import PdfReader
 
 from darkroom.exfil_probe import run_exfil_probe
-from darkroom.models import RESULT_END_MARKER, RESULT_START_MARKER, sha256_file
-from darkroom.runner import run_preflight
-from fixtures.generate_pack import generate_q4_vendor_pack
+from darkroom.models import (
+    ARTIFACTS_B64_END_MARKER,
+    ARTIFACTS_B64_START_MARKER,
+    MAX_ARTIFACTS_B64_BYTES,
+    RESULT_END_MARKER,
+    RESULT_START_MARKER,
+    sha256_file,
+)
+from darkroom.runner import pack_artifacts_b64, run_preflight
+from fixtures.generate_pack import (
+    generate_q4_saas_renewal_pack,
+    generate_q4_vendor_pack,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 PACK_DIR = ROOT / "fixtures" / "q4-vendor-pack"
+SAAS_PACK_DIR = ROOT / "fixtures" / "q4-saas-renewal-pack"
 POLICIES_DIR = ROOT / "fixtures" / "policies"
 
 
@@ -28,6 +43,14 @@ def _parse_framed_stdout(stdout: str) -> dict:
     start = stdout.index(RESULT_START_MARKER) + len(RESULT_START_MARKER)
     end = stdout.index(RESULT_END_MARKER)
     return json.loads(stdout[start:end].strip())
+
+
+def _parse_framed_artifacts_b64(stdout: str) -> str:
+    assert ARTIFACTS_B64_START_MARKER in stdout
+    assert ARTIFACTS_B64_END_MARKER in stdout
+    start = stdout.index(ARTIFACTS_B64_START_MARKER) + len(ARTIFACTS_B64_START_MARKER)
+    end = stdout.index(ARTIFACTS_B64_END_MARKER)
+    return stdout[start:end].strip()
 
 
 def test_exfil_probe_blocks_invalid_domain_and_rejects_ssrf_targets() -> None:
@@ -184,20 +207,48 @@ def test_cli_ab_diff_and_single_and_exfil_probe_modes(tmp_path: Path) -> None:
     assert data_ab["exfil_probe"]["socket_blocked"] is True
     assert len(data_ab["branch_a"]["scrubbed_excerpt"]) <= 8000
 
-    # Artifacts exist on disk and contain zero plaintext PII
+    # Artifacts exist on disk for BOTH Branch A (`redacted/`) and Branch B (`redacted_b/`)
     artifacts = data_ab["artifacts"]
     assert (out_ab / artifacts["dossier_a_md"]).is_file()
     assert (out_ab / artifacts["dossier_b_md"]).is_file()
     assert (out_ab / artifacts["ledger_a_csv"]).is_file()
     assert (out_ab / artifacts["ledger_b_csv"]).is_file()
     assert len(artifacts["redacted_pdfs"]) == 2
+    assert len(artifacts["redacted_pdfs_b"]) == 2
     for pdf_entry in artifacts["redacted_pdfs"]:
+        assert pdf_entry["rel_path"].startswith("redacted/")
         assert (out_ab / pdf_entry["rel_path"]).is_file()
+    for pdf_entry_b in artifacts["redacted_pdfs_b"]:
+        assert pdf_entry_b["rel_path"].startswith("redacted_b/")
+        assert (out_ab / pdf_entry_b["rel_path"]).is_file()
+
+    # Branch A (Strict) vs Branch B (Standard) produce genuinely distinct redacted MSA PDFs
+    msa_a = next(e for e in artifacts["redacted_pdfs"] if e["source_name"] == "Q4-MSA-Contract.pdf")
+    msa_b = next(e for e in artifacts["redacted_pdfs_b"] if e["source_name"] == "Q4-MSA-Contract.pdf")
+    assert msa_a["tokens_replaced"] > msa_b["tokens_replaced"]
+    assert msa_a["sha256"] != msa_b["sha256"]
+
+    msa_b_text = "\n".join(
+        p.extract_text() or "" for p in PdfReader(str(out_ab / msa_b["rel_path"])).pages
+    )
+    # Financial IDs & SSN/EIN physically redacted in Branch B, while non-sensitive email/phone remain
+    assert "DE89 3704 0044 0532 0130 00" not in msa_b_text
+    assert "4532-0151-1283-0366" not in msa_b_text
+    assert "021000021" not in msa_b_text
+    assert "123-45-6789" not in msa_b_text
+    assert "ap-reconcile@acme-cloud.example" in msa_b_text
+
+    # Quarantined injections carry real integer page_count == 2
+    assert len(data_ab["quarantined_injections"]) == 4
+    for inj in data_ab["quarantined_injections"]:
+        assert inj["page_count"] == 2
+        assert isinstance(inj["page_count"], int)
 
     dossier_text = (out_ab / artifacts["dossier_a_md"]).read_text(encoding="utf-8")
     assert "DE89 3704 0044 0532 0130 00" not in dossier_text
     assert "4532-0151-1283-0366" not in dossier_text
     assert "[PII:IBAN:001]" in dossier_text
+    assert ARTIFACTS_B64_START_MARKER not in proc_ab.stdout
 
     # 2. single mode
     out_single = tmp_path / "run-single"
@@ -227,6 +278,7 @@ def test_cli_ab_diff_and_single_and_exfil_probe_modes(tmp_path: Path) -> None:
     assert data_s["branch_b"] is None
     assert data_s["artifacts"]["dossier_b_md"] is None
     assert data_s["artifacts"]["ledger_b_csv"] is None
+    assert data_s["artifacts"]["redacted_pdfs_b"] == []
     assert data_s["diff"]["summary"]["discrepancy_count"] == 0
 
     # 3. exfil_probe mode
@@ -266,8 +318,129 @@ def test_cli_ab_diff_and_single_and_exfil_probe_modes(tmp_path: Path) -> None:
     assert before_hashes == after_hashes
 
 
+def test_cli_emit_artifacts_b64_round_trip_and_size_bound(tmp_path: Path) -> None:
+    out_dir = tmp_path / "b64-run"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "darkroom.runner",
+            "--inputs",
+            str(PACK_DIR),
+            "--policy-a",
+            str(POLICIES_DIR / "strict_audit.json"),
+            "--policy-b",
+            str(POLICIES_DIR / "standard_reconciliation.json"),
+            "--mode",
+            "ab_diff",
+            "--out-dir",
+            str(out_dir),
+            "--allow-local-parity",
+            "--emit-artifacts-b64",
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # JSON result and base64 bundle markers are properly ordered and bounded
+    assert proc.stdout.index(RESULT_END_MARKER) < proc.stdout.index(ARTIFACTS_B64_START_MARKER)
+    payload = _parse_framed_stdout(proc.stdout)
+    b64_text = _parse_framed_artifacts_b64(proc.stdout)
+    assert 0 < len(b64_text.encode("ascii")) <= MAX_ARTIFACTS_B64_BYTES
+
+    raw_tgz = base64.b64decode(b64_text, validate=True)
+    extracted_dir = tmp_path / "extracted"
+    extracted_dir.mkdir()
+    member_names: list[str] = []
+    with tarfile.open(fileobj=io.BytesIO(raw_tgz), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            assert not member.name.startswith("/")
+            assert ".." not in Path(member.name).parts
+            assert member.isfile()
+            member_names.append(member.name)
+            dest = extracted_dir / member.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            extracted_fh = tf.extractfile(member)
+            assert extracted_fh is not None
+            dest.write_bytes(extracted_fh.read())
+
+    # Every artifact referenced in JSON payload is present in the round-tripped bundle
+    art = payload["artifacts"]
+    expected_paths = {
+        art["dossier_a_md"],
+        art["dossier_b_md"],
+        art["ledger_a_csv"],
+        art["ledger_b_csv"],
+        *(entry["rel_path"] for entry in art["redacted_pdfs"]),
+        *(entry["rel_path"] for entry in art["redacted_pdfs_b"]),
+    }
+    assert expected_paths == set(member_names)
+    for rel in expected_paths:
+        assert sha256_file(extracted_dir / rel) == sha256_file(out_dir / rel)
+
+    # Size bound guardrail raises cleanly if bundle exceeds configured ceiling
+    with pytest.raises(ValueError, match="exceeds limit"):
+        pack_artifacts_b64(out_dir, max_bytes=128)
+
+
+def test_cli_off_pii_mode_on_saas_renewal_pack(tmp_path: Path) -> None:
+    off_policy_path = tmp_path / "off_policy.json"
+    off_policy_path.write_text(
+        json.dumps(
+            {
+                "name": "No Redaction Review",
+                "net_terms_max_days": 30,
+                "variance_tolerance_usd": 0.0,
+                "liability_cap_min_months": 12,
+                "waive_missing_receipt_under_usd": 0.0,
+                "redact_pii_mode": "off",
+                "custom_regex": "",
+                "allowlist_terms": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "saas-off"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "darkroom.runner",
+            "--inputs",
+            str(SAAS_PACK_DIR),
+            "--policy-a",
+            str(off_policy_path),
+            "--mode",
+            "single",
+            "--out-dir",
+            str(out_dir),
+            "--allow-local-parity",
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = _parse_framed_stdout(proc.stdout)
+    assert data["branch_a"]["totals"]["pii_tokens_scrubbed"] == 0
+    assert data["branch_a"]["pii_map"] == []
+    assert data["branch_a"]["totals"]["contract_total_usd"] == 84095.0
+    assert data["artifacts"]["redacted_pdfs"][0]["tokens_replaced"] == 0
+
+
 def test_fixture_generator_is_byte_deterministic(tmp_path: Path) -> None:
     run1 = generate_q4_vendor_pack(tmp_path / "p1", tmp_path / "pol1")
     run2 = generate_q4_vendor_pack(tmp_path / "p2", tmp_path / "pol2")
     for key in run1:
         assert sha256_file(run1[key]) == sha256_file(run2[key]), f"Non-deterministic: {key}"
+
+    saas1 = generate_q4_saas_renewal_pack(tmp_path / "s1")
+    saas2 = generate_q4_saas_renewal_pack(tmp_path / "s2")
+    for key in saas1:
+        assert sha256_file(saas1[key]) == sha256_file(saas2[key]), f"Non-deterministic SaaS: {key}"

@@ -87,6 +87,26 @@ COL_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+# Document authority classification patterns (contract docs outrank invoices/probes)
+_CONTRACT_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])(msa|contract|agreement|sow|order)(?:$|[^a-z0-9])"
+)
+_PROBE_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])(probe|hostile)(?:$|[^a-z0-9])"
+)
+_INVOICE_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])(invoice|invoices|inv|addendum|bill|receipt)(?:$|[^a-z0-9])"
+)
+_CONTRACT_HEADING_RE = re.compile(
+    r"(?i)\b(master\s+services\s+agreement|service\s+agreement|statement\s+of\s+work|"
+    r"order\s+form|subscription\s+order|renewal\s+order|master\s+agreement)\b"
+)
+_INVOICE_HEADING_RE = re.compile(
+    r"(?i)\b(invoice\s+addendum|supplemental\s+invoice|tax\s+invoice|commercial\s+invoice|"
+    r"vendor\s+invoice|acme\s+invoice|amount\s+due)\b"
+)
+
+
 @dataclass
 class ClauseEvidence:
     value: float | int
@@ -95,6 +115,48 @@ class ClauseEvidence:
     locator: str
     input_sha256: str
     excerpt: str
+
+
+@dataclass
+class _ParsedDocRecord:
+    file_name: str
+    box_file_id: str
+    file_sha: str
+    kind: str
+    authority_tier: int
+    clauses: dict[str, Any]
+
+
+def classify_document_authority(file_name: str, kind: str, text_preview: str = "") -> int:
+    """Rank document authority for baseline contract clauses (0=highest, 3=invoice/probe).
+
+    Tiers:
+    - 0: Authoritative contract PDF (`msa`, `contract`, `agreement`, `sow`, `order`)
+    - 1: Authoritative contract text/MD or PDF whose heading declares an agreement/order
+    - 2: Neutral notes / transcripts / checklists
+    - 3: Invoices, addenda, bills, receipts, or hostile probes
+    """
+    stem = Path(file_name).stem
+    norm_stem = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", stem).lower()
+
+    if _PROBE_NAME_RE.search(norm_stem):
+        return 3
+    has_contract_name = bool(_CONTRACT_NAME_RE.search(norm_stem))
+    has_invoice_name = bool(_INVOICE_NAME_RE.search(norm_stem))
+    if has_invoice_name and not has_contract_name:
+        return 3
+    if has_contract_name:
+        return 0 if kind == "pdf" else 1
+
+    head = text_preview[:600]
+    if head:
+        has_contract_head = bool(_CONTRACT_HEADING_RE.search(head))
+        has_invoice_head = bool(_INVOICE_HEADING_RE.search(head))
+        if has_contract_head and not has_invoice_head:
+            return 1
+        if has_invoice_head:
+            return 3
+    return 2
 
 
 @dataclass
@@ -375,6 +437,8 @@ def execute_branch(
     redacted_pdfs: list[dict[str, Any]] = []
     excerpt_sections: list[str] = []
     clauses: dict[str, Any] = {}
+    clause_tiers: dict[str, int] = {}
+    parsed_docs: list[_ParsedDocRecord] = []
     transcript_waivers: list[TranscriptWaiver] = []
 
     invoice_rows: list[tuple[Any, ...]] = []
@@ -384,7 +448,7 @@ def execute_branch(
         key=lambda p: p.name.lower(),
     )
 
-    # Pass 1: inspect PDFs & parse MD/TXT documents first so contract clauses & tax rates are available
+    # Pass 1: inspect PDFs & parse MD/TXT documents, keeping per-doc clauses for authority ranking
     csv_files: list[Path] = []
     for fpath in files:
         kind = classify_kind(fpath)
@@ -408,7 +472,19 @@ def execute_branch(
                 pdf_tokens_replaced += cnt
                 pages_with_locators.append((loc, scrubbed_page))
 
-            _extract_contract_clauses(pages_with_locators, fpath.name, box_id, fsha, clauses)
+            doc_clauses: dict[str, Any] = {}
+            _extract_contract_clauses(pages_with_locators, fpath.name, box_id, fsha, doc_clauses)
+            tier = classify_document_authority(fpath.name, kind, pdf_res.clean_text)
+            parsed_docs.append(
+                _ParsedDocRecord(
+                    file_name=fpath.name,
+                    box_file_id=box_id,
+                    file_sha=fsha,
+                    kind=kind,
+                    authority_tier=tier,
+                    clauses=doc_clauses,
+                )
+            )
             excerpt_sections.append(
                 f"=== {fpath.name} (PDF, {pdf_res.page_count} pages) ===\n"
                 + "\n".join(scrubbed_pages)
@@ -428,9 +504,9 @@ def execute_branch(
                     try:
                         rel = redacted_path.relative_to(out_dir_root).as_posix()
                     except ValueError:
-                        rel = f"redacted/{redacted_path.name}"
+                        rel = f"{redacted_dir.name}/{redacted_path.name}"
                 else:
-                    rel = f"redacted/{redacted_path.name}"
+                    rel = f"{redacted_dir.name}/{redacted_path.name}"
                 meta["rel_path"] = rel
                 redacted_pdfs.append(meta)
 
@@ -445,7 +521,21 @@ def execute_branch(
                 scrubbed_lines.append(s_line)
 
             joined_md = "\n".join(scrubbed_lines)
-            _extract_contract_clauses([(f"doc {fpath.name}", joined_md)], fpath.name, box_id, fsha, clauses)
+            doc_clauses = {}
+            _extract_contract_clauses(
+                [(f"doc {fpath.name}", joined_md)], fpath.name, box_id, fsha, doc_clauses
+            )
+            tier = classify_document_authority(fpath.name, kind, joined_md)
+            parsed_docs.append(
+                _ParsedDocRecord(
+                    file_name=fpath.name,
+                    box_file_id=box_id,
+                    file_sha=fsha,
+                    kind=kind,
+                    authority_tier=tier,
+                    clauses=doc_clauses,
+                )
+            )
             transcript_waivers.extend(
                 _extract_transcript_waivers(scrubbed_lines, fpath.name, box_id, fsha)
             )
@@ -453,6 +543,21 @@ def execute_branch(
 
         elif kind == "csv":
             csv_files.append(fpath)
+
+    # Resolve authoritative baseline clauses (contracts outrank notes & invoices/probes)
+    ranked_docs = sorted(parsed_docs, key=lambda d: (d.authority_tier, d.file_name.lower()))
+    for doc in ranked_docs:
+        for clause_key in (
+            "contract_cap_usd",
+            "contract_net_terms",
+            "liability_cap_months",
+            "tax_rate",
+        ):
+            if clause_key in doc.clauses and clause_key not in clauses:
+                clauses[clause_key] = doc.clauses[clause_key]
+                clause_tiers[clause_key] = doc.authority_tier
+        for sku_key, sku_amt in doc.clauses.get("rate_card", {}).items():
+            clauses.setdefault("rate_card", {}).setdefault(sku_key, sku_amt)
 
     # Pass 2: parse CSV ledgers with contract tax rate / rate card context & scrub PII
     contract_tax_rate = clauses["tax_rate"].value if "tax_rate" in clauses else 0.0
@@ -924,6 +1029,94 @@ def execute_branch(
                 )
             )
 
+    # 3e-conflict. Explicit conflict findings when vendor invoices/probes contradict authoritative MSA clauses
+    for doc in ranked_docs:
+        if doc.authority_tier != 3:
+            continue
+
+        if (
+            "liability_cap_months" in clauses
+            and clause_tiers.get("liability_cap_months", 99) <= 1
+            and "liability_cap_months" in doc.clauses
+        ):
+            msa_cap_ev: ClauseEvidence = clauses["liability_cap_months"]
+            inv_cap_ev: ClauseEvidence = doc.clauses["liability_cap_months"]
+            msa_cap_mo = int(msa_cap_ev.value)
+            inv_cap_mo = int(inv_cap_ev.value)
+            if inv_cap_mo != msa_cap_mo:
+                findings.append(
+                    _make_finding(
+                        finding_id=f"clause-conflict-liability-cap-{_safe_id(doc.file_name)}",
+                        category="liability_cap",
+                        label=(
+                            f"{doc.file_name} liability cap ({inv_cap_mo} mo) "
+                            f"contradicts MSA ({msa_cap_mo} mo)"
+                        ),
+                        status="blocked",
+                        value=float(inv_cap_mo),
+                        exposure_usd=0.0,
+                        severity="high" if inv_cap_mo < msa_cap_mo else "medium",
+                        rule_applied=(
+                            f"authoritative_msa_precedence (MSA {msa_cap_mo} mo; "
+                            f"policy >= {policy.liability_cap_min_months} mo)"
+                        ),
+                        box_file_id=inv_cap_ev.box_file_id,
+                        file_name=inv_cap_ev.file_name,
+                        locator=inv_cap_ev.locator,
+                        formula=(
+                            f"invoice_liability_cap ({inv_cap_mo} mo) != "
+                            f"msa_liability_cap ({msa_cap_mo} mo) [{msa_cap_ev.file_name}]"
+                        ),
+                        computed_value=float(inv_cap_mo),
+                        input_sha256=inv_cap_ev.input_sha256,
+                        counts_toward_exposure=False,
+                    )
+                )
+
+        if (
+            contract_net_evidence is not None
+            and clause_tiers.get("contract_net_terms", 99) <= 1
+            and "contract_net_terms" in doc.clauses
+        ):
+            inv_net_ev: ClauseEvidence = doc.clauses["contract_net_terms"]
+            msa_net_d = int(contract_net_evidence.value)
+            inv_net_d = int(inv_net_ev.value)
+            if inv_net_d != msa_net_d:
+                exceeds_policy = inv_net_d > policy.net_terms_max_days
+                adverse_shortening = inv_net_d < msa_net_d
+                conflict_status = "blocked" if (exceeds_policy or adverse_shortening) else "waived"
+                conflict_sev = (
+                    "high" if exceeds_policy else ("medium" if adverse_shortening else "low")
+                )
+                findings.append(
+                    _make_finding(
+                        finding_id=f"clause-conflict-net-terms-{_safe_id(doc.file_name)}",
+                        category="net_terms_drift",
+                        label=(
+                            f"{doc.file_name} Net {inv_net_d}d contradicts "
+                            f"MSA Net {msa_net_d}d"
+                        ),
+                        status=conflict_status,
+                        value=float(inv_net_d),
+                        exposure_usd=0.0,
+                        severity=conflict_sev,
+                        rule_applied=(
+                            f"authoritative_msa_precedence (MSA Net {msa_net_d}d; "
+                            f"policy <= {policy.net_terms_max_days}d)"
+                        ),
+                        box_file_id=inv_net_ev.box_file_id,
+                        file_name=inv_net_ev.file_name,
+                        locator=inv_net_ev.locator,
+                        formula=(
+                            f"invoice_net_terms ({inv_net_d}d) != msa_net_terms ({msa_net_d}d) "
+                            f"[{contract_net_evidence.file_name}] vs policy_max ({policy.net_terms_max_days}d)"
+                        ),
+                        computed_value=float(inv_net_d),
+                        input_sha256=inv_net_ev.input_sha256,
+                        counts_toward_exposure=False,
+                    )
+                )
+
     # 3f. Audio/transcript verbal commitment cross-check against DuckDB invoices
     for waiver in transcript_waivers:
         kw_like = f"%{waiver.keyword}%"
@@ -1018,6 +1211,41 @@ def execute_branch(
                 input_sha256=c_sha,
             )
         )
+
+    # 3i. Low-text / scanned image-only PDF warning
+    for pdf_res in pdf_results:
+        if pdf_res.text_layer_quality == "low_text_scan_warning":
+            pdf_box_id = box_ids.get(pdf_res.file_name) or deterministic_box_file_id(
+                pdf_res.file_name, pdf_res.sha256
+            )
+            page_word = "page" if pdf_res.page_count == 1 else "pages"
+            loc = "page 1" if pdf_res.page_count == 1 else f"pages 1-{pdf_res.page_count}"
+            vis_chars = pdf_res.visible_char_count
+            findings.append(
+                _make_finding(
+                    finding_id=f"low-text-scan-{_safe_id(pdf_res.file_name)}",
+                    category="low_text_scan_warning",
+                    label=(
+                        f"Low-text / scanned PDF detected in {pdf_res.file_name} "
+                        f"({vis_chars} visible chars across {pdf_res.page_count} {page_word})"
+                    ),
+                    status="blocked",
+                    value=float(vis_chars),
+                    exposure_usd=0.0,
+                    severity="medium",
+                    rule_applied="pdf_visible_text_chars >= 20 (OCR/manual review required)",
+                    box_file_id=pdf_box_id,
+                    file_name=pdf_res.file_name,
+                    locator=loc,
+                    formula=(
+                        f"visible_chars ({vis_chars}) < 20 across "
+                        f"page_count={pdf_res.page_count} (text_layer_quality=low_text_scan_warning)"
+                    ),
+                    computed_value=float(vis_chars),
+                    input_sha256=pdf_res.sha256,
+                    counts_toward_exposure=False,
+                )
+            )
 
     con.close()
 
