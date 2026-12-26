@@ -1,7 +1,7 @@
 import type { FC } from 'react';
 import type { RunMode, RuntimeInfo } from '../types/schema';
-import { formatRuntimeLabel } from '../lib/format';
-import { IconCommand, IconForkMark, IconPlay, IconStatusNode } from './Icons';
+import { formatRuntimeLabel, isLocalParityMode } from '../lib/format';
+import { IconCommand, IconForkMark, IconPlay, IconSearch, IconStatusNode } from './Icons';
 
 interface TopNavProps {
   runtime: RuntimeInfo | null;
@@ -28,9 +28,17 @@ export const TopNav: FC<TopNavProps> = ({
 }) => {
   const spriteName = runtime?.sprite_name ?? 'forkline-core';
   const checkpointId = runtime?.current_checkpoint_id ?? 'v14';
+  const isLocalParity = runtime
+    ? isLocalParityMode(runtime.environment, runtime.badge_label)
+    : true;
   const honestLabel = runtime
     ? formatRuntimeLabel(runtime.environment, runtime.badge_label)
     : 'Connecting sandbox';
+  const mobileStatusShort = runtime
+    ? isLocalParity
+      ? 'Parity'
+      : 'Live'
+    : 'Connecting';
   const ctaLabel =
     mode === 'exfil_probe'
       ? isRunning
@@ -50,13 +58,24 @@ export const TopNav: FC<TopNavProps> = ({
             onClick={onResetToConsole}
             aria-label="Forkline console home"
           >
-            <IconForkMark className="brand-mark-glyph" size={19} />
-            <span className="brand-wordmark">Forkline</span>
+            <span className="brand-mark-row">
+              <IconForkMark className="brand-mark-glyph" size={19} />
+              <span className="brand-wordmark">Forkline</span>
+            </span>
+            <span className="mobile-trust-line" data-testid="mobile-trust-line">
+              <IconStatusNode
+                className={`runtime-glyph ${isLocalParity ? 'runtime-glyph--parity' : ''} ${isRunning ? 'fl-icon--pulse' : ''}`.trim()}
+                size={8}
+              />
+              <span>
+                {vmSecretsCount} VM secrets · {mobileStatusShort}
+              </span>
+            </span>
           </button>
 
           <div className="runtime-bar" aria-label="Runtime status">
             <IconStatusNode
-              className={`runtime-glyph ${isRunning ? 'fl-icon--pulse' : ''}`}
+              className={`runtime-glyph ${isLocalParity ? 'runtime-glyph--parity' : ''} ${isRunning ? 'fl-icon--pulse' : ''}`.trim()}
               size={10}
             />
             <span className="runtime-seg mono-id">{spriteName}</span>
@@ -84,10 +103,11 @@ export const TopNav: FC<TopNavProps> = ({
             aria-keyshortcuts="Meta+K Control+K"
             data-testid="palette-trigger"
           >
-            <kbd className="kbd-chip">
+            <kbd className="kbd-chip kbd-chip--desktop">
               <IconCommand size={12} />
               <span>K</span>
             </kbd>
+            <IconSearch className="kbd-search--mobile" size={16} />
           </button>
 
           <button

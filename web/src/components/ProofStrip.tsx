@@ -1,6 +1,6 @@
 import type { FC } from 'react';
 import type { RuntimeInfo, SecurityProof } from '../types/schema';
-import { formatMicroUsd, formatUsd } from '../lib/format';
+import { formatMicroUsd, formatUsd, isLocalParityMode } from '../lib/format';
 import { IconBlock, IconGateway, IconLock, IconShield, IconStatusNode } from './Icons';
 
 interface ProofStripProps {
@@ -18,6 +18,10 @@ export const ProofStrip: FC<ProofStripProps> = ({ runtime, proof, onOpenProof })
   const maxSprites = runtime?.max_sprites ?? 3;
   const spendUsd = runtime?.spend_usd ?? 0;
   const limitUsd = runtime?.spend_limit_usd ?? 0.8;
+  const isLocalParity = isLocalParityMode(runtime?.environment, runtime?.badge_label);
+  const runtimePillLabel = isLocalParity
+    ? `Parity · Est. ${formatMicroUsd(spendUsd)} / ${formatUsd(limitUsd)}`
+    : `${activeSprites}/${maxSprites} Sprites · ${formatMicroUsd(spendUsd)} / ${formatUsd(limitUsd)}`;
 
   return (
     <div className="proof-strip" aria-label="Runtime security proofs" data-testid="proof-strip">
@@ -71,14 +75,11 @@ export const ProofStrip: FC<ProofStripProps> = ({ runtime, proof, onOpenProof })
         onClick={onOpenProof}
         data-testid="proof-pill-sprites"
       >
-        <IconStatusNode className="runtime-glyph" size={10} />
-        <span className="mono-figure">
-          {activeSprites}/{maxSprites} Sprites
-        </span>
-        <span className="runtime-dot" aria-hidden="true" />
-        <span className="mono-figure">
-          {formatMicroUsd(spendUsd)} / {formatUsd(limitUsd)}
-        </span>
+        <IconStatusNode
+          className={`runtime-glyph ${isLocalParity ? 'runtime-glyph--parity' : ''}`.trim()}
+          size={10}
+        />
+        <span className="mono-figure">{runtimePillLabel}</span>
       </button>
     </div>
   );

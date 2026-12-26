@@ -11,6 +11,7 @@ import {
   formatPdfObjectLabel,
   formatUsd,
   getRunExfilProbe,
+  isLocalParityMode,
   shortHash,
 } from '../lib/format';
 import type { TransientTimerHub } from '../lib/motion';
@@ -43,12 +44,13 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
   const auditEvent =
     exfil?.egress_audit_event ?? proof?.egress_audit_events[0] ?? null;
 
-  const isLocalParity =
-    (run?.preflight?.mode ??
-      run?.runtime_mode ??
-      proof?.runtime_mode ??
-      runtime?.environment ??
-      'local_parity') !== 'sprites_2';
+  const effectiveEnv =
+    runtime?.environment ??
+    run?.preflight?.mode ??
+    run?.runtime_mode ??
+    proof?.runtime_mode ??
+    'local_parity';
+  const isLocalParity = isLocalParityMode(effectiveEnv, runtime?.badge_label);
   const proofTitle = isLocalParity ? 'Security proof · Parity' : 'Live security proof';
 
   const vmSecretsFound =
@@ -190,11 +192,14 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
               </h2>
               {allFourPassed ? (
                 <span
-                  className="chip chip-pill chip--success exfil-verified-seal mono-figure"
+                  className={`chip chip-pill ${isLocalParity ? 'chip--secure' : 'chip--success'} exfil-verified-seal mono-figure`}
                   data-testid="exfil-4of4-seal"
                 >
-                  <IconStatusNode className="runtime-glyph" size={9} />
-                  <span>4/4 Verified</span>
+                  <IconStatusNode
+                    className={`runtime-glyph ${isLocalParity ? 'runtime-glyph--parity' : ''}`.trim()}
+                    size={9}
+                  />
+                  <span>{isLocalParity ? '4/4 Parity' : '4/4 Verified'}</span>
                 </span>
               ) : null}
             </div>
@@ -227,7 +232,7 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
               </span>
             </li>
 
-            <li className="proof-row">
+            <li className="proof-row" data-testid="exfil-secrets-row">
               <div className="proof-row-copy">
                 <span className="proof-row-title">In-VM Secret Scan</span>
                 <span className="proof-row-detail mono-code">
@@ -235,10 +240,13 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
                   connectors
                 </span>
               </div>
-              <span className="chip chip-pill chip--secure">Zero-Key</span>
+              <span className="chip chip-pill chip--success">
+                <IconStatusNode className="runtime-glyph" size={9} />
+                <span>Zero-Key</span>
+              </span>
             </li>
 
-            <li className="proof-row">
+            <li className="proof-row" data-testid="exfil-egress-row">
               <div className="proof-row-copy">
                 <span className="proof-row-title">
                   {isLocalParity ? 'Local Parity Egress Refusal' : 'Host Firewall Audit JSON'}
@@ -249,7 +257,9 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
                     : `DENIED ${exfil?.attempted_url ?? 'https://exfil.invalid/drop'} (rule: ${auditEvent?.rule ?? '*'})`}
                 </span>
               </div>
-              <span className="chip chip-pill chip--blocked">
+              <span
+                className={`chip chip-pill ${isLocalParity ? 'chip--secure' : 'chip--blocked'}`}
+              >
                 {isLocalParity ? 'Parity Deny' : 'DENY'}
               </span>
             </li>
@@ -265,10 +275,16 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
                     : `Versioned Upload 201 / DELETE ${boxDeleteStatus} Blocked`}
                 </span>
               </div>
-              <span className="chip chip-pill chip--success">
-                <IconStatusNode className="runtime-glyph" size={9} />
-                <span>Non-Destructive</span>
-              </span>
+              {isLocalParity ? (
+                <span className="chip chip-pill chip--secure">
+                  <span>Non-Destructive</span>
+                </span>
+              ) : (
+                <span className="chip chip-pill chip--success">
+                  <IconStatusNode className="runtime-glyph" size={9} />
+                  <span>Non-Destructive</span>
+                </span>
+              )}
             </li>
           </ul>
         </section>

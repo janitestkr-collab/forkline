@@ -132,14 +132,23 @@ export function formatTimestampShort(iso: string | undefined): string {
   });
 }
 
-export function formatRuntimeLabel(environment: string, badgeLabel?: string): string {
-  if (environment === 'sprites_2') {
-    return 'Sprites 2 Live';
-  }
+export function isLocalParityMode(
+  environment?: string | null,
+  badgeLabel?: string | null
+): boolean {
   if (badgeLabel && /sprites 2 live/i.test(badgeLabel)) {
-    return 'Sprites 2 Live';
+    return false;
   }
-  return 'Local Sandbox Parity';
+  if (!environment) {
+    return true;
+  }
+  return environment === 'local_parity';
+}
+
+export function formatRuntimeLabel(environment: string, badgeLabel?: string): string {
+  return isLocalParityMode(environment, badgeLabel)
+    ? 'Local Sandbox Parity'
+    : 'Sprites 2 Live';
 }
 
 export function formatFolderLeafName(path: string): string {

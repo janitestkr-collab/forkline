@@ -20,13 +20,15 @@ Serverless functions cannot safely dissect hostile multi-layer PDFs, run determi
 
 ---
 
-## Live Console Captures
+## Console Captures (`Local Sandbox Parity`)
 
-![Forkline A/B Diff Console (1440x900)](docs/evidence/forkline-ab-diff-desktop.png)
+> Captured against the real local FastAPI server + isolated `darkroom` subprocesses in `Local Sandbox Parity` mode ahead of the Dec 29 Fly.io Sprites 2 live deployment (`Sprites-Api-Version: 2026-12-01`).
 
-| 4-Point Security & Exfil Probe (1440x900) | Diff-First Mobile Console (390x844) |
+![Forkline A/B Diff Console — Local Sandbox Parity (1440x900)](docs/evidence/forkline-ab-diff-desktop.png)
+
+| 4-Point Security & Exfil Probe · Parity (1440x900) | Diff-First Mobile Console · Parity (390x844) |
 | :---: | :---: |
-| ![Forkline Exfil Probe](docs/evidence/forkline-exfil-probe-desktop.png) | ![Forkline Mobile 390px](docs/evidence/forkline-mobile-390.png) |
+| ![Forkline Exfil Probe — Local Sandbox Parity](docs/evidence/forkline-exfil-probe-desktop.png) | ![Forkline Mobile 390px — Local Sandbox Parity](docs/evidence/forkline-mobile-390.png) |
 
 ---
 
@@ -66,23 +68,42 @@ flowchart LR
 
 ### 1. Run Locally (`Local Sandbox Parity`)
 
-Runs the complete FastAPI server, isolated `darkroom` subprocesses, DuckDB reconciliation, dual PDF hidden-layer quarantine, SQLite WAL PII vault, physical redacted PDF builder, and React SPA locally with zero paid keys required:
+Runs the complete FastAPI server, isolated `darkroom` subprocesses, DuckDB reconciliation, dual PDF hidden-layer quarantine, SQLite WAL PII vault, physical redacted PDF builder, and React SPA locally with zero paid keys required.
+
+#### Option A — Single-Port Built SPA + API (`http://127.0.0.1:8080`)
+
+Copy the production Vite build (`web/dist`) into `forkline_core/static` so `uvicorn` serves both the SPA and `/api/*` from **`http://127.0.0.1:8080`**:
 
 ```bash
-# Backend (Python 3.12+)
+# 1. Build the React SPA and sync web/dist -> forkline_core/static
+cd web
+npm ci
+npm run build
+cd ..
+rm -rf forkline_core/static && cp -r web/dist forkline_core/static
+# Windows PowerShell equivalent:
+# Remove-Item -Recurse -Force forkline_core\static -ErrorAction SilentlyContinue
+# Copy-Item -Recurse -Force web\dist forkline_core\static
+
+# 2. Install and start the FastAPI backend (Python 3.12+)
 python -m venv .venv
 source .venv/bin/activate  # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 uvicorn forkline_core.main:app --host 127.0.0.1 --port 8080
-
-# Frontend (Node 20+)
-cd web
-npm install
-npm run build
-npm run dev
+# Open http://127.0.0.1:8080
 ```
 
-### 2. Deploy to Fly.io Sprites 2
+#### Option B — Frontend HMR Dev Server (`http://127.0.0.1:5173`)
+
+Keep `uvicorn forkline_core.main:app --host 127.0.0.1 --port 8080` running in terminal 1, then start Vite in terminal 2 (`web/vite.config.ts` proxies `/api/*` to `http://127.0.0.1:8080`):
+
+```bash
+cd web
+npm run dev
+# Open http://127.0.0.1:5173
+```
+
+### 2. Deploy to Fly.io Sprites 2 & Bind Connectors
 
 Requires `flyctl >= v0.5.39` and a Fly.io organization with Sprites 2 enabled (`Sprites-Api-Version: 2026-12-01`). Tokens remain strictly in your local deploy shell and Sprites Connectors—never inside a Sprite VM:
 
@@ -90,13 +111,23 @@ Requires `flyctl >= v0.5.39` and a Fly.io organization with Sprites 2 enabled (`
 # Dry-run readiness check
 pwsh ./ops/sprites/deploy-forkline.ps1 -DryRun
 
-# Provision darkroom-base@v1 (stopped) + forkline-core (public :8080, 30s idle, USD 0.80 cap)
+# Provision darkroom-base@v1 (stopped, labels: []) + forkline-core (label: forkline-core, :8080, 30s idle, USD 0.80 cap)
 export FLY_ORG="<your-org>"
 export SPRITES_TOKEN="<your-sprites-token>"
 bash ./ops/sprites/bootstrap-darkroom.sh
 bash ./ops/sprites/bootstrap-core.sh
+```
 
-# Verify live deployment contract
+#### Bind Box & Model Sprites Connectors (`label: forkline-core` only)
+
+Attach credentials exclusively through Fly.io Sprites 2 Connectors scoped to the `forkline-core` Sprite label (leaving `darkroom-base@v1` and ephemeral `forkline-run-*` chambers with `labels: []` and `0` connectors):
+
+1. **Box Connector (required)**: Bind Box OAuth/app credentials as slug `default` (override via `FORKLINE_BOX_CONN_ID`) scoped to `/Forkline-Judge-Sandbox` with `DELETE` denied at the gateway -> routes via `http://sprite.internal/v1/gateway/box/default/`.
+2. **Model Connector (Gemini + optional OpenRouter fallback)**: Bind your Gemini key as slug `default` (`FORKLINE_GEMINI_CONN_ID`) and optionally OpenRouter (`FORKLINE_OPENROUTER_CONN_ID`) to label `forkline-core` -> routes via `http://sprite.internal/v1/gateway/gemini/default/` over strictly scrubbed `< 500 KB` excerpts.
+3. **Orchestrator & Optional Partner Connectors**: In `custom_api` mode, bind `sprites-control` (`FORKLINE_CUSTOM_API_CONN_ID`) to `forkline-core` so it can fork and reap `darkroom-base@v1` without holding `SPRITES_TOKEN` inside the VM; optionally bind `pinecone`, `deepgram`, and read-only `github` connectors to the same `forkline-core` label.
+
+```bash
+# Verify live deployment contract after binding connectors
 node ./ops/sprites/verify-live-sprite.mjs "https://<your-sprite>.sprites.app"
 ```
 
