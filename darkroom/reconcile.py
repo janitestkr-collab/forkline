@@ -19,7 +19,6 @@ from darkroom.models import (
     classify_kind,
     deterministic_box_file_id,
     normalize_bbox_pct,
-    normalize_redact_pii_mode,
     sha256_file,
 )
 from darkroom.pii_scrub import PiiVault, emit_redacted_pdf
@@ -486,18 +485,17 @@ def build_xray_pages_for_pdf(
     file_slug = _safe_id(pdf_res.file_name)
     quarantined_payloads = [inj.full_payload for inj in pdf_res.quarantined_injections if inj.full_payload]
 
-    # Always keep a strict safety guard vault so xray_pages NEVER leaks raw plaintext PII
+    # Always keep a strict core-PII guard vault (immune to caller allowlist_terms)
     guard_vault = strict_guard_vault
     if guard_vault is None:
         guard_policy = PolicyConfig(
             name="XRayStrictGuard",
             redact_pii_mode="strict",
-            custom_regex=vault.policy.custom_regex,
-            allowlist_terms=vault.policy.allowlist_terms,
+            custom_regex="",
+            allowlist_terms=(),
         )
         guard_vault = PiiVault(policy=guard_policy)
 
-    use_guard_extra = normalize_redact_pii_mode(vault.policy.redact_pii_mode) != "strict"
     pages_out: list[dict[str, Any]] = []
 
     for pg in pdf_res.page_geometries:
@@ -517,20 +515,19 @@ def build_xray_pages_for_pdf(
                     tok = guard_vault.get_or_register(pii_type, raw_val, pdf_res.file_name, loc)
                 resolved_spans.append((s_start, s_end, pii_type, tok))
 
-            # 2. Strict defense-in-depth spans if branch policy was standard/off
-            if use_guard_extra:
-                for g_start, g_end, g_type, g_raw in guard_vault.find_pii_spans(line.text):
-                    if any(
-                        not (g_end <= ex_s or g_start >= ex_e)
-                        for ex_s, ex_e, _, _ in resolved_spans
-                    ):
-                        continue
-                    tok = vault.resolve_token(
-                        g_type, g_raw, pdf_res.file_name, loc, register_if_missing=False
-                    )
-                    if tok is None:
-                        tok = guard_vault.get_or_register(g_type, g_raw, pdf_res.file_name, loc)
-                    resolved_spans.append((g_start, g_end, g_type, tok))
+            # 2. Strict core-PII defense-in-depth spans (covers standard/off modes & allowlist bypasses)
+            for g_start, g_end, g_type, g_raw in guard_vault.find_pii_spans(line.text):
+                if any(
+                    not (g_end <= ex_s or g_start >= ex_e)
+                    for ex_s, ex_e, _, _ in resolved_spans
+                ):
+                    continue
+                tok = vault.resolve_token(
+                    g_type, g_raw, pdf_res.file_name, loc, register_if_missing=False
+                )
+                if tok is None:
+                    tok = guard_vault.get_or_register(g_type, g_raw, pdf_res.file_name, loc)
+                resolved_spans.append((g_start, g_end, g_type, tok))
 
             resolved_spans.sort(key=lambda item: item[0])
 
@@ -615,7 +612,18 @@ def build_xray_pages_for_pdf(
             sanitized_blocks.append(blk)
 
         for hidden_blk in pg.hidden_blocks:
-            sanitized_blocks.append(hidden_blk.to_block_dict())
+            blk_dict = hidden_blk.to_block_dict()
+            scrubbed_hidden, _ = guard_vault.scrub_text(
+                blk_dict["text"],
+                file_name=pdf_res.file_name,
+                locator=f"{loc} hidden ({hidden_blk.technique})",
+            )
+            for entry in all_pii_entries:
+                raw_val = entry.get("plaintext_local", "")
+                if raw_val and raw_val in scrubbed_hidden:
+                    scrubbed_hidden = scrubbed_hidden.replace(raw_val, entry["token"])
+            blk_dict["text"] = scrubbed_hidden
+            sanitized_blocks.append(blk_dict)
 
         pages_out.append(
             {
@@ -660,8 +668,8 @@ def execute_branch(
         policy=PolicyConfig(
             name="XRayStrictGuard",
             redact_pii_mode="strict",
-            custom_regex=policy.custom_regex,
-            allowlist_terms=policy.allowlist_terms,
+            custom_regex="",
+            allowlist_terms=(),
         )
     )
 

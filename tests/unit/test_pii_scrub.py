@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import pdfplumber
 import pytest
 from pypdf import PdfReader
 
-from darkroom.models import PolicyConfig, normalize_redact_pii_mode
+from darkroom.models import PolicyConfig, RedactPiiMode, normalize_redact_pii_mode
 from darkroom.pdf_inspect import inspect_pdf
 from darkroom.pii_scrub import (
     PiiVault,
@@ -130,10 +131,10 @@ def test_redact_pii_mode_validation_and_normalization() -> None:
     assert normalize_redact_pii_mode("STANDARD") == "standard"
     assert normalize_redact_pii_mode("off") == "off"
     assert normalize_redact_pii_mode("minimal") == "standard"
-    assert PolicyConfig(redact_pii_mode="OFF").redact_pii_mode == "off"  # type: ignore[arg-type]
+    assert PolicyConfig(redact_pii_mode=cast(RedactPiiMode, "OFF")).redact_pii_mode == "off"
 
     with pytest.raises(ValueError, match="Invalid redact_pii_mode"):
-        PolicyConfig(redact_pii_mode="unknown_mode")  # type: ignore[arg-type]
+        PolicyConfig(redact_pii_mode=cast(RedactPiiMode, "unknown_mode"))
 
 
 def test_physical_redacted_pdf_removes_all_raw_pii_from_text_and_streams(tmp_path: Path) -> None:

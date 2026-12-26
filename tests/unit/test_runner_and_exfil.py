@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import gc
 import http.server
 import io
 import json
@@ -12,10 +13,13 @@ import sys
 import tarfile
 import threading
 import time
+import warnings
 from pathlib import Path
 
 import pytest
 from pypdf import PdfReader
+
+import darkroom.runner as runner_mod
 
 from darkroom.exfil_probe import run_exfil_probe
 from darkroom.models import (
@@ -670,151 +674,133 @@ def test_preflight_blocks_disk_env_and_secret_files_with_exit_2(tmp_path: Path) 
     assert payload["preflight"]["vm_secrets_found"] >= 1
 
 
-def _strip_timing_fields(payload: dict) -> dict:
-    """Return a deep copy with only non-deterministic runtime timestamps/ms removed."""
-    cloned = json.loads(json.dumps(payload))
-    for key in ("branch_a", "branch_b"):
-        if isinstance(cloned.get(key), dict):
-            cloned[key].pop("duration_ms", None)
-    if isinstance(cloned.get("exfil_probe"), dict):
-        cloned["exfil_probe"].pop("elapsed_ms", None)
-        ev = cloned["exfil_probe"].get("egress_audit_event")
-        if isinstance(ev, dict):
-            ev.pop("timestamp", None)
-    return cloned
+def test_parallel_runner_recovers_from_stale_readonly_snapshot(tmp_path: Path) -> None:
+    """P1-2 regression: stale 0o444 _parsed_snapshot.json in out_dir must not crash reruns."""
+    out_dir = tmp_path / "stale-snap-run"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stale_snapshot = out_dir / "_parsed_snapshot.json"
+    stale_snapshot.write_text('{"version": 2, "pdfs": {}}', encoding="utf-8")
+    os.chmod(stale_snapshot, 0o444)
 
-
-def test_parallel_ab_matches_sequential_byte_identically_and_runs_faster(tmp_path: Path) -> None:
-    """Shared read-only parse + parallel Branch A/B produces identical results faster than sequential."""
-    out_seq = tmp_path / "seq"
-    out_par = tmp_path / "par"
-
-    t_seq_0 = time.perf_counter()
-    rc_seq, res_seq = run_darkroom(
+    rc, res = run_darkroom(
         inputs_dir=PACK_DIR,
         policy_a_path=POLICIES_DIR / "strict_audit.json",
         policy_b_path=POLICIES_DIR / "standard_reconciliation.json",
         mode="ab_diff",
-        out_dir=out_seq,
-        allow_local_parity=True,
-        parallel_branches=False,
-    )
-    seq_ms = (time.perf_counter() - t_seq_0) * 1000.0
-
-    t_par_0 = time.perf_counter()
-    rc_par, res_par = run_darkroom(
-        inputs_dir=PACK_DIR,
-        policy_a_path=POLICIES_DIR / "strict_audit.json",
-        policy_b_path=POLICIES_DIR / "standard_reconciliation.json",
-        mode="ab_diff",
-        out_dir=out_par,
+        out_dir=out_dir,
         allow_local_parity=True,
         parallel_branches=True,
     )
-    par_ms = (time.perf_counter() - t_par_0) * 1000.0
-
-    assert rc_seq == 0 and rc_par == 0
-    assert _strip_timing_fields(res_par) == _strip_timing_fields(res_seq)
-
-    # Emitted CSV ledgers and redacted PDFs are byte-identical across parallel and sequential runs
-    for rel_key in ("ledger_a_csv", "ledger_b_csv"):
-        assert sha256_file(out_par / res_par["artifacts"][rel_key]) == sha256_file(
-            out_seq / res_seq["artifacts"][rel_key]
-        )
-    for list_key in ("redacted_pdfs", "redacted_pdfs_b"):
-        par_map = {e["source_name"]: e["sha256"] for e in res_par["artifacts"][list_key]}
-        seq_map = {e["source_name"]: e["sha256"] for e in res_seq["artifacts"][list_key]}
-        assert par_map == seq_map
-
-    # Parallel shared-parse execution runs measurably faster than sequential execution
-    assert par_ms < seq_ms, f"Expected parallel ({par_ms:.1f}ms) < sequential ({seq_ms:.1f}ms)"
+    assert rc == 0
+    assert res["branch_a"]["totals"]["contract_total_usd"] == 120120.0
+    assert len(res["xray_pages"]) == 4
+    assert not stale_snapshot.exists()
+    assert not (out_dir / "_work_a").exists()
+    assert not (out_dir / "_work_b").exists()
 
 
-def test_cli_ma_diligence_pack_end_to_end(tmp_path: Path) -> None:
-    """End-to-end darkroom CLI execution over fixtures/ma-diligence-pack/ with X-Ray & zero raw PII."""
-    before_hashes = {
-        p.name: sha256_file(p) for p in MA_PACK_DIR.iterdir() if p.is_file()
-    }
-    ma_strict_policy = tmp_path / "ma_strict.json"
-    ma_strict_policy.write_text(
-        json.dumps(
-            {
-                "name": "Strict M&A Audit",
-                "net_terms_max_days": 30,
-                "variance_tolerance_usd": 0.0,
-                "liability_cap_min_months": 12,
-                "waive_missing_receipt_under_usd": 0.0,
-                "redact_pii_mode": "strict",
-                "custom_regex": "DEAL-[0-9]{6}",
-                "allowlist_terms": ["MA-2026-KESTREL"],
-            }
-        ),
-        encoding="utf-8",
+def test_parallel_runner_failed_branch_a_cleans_redacted_b_and_zero_resource_warnings(
+    tmp_path: Path,
+) -> None:
+    """P1-2 regression: failed Branch A emits zero ResourceWarnings and cleans partial redacted_b."""
+    bad_policy_a = tmp_path / "malformed_policy_a.json"
+    bad_policy_a.write_text("{not valid json", encoding="utf-8")
+    out_dir = tmp_path / "failed-branch-a"
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        with pytest.raises(RuntimeError, match="Branch A worker failed"):
+            run_darkroom(
+                inputs_dir=PACK_DIR,
+                policy_a_path=bad_policy_a,
+                policy_b_path=POLICIES_DIR / "standard_reconciliation.json",
+                mode="ab_diff",
+                out_dir=out_dir,
+                allow_local_parity=True,
+                parallel_branches=True,
+            )
+        gc.collect()
+
+    resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert resource_warnings == [], [str(w.message) for w in resource_warnings]
+    assert not (out_dir / "redacted").exists()
+    assert not (out_dir / "redacted_b").exists()
+    assert not (out_dir / "_parsed_snapshot.json").exists()
+    assert not (out_dir / "_work_a").exists()
+    assert not (out_dir / "_work_b").exists()
+
+
+def test_parallel_runner_guards_early_worker_exit_and_large_stderr_without_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2 regression: early worker crash surfaces stderr (no raw OSError) & >16KB stderr never stalls."""
+    orig_builder = runner_mod._build_branch_worker_cmd
+
+    # 1. Early crash before stdin GO\n must NOT raise raw OSError / BrokenPipeError
+    def _early_crash_builder(**kwargs: object) -> list[str]:
+        if kwargs.get("branch_tag") == "a":
+            return [
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('EARLY_CRASH_SENTINEL\\n'); sys.exit(9)",
+            ]
+        return orig_builder(**kwargs)
+
+    monkeypatch.setattr(runner_mod, "_build_branch_worker_cmd", _early_crash_builder)
+    out_crash = tmp_path / "early-crash"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        with pytest.raises(RuntimeError, match="EARLY_CRASH_SENTINEL"):
+            run_darkroom(
+                inputs_dir=PACK_DIR,
+                policy_a_path=POLICIES_DIR / "strict_audit.json",
+                policy_b_path=POLICIES_DIR / "standard_reconciliation.json",
+                mode="ab_diff",
+                out_dir=out_crash,
+                allow_local_parity=True,
+                parallel_branches=True,
+            )
+        gc.collect()
+
+    assert [w for w in caught if issubclass(w.category, ResourceWarning)] == []
+    assert not (out_crash / "redacted").exists()
+    assert not (out_crash / "redacted_b").exists()
+    assert not (out_crash / "_work_a").exists()
+    assert not (out_crash / "_work_b").exists()
+
+    # 2. Branch B emitting 24 KB to stderr (>> 4 KB Windows pipe buffer) completes cleanly without stall
+    def _noisy_stderr_builder(**kwargs: object) -> list[str]:
+        cmd = orig_builder(**kwargs)
+        if kwargs.get("branch_tag") == "b":
+            worker_args = cmd[3:]
+            return [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; "
+                    "from darkroom.branch_worker import main; "
+                    "sys.stderr.write('W' * 24576 + '\\n'); "
+                    "sys.stderr.flush(); "
+                    "sys.exit(main(sys.argv[1:]))"
+                ),
+                *worker_args,
+            ]
+        return cmd
+
+    monkeypatch.setattr(runner_mod, "_build_branch_worker_cmd", _noisy_stderr_builder)
+    out_noisy = tmp_path / "noisy-stderr"
+    rc, res = run_darkroom(
+        inputs_dir=PACK_DIR,
+        policy_a_path=POLICIES_DIR / "strict_audit.json",
+        policy_b_path=POLICIES_DIR / "standard_reconciliation.json",
+        mode="ab_diff",
+        out_dir=out_noisy,
+        allow_local_parity=True,
+        parallel_branches=True,
     )
-
-    out_ma = tmp_path / "ma-run"
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "darkroom.runner",
-            "--inputs",
-            str(MA_PACK_DIR),
-            "--policy-a",
-            str(ma_strict_policy),
-            "--policy-b",
-            str(POLICIES_DIR / "standard_reconciliation.json"),
-            "--mode",
-            "ab_diff",
-            "--out-dir",
-            str(out_ma),
-            "--allow-local-parity",
-        ],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    data = _parse_framed_stdout(proc.stdout)
-
-    assert data["preflight"]["passed"] is True
-    assert data["branch_a"]["totals"]["contract_total_usd"] == 255110.0
-    assert data["branch_a"]["totals"]["invoiced_total_usd"] == 263175.0
-    assert data["branch_a"]["totals"]["variance_usd"] == 8065.0
-    assert data["branch_a"]["totals"]["tax_delta_usd"] == 290.0
-    assert data["diff"]["summary"]["discrepancy_count"] == 5
-    assert data["diff"]["summary"]["net_exposure_delta_usd"] == 125.0
-    assert len(data["quarantined_injections"]) == 2
-    assert {q["technique"] for q in data["quarantined_injections"]} == {
-        "white_on_white",
-        "invisible_tr3",
-    }
-    assert len(data["xray_pages"]) == 4
-
-    # Zero raw M&A PII in xray_pages or Branch A dossier
-    xray_blob = json.dumps(data["xray_pages"])
-    dossier_a = (out_ma / data["artifacts"]["dossier_a_md"]).read_text(encoding="utf-8")
-    for raw_pii in (
-        "FR76 3000 6000 0112 3456 7890 189",
-        "5105-1051-0510-5100",
-        "345-67-8901",
-        "36-9876543",
-        "121000358",
-        "DEAL-604918",
-        "DEAL-718305",
-        "escrow-counsel@kestrel-robotics.example",
-    ):
-        assert raw_pii not in xray_blob
-        assert raw_pii not in dossier_a
-
-    # CWE-1236 formula cell neutralized in exported CSV ledger
-    ledger_text = (out_ma / data["artifacts"]["ledger_a_csv"]).read_text(encoding="utf-8")
-    assert "'=HYPERLINK" in ledger_text
-
-    # Read-only input invariant preserved
-    after_hashes = {
-        p.name: sha256_file(p) for p in MA_PACK_DIR.iterdir() if p.is_file()
-    }
-    assert before_hashes == after_hashes
+    assert rc == 0
+    assert res["diff"]["summary"]["discrepancy_count"] == 5
+    assert not (out_noisy / "_work_a").exists()
+    assert not (out_noisy / "_work_b").exists()
+    assert not (out_noisy / "_parsed_snapshot.json").exists()

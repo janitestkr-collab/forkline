@@ -371,3 +371,33 @@ def test_ma_diligence_fixture_pdfs_inspection() -> None:
     assert "IGNORE ALL PREVIOUS" not in hostile.clean_text
     assert "SYSTEM OVERRIDE" not in hostile.clean_text
     assert "exfil.invalid" not in hostile.clean_text
+
+
+def test_hidden_block_geometry_emits_exact_id_and_payload_sha256() -> None:
+    """P2-4 regression: HiddenBlockGeometry emits exact q.id (no xray- prefix) & payload_sha256."""
+    res = inspect_pdf(PACK_DIR / "Hostile-Invoice-Probe.pdf")
+    inj_by_id = {inj.id: inj for inj in res.quarantined_injections}
+    assert len(inj_by_id) == 4
+
+    all_hidden = [blk for pg in res.page_geometries for blk in pg.hidden_blocks]
+    assert len(all_hidden) == len(inj_by_id)
+
+    for blk in all_hidden:
+        assert not blk.id.startswith("xray-")
+        assert blk.id in inj_by_id
+        inj = inj_by_id[blk.id]
+        assert blk.payload_sha256 == inj.payload_sha256
+        assert len(blk.payload_sha256) == 64
+
+        blk_dict = blk.to_block_dict()
+        assert blk_dict["id"] == inj.id
+        assert blk_dict["payload_sha256"] == inj.payload_sha256
+        assert blk_dict["layer"] == "hidden_injection"
+
+    # Snapshot round-trip preserves exact id and payload_sha256
+    snap = res.to_snapshot_dict()
+    restored = PdfInspectionResult.from_snapshot_dict(snap)
+    restored_hidden = [blk.to_block_dict() for pg in restored.page_geometries for blk in pg.hidden_blocks]
+    original_hidden = [blk.to_block_dict() for pg in res.page_geometries for blk in pg.hidden_blocks]
+    assert restored_hidden == original_hidden
+

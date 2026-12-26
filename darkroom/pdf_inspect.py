@@ -921,7 +921,7 @@ def inspect_pdf(pdf_path: str | Path) -> PdfInspectionResult:
 
             pg.hidden_blocks.append(
                 HiddenBlockGeometry(
-                    id=f"xray-{q.id}",
+                    id=q.id,
                     x_pct=x_pct,
                     y_pct=y_pct,
                     w_pct=w_pct,
@@ -930,6 +930,7 @@ def inspect_pdf(pdf_path: str | Path) -> PdfInspectionResult:
                     technique=q.technique,
                     operator=q.operator_evidence,
                     pdf_object_id=q.pdf_object_id,
+                    payload_sha256=q.payload_sha256,
                 )
             )
 

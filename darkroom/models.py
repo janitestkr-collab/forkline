@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 RESULT_START_MARKER = "<<<FORKLINE_RESULT_START>>>"
 RESULT_END_MARKER = "<<<FORKLINE_RESULT_END>>>"
@@ -27,7 +27,7 @@ def normalize_redact_pii_mode(raw: Any) -> RedactPiiMode:
     if not val:
         return "strict"
     if val in VALID_REDACT_PII_MODES:
-        return val  # type: ignore[return-value]
+        return cast(RedactPiiMode, val)
     if val == "minimal":
         return "standard"
     raise ValueError(
@@ -293,6 +293,7 @@ class HiddenBlockGeometry:
     technique: str
     operator: str
     pdf_object_id: str
+    payload_sha256: str = ""
 
     def to_block_dict(self) -> dict[str, Any]:
         return {
@@ -306,6 +307,7 @@ class HiddenBlockGeometry:
             "technique": self.technique,
             "operator": self.operator,
             "pdf_object_id": self.pdf_object_id,
+            "payload_sha256": self.payload_sha256,
         }
 
     @classmethod
@@ -320,6 +322,7 @@ class HiddenBlockGeometry:
             technique=str(data.get("technique") or ""),
             operator=str(data.get("operator") or ""),
             pdf_object_id=str(data.get("pdf_object_id") or ""),
+            payload_sha256=str(data.get("payload_sha256") or ""),
         )
 
 

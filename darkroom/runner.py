@@ -15,8 +15,10 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlparse
 
 from darkroom.diff import compute_diff, write_all_artifacts
@@ -32,6 +34,19 @@ from darkroom.models import (
 )
 
 DEFAULT_GATEWAY_LIST_URL = "http://sprite.internal/v1/gateway/list"
+PARALLEL_BRANCH_TIMEOUT_S = 35.0
+
+
+@dataclass
+class _BranchProcSpec:
+    tag: str
+    work_dir: Path
+    result_path: Path
+    stdout_log: Path
+    stderr_log: Path
+    stdout_fh: BinaryIO
+    stderr_fh: BinaryIO
+    proc: subprocess.Popen[str]
 
 SECRET_ENV_KEY_PREFIXES = (
     "BOX_",
@@ -362,6 +377,7 @@ def _write_readonly_parsed_snapshot(
     snapshot_path: Path,
 ) -> None:
     """Inspect all immutable PDFs once and write a read-only pre-parsed snapshot JSON."""
+    _unlink_readonly_file(snapshot_path)
     pdf_names = [item["name"] for item in manifest if item["kind"] == "pdf"]
     pdfs_payload: dict[str, Any] = {}
     if pdf_names:
@@ -546,8 +562,10 @@ def run_darkroom(
         work_a.mkdir(parents=True, exist_ok=True)
         result_a_path = work_a / "branch_result.json"
 
-        specs: list[tuple[str, Path, Path, subprocess.Popen[str]]] = []
+        specs: list[_BranchProcSpec] = []
+        open_handles: list[BinaryIO] = []
         work_dirs: list[Path] = [work_a]
+        parallel_ok = False
         try:
             cmd_a = _build_branch_worker_cmd(
                 branch_tag="a",
@@ -561,16 +579,33 @@ def run_darkroom(
                 wait_stdin_ready=True,
                 skip_xray=False,
             )
+            stdout_a_log = work_a / "stdout.log"
+            stderr_a_log = work_a / "stderr.log"
+            stdout_a_fh = stdout_a_log.open("wb")
+            open_handles.append(stdout_a_fh)
+            stderr_a_fh = stderr_a_log.open("wb")
+            open_handles.append(stderr_a_fh)
             proc_a = subprocess.Popen(
                 cmd_a,
                 cwd=str(work_a),
                 env=clean_env,
                 stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=stdout_a_fh,
+                stderr=stderr_a_fh,
                 text=True,
             )
-            specs.append(("a", work_a, result_a_path, proc_a))
+            specs.append(
+                _BranchProcSpec(
+                    tag="a",
+                    work_dir=work_a,
+                    result_path=result_a_path,
+                    stdout_log=stdout_a_log,
+                    stderr_log=stderr_a_log,
+                    stdout_fh=stdout_a_fh,
+                    stderr_fh=stderr_a_fh,
+                    proc=proc_a,
+                )
+            )
 
             if run_branch_b and policy_b_resolved is not None:
                 work_b = out_resolved / "_work_b"
@@ -589,38 +624,86 @@ def run_darkroom(
                     wait_stdin_ready=True,
                     skip_xray=True,
                 )
+                stdout_b_log = work_b / "stdout.log"
+                stderr_b_log = work_b / "stderr.log"
+                stdout_b_fh = stdout_b_log.open("wb")
+                open_handles.append(stdout_b_fh)
+                stderr_b_fh = stderr_b_log.open("wb")
+                open_handles.append(stderr_b_fh)
                 proc_b = subprocess.Popen(
                     cmd_b,
                     cwd=str(work_b),
                     env=clean_env,
                     stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stdout=stdout_b_fh,
+                    stderr=stderr_b_fh,
                     text=True,
                 )
-                specs.append(("b", work_b, result_b_path, proc_b))
+                specs.append(
+                    _BranchProcSpec(
+                        tag="b",
+                        work_dir=work_b,
+                        result_path=result_b_path,
+                        stdout_log=stdout_b_log,
+                        stderr_log=stderr_b_log,
+                        stdout_fh=stdout_b_fh,
+                        stderr_fh=stderr_b_fh,
+                        proc=proc_b,
+                    )
+                )
 
             # Parse immutable PDFs ONCE while isolated Branch A/B workers warm up concurrently
             manifest_before = build_input_manifest(inputs_resolved, box_id_map=box_id_map)
             _write_readonly_parsed_snapshot(inputs_resolved, manifest_before, snapshot_path)
 
-            # Release Branch A and Branch B workers concurrently
-            for _, _, _, proc in specs:
-                if proc.stdin is not None:
-                    proc.stdin.write("GO\n")
-                    proc.stdin.flush()
-                    proc.stdin.close()
+            # Single shared <= 35s deadline across both parallel branch workers
+            deadline = time.monotonic() + PARALLEL_BRANCH_TIMEOUT_S
+
+            # Release Branch A and Branch B workers concurrently (guard against early exit)
+            for spec in specs:
+                if spec.proc.stdin is not None:
+                    try:
+                        spec.proc.stdin.write("GO\n")
+                        spec.proc.stdin.flush()
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            spec.proc.stdin.close()
+                        except OSError:
+                            pass
 
             # Overlap exfil probe with parallel branch worker execution
             exfil_probe = run_exfil_probe(local_parity=allow_local_parity)
 
             branch_results: dict[str, dict[str, Any]] = {}
-            for tag, _, res_path, proc in specs:
-                stdout_txt, stderr_txt = proc.communicate(timeout=35)
-                if proc.returncode != 0:
-                    err_msg = (stderr_txt or stdout_txt or f"exit {proc.returncode}").strip()
-                    raise RuntimeError(f"Branch {tag.upper()} worker failed: {err_msg}")
-                branch_results[tag] = json.loads(res_path.read_text(encoding="utf-8"))
+            for spec in specs:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    if spec.proc.poll() is None:
+                        raise subprocess.TimeoutExpired(spec.proc.args, PARALLEL_BRANCH_TIMEOUT_S)
+                else:
+                    spec.proc.wait(timeout=remaining)
+                for fh in (spec.stdout_fh, spec.stderr_fh):
+                    if not fh.closed:
+                        try:
+                            fh.close()
+                        except OSError:
+                            pass
+                if spec.proc.returncode != 0:
+                    stderr_txt = (
+                        spec.stderr_log.read_text(encoding="utf-8", errors="replace")
+                        if spec.stderr_log.exists()
+                        else ""
+                    )
+                    stdout_txt = (
+                        spec.stdout_log.read_text(encoding="utf-8", errors="replace")
+                        if spec.stdout_log.exists()
+                        else ""
+                    )
+                    err_msg = (stderr_txt or stdout_txt or f"exit {spec.proc.returncode}").strip()
+                    raise RuntimeError(f"Branch {spec.tag.upper()} worker failed: {err_msg}")
+                branch_results[spec.tag] = json.loads(spec.result_path.read_text(encoding="utf-8"))
 
             res_a = branch_results["a"]
             branch_a = res_a["branch"]
@@ -633,52 +716,71 @@ def run_darkroom(
                 branch_b = res_b["branch"]
                 redacted_pdfs_b = res_b["redacted_pdfs"]
                 quarantined_all.extend(res_b["quarantined_injections"])
+            parallel_ok = True
         finally:
-            for _, _, _, proc in specs:
-                if proc.stdin is not None and not proc.stdin.closed:
+            for spec in specs:
+                for pipe in (spec.proc.stdin, spec.proc.stdout, spec.proc.stderr):
+                    if pipe is not None and not pipe.closed:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                if spec.proc.poll() is None:
                     try:
-                        proc.stdin.close()
+                        spec.proc.terminate()
+                        spec.proc.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            spec.proc.kill()
+                            spec.proc.wait(timeout=5)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+            for fh in open_handles:
+                if not fh.closed:
+                    try:
+                        fh.close()
                     except OSError:
                         pass
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=5)
-                    except (OSError, subprocess.TimeoutExpired):
-                        proc.kill()
-                        proc.wait(timeout=5)
+            if not parallel_ok:
+                for rdir_name in ("redacted", "redacted_b"):
+                    shutil.rmtree(out_resolved / rdir_name, ignore_errors=True)
             _unlink_readonly_file(snapshot_path)
             for wdir in work_dirs:
                 shutil.rmtree(wdir, ignore_errors=True)
     else:
         manifest_before = build_input_manifest(inputs_resolved, box_id_map=box_id_map)
-        res_a = _run_isolated_branch_subprocess(
-            branch_tag="a",
-            inputs_dir=inputs_resolved,
-            policy_path=policy_a_resolved,
-            out_dir=out_resolved,
-            emit_redacted=True,
-            redacted_subdir="redacted",
-            skip_xray=False,
-        )
-        branch_a = res_a["branch"]
-        redacted_pdfs = res_a["redacted_pdfs"]
-        quarantined_all = list(res_a["quarantined_injections"])
-        xray_pages = list(res_a.get("xray_pages") or [])
-
-        if run_branch_b and policy_b_resolved is not None:
-            res_b = _run_isolated_branch_subprocess(
-                branch_tag="b",
+        try:
+            res_a = _run_isolated_branch_subprocess(
+                branch_tag="a",
                 inputs_dir=inputs_resolved,
-                policy_path=policy_b_resolved,
+                policy_path=policy_a_resolved,
                 out_dir=out_resolved,
                 emit_redacted=True,
-                redacted_subdir="redacted_b",
-                skip_xray=True,
+                redacted_subdir="redacted",
+                skip_xray=False,
             )
-            branch_b = res_b["branch"]
-            redacted_pdfs_b = res_b["redacted_pdfs"]
-            quarantined_all.extend(res_b["quarantined_injections"])
+            branch_a = res_a["branch"]
+            redacted_pdfs = res_a["redacted_pdfs"]
+            quarantined_all = list(res_a["quarantined_injections"])
+            xray_pages = list(res_a.get("xray_pages") or [])
+
+            if run_branch_b and policy_b_resolved is not None:
+                res_b = _run_isolated_branch_subprocess(
+                    branch_tag="b",
+                    inputs_dir=inputs_resolved,
+                    policy_path=policy_b_resolved,
+                    out_dir=out_resolved,
+                    emit_redacted=True,
+                    redacted_subdir="redacted_b",
+                    skip_xray=True,
+                )
+                branch_b = res_b["branch"]
+                redacted_pdfs_b = res_b["redacted_pdfs"]
+                quarantined_all.extend(res_b["quarantined_injections"])
+        except Exception:
+            for rdir_name in ("redacted", "redacted_b"):
+                shutil.rmtree(out_resolved / rdir_name, ignore_errors=True)
+            raise
 
         exfil_probe = run_exfil_probe(local_parity=allow_local_parity)
 
