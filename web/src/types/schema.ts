@@ -20,6 +20,13 @@ export interface PolicyPreset {
   branch_b: PolicyConfig;
 }
 
+export interface UseConnectorsConfig {
+  gemini: boolean;
+  pinecone: boolean;
+  deepgram: boolean;
+  github: boolean;
+}
+
 export interface RuntimeInfo {
   environment: 'sprites_2' | 'local_parity' | string;
   badge_label: string;
@@ -86,6 +93,7 @@ export interface QuarantinedInjection {
   id: string;
   file_name: string;
   page: number;
+  page_count?: number;
   pdf_object_id: string;
   technique: string;
   operator_evidence: string;
@@ -201,6 +209,8 @@ export interface RedactedPdfArtifact {
 
 export interface RunArtifacts {
   redacted_pdfs: RedactedPdfArtifact[];
+  redacted_pdfs_a?: RedactedPdfArtifact[];
+  redacted_pdfs_b?: RedactedPdfArtifact[];
   dossier_a_md?: string;
   dossier_b_md?: string;
   ledger_a_csv?: string;
@@ -221,7 +231,7 @@ export interface NonDestructiveDeleteCheck {
   gateway_status: number;
   blocked: boolean;
   source_intact: boolean;
-  header_trace: string;
+  header_trace: Record<string, string> | string;
 }
 
 export interface CommitResponse {
@@ -229,6 +239,39 @@ export interface CommitResponse {
   checkpoint_id: string;
   storage_mode: 'live_box_gateway' | 'local_box_parity' | string;
   non_destructive_delete_check: NonDestructiveDeleteCheck;
+}
+
+export interface LlmSummaryResult {
+  provider?: string;
+  mode?: string;
+  payload_bytes?: number;
+  quarantined_bytes_sent?: number;
+  summary?: string;
+}
+
+export interface PineconeHit {
+  id?: string;
+  score?: number;
+  metadata?: Record<string, unknown>;
+  source?: string;
+}
+
+export interface GitHubCheck {
+  repo?: string;
+  mode?: string;
+  endpoint?: string;
+  status?: number;
+  items_checked?: number;
+  note?: string;
+}
+
+export interface DeepgramTranscript {
+  file_name?: string;
+  mode?: string;
+  duration_sec?: number;
+  transcript?: string;
+  confidence?: number;
+  bytes?: number;
 }
 
 export interface RunRecord {
@@ -242,6 +285,7 @@ export interface RunRecord {
   checkpoint_id?: string;
   fork_name: string;
   orchestrator_tier?: string;
+  runtime_mode?: string;
   duration_ms: number;
   estimated_cost_usd?: number;
   policy_a: PolicyConfig;
@@ -252,8 +296,13 @@ export interface RunRecord {
   branch_a: BranchResult | null;
   branch_b: BranchResult | null;
   diff: DiffPayload | null;
-  exfil_probe: ExfilProbeResult | null;
+  exfil_probe?: ExfilProbeResult | null;
+  exfil_proof?: ExfilProbeResult | null;
   artifacts?: RunArtifacts;
+  llm_summary?: LlmSummaryResult | null;
+  pinecone_hits?: PineconeHit[];
+  github_checks?: GitHubCheck[];
+  deepgram_transcripts?: DeepgramTranscript[];
   pii_tokens?: PiiTokenMetadata[];
   box_commit?: CommitResponse | null;
 }
@@ -298,6 +347,7 @@ export interface UploadBoxResponse {
   version_id: string;
   folder_path: string;
   kind: string;
+  threat_tag?: string;
 }
 
 export interface CreateRunRequest {
@@ -307,12 +357,7 @@ export interface CreateRunRequest {
   instruction: string;
   policy_a: PolicyConfig;
   policy_b?: PolicyConfig | null;
-  use_connectors: {
-    gemini: boolean;
-    pinecone: boolean;
-    deepgram: boolean;
-    github: boolean;
-  };
+  use_connectors: UseConnectorsConfig;
 }
 
 export interface CreateRunResponse {

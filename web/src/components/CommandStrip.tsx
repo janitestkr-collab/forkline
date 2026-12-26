@@ -1,22 +1,42 @@
-import { useId, useRef, type ChangeEvent, type FC } from 'react';
-import type { BoxFolder, PolicyConfig, PolicyPreset, RedactPiiMode, RunMode } from '../types/schema';
-import { IconFolder, IconSliders, IconUpload } from './Icons';
+import { useEffect, useId, useRef, useState, type ChangeEvent, type FC } from 'react';
+import type {
+  BoxFolder,
+  PolicyConfig,
+  PolicyPreset,
+  RedactPiiMode,
+  RunMode,
+  UseConnectorsConfig,
+} from '../types/schema';
+import {
+  formatBytes,
+  formatFolderLeafName,
+  normalizeRedactPiiMode,
+  validateRegexPattern,
+} from '../lib/format';
+import { IconChevron, IconFolder, IconRewind, IconSliders, IconUpload } from './Icons';
 
 interface CommandStripProps {
   folders: BoxFolder[];
   selectedFolderId: string;
   onSelectFolder: (folderId: string) => void;
+  selectedFileIds: string[];
+  onToggleFileSelection: (fileId: string) => void;
+  onSelectAllFiles: () => void;
+  onClearAllFiles: () => void;
   mode: RunMode;
   onSelectMode: (mode: RunMode) => void;
   presets: PolicyPreset[];
   activePresetId: string;
   onApplyPreset: (preset: PolicyPreset) => void;
+  onResetPolicies: () => void;
   policyA: PolicyConfig;
   policyB: PolicyConfig;
   onChangePolicyA: (next: PolicyConfig) => void;
   onChangePolicyB: (next: PolicyConfig) => void;
   instruction: string;
   onChangeInstruction: (value: string) => void;
+  useConnectors: UseConnectorsConfig;
+  onToggleConnector: (key: keyof UseConnectorsConfig) => void;
   policyOpen: boolean;
   onTogglePolicyOpen: () => void;
   uploading: boolean;
@@ -29,32 +49,70 @@ const MODE_OPTIONS: Array<{ id: RunMode; label: string }> = [
   { id: 'exfil_probe', label: 'Exfil Probe' },
 ];
 
+const CONNECTOR_OPTIONS: Array<{ key: keyof UseConnectorsConfig; label: string }> = [
+  { key: 'gemini', label: 'Gemini' },
+  { key: 'pinecone', label: 'Pinecone' },
+  { key: 'deepgram', label: 'Deepgram' },
+  { key: 'github', label: 'GitHub' },
+];
+
 export const CommandStrip: FC<CommandStripProps> = ({
   folders,
   selectedFolderId,
   onSelectFolder,
+  selectedFileIds,
+  onToggleFileSelection,
+  onSelectAllFiles,
+  onClearAllFiles,
   mode,
   onSelectMode,
   presets,
   activePresetId,
   onApplyPreset,
+  onResetPolicies,
   policyA,
   policyB,
   onChangePolicyA,
   onChangePolicyB,
   instruction,
   onChangeInstruction,
+  useConnectors,
+  onToggleConnector,
   policyOpen,
   onTogglePolicyOpen,
   uploading,
   onUploadFile,
 }) => {
+  const [filesOpen, setFilesOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const filesPopoverRef = useRef<HTMLDivElement | null>(null);
   const folderSelectId = useId();
   const instructionId = useId();
 
   const activeFolder = folders.find((f) => f.id === selectedFolderId) ?? folders[0] ?? null;
-  const fileCount = activeFolder?.files.length ?? 0;
+  const folderFiles = activeFolder?.files ?? [];
+  const fileCount = folderFiles.length;
+  const selectedCount = selectedFileIds.filter((id) => folderFiles.some((f) => f.id === id)).length;
+
+  useEffect(() => {
+    if (!filesOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (filesPopoverRef.current && !filesPopoverRef.current.contains(event.target as Node)) {
+        setFilesOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setFilesOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [filesOpen]);
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const picked = event.target.files?.[0];
@@ -70,13 +128,16 @@ export const CommandStrip: FC<CommandStripProps> = ({
     onChange: (next: PolicyConfig) => void
   ) => {
     const prefix = `policy-${branchKey}`;
+    const regexError = validateRegexPattern(policy.custom_regex);
+    const piiMode = normalizeRedactPiiMode(policy.redact_pii_mode);
+
     return (
       <div className="policy-panel" data-testid={`policy-panel-${branchKey}`}>
         <div className="policy-panel-head">
           <span>
             Branch {branchKey.toUpperCase()}: {policy.name}
           </span>
-          <span className="chip">{policy.redact_pii_mode} PII</span>
+          <span className="chip">{piiMode} PII</span>
         </div>
 
         <div className="policy-grid">
@@ -174,7 +235,7 @@ export const CommandStrip: FC<CommandStripProps> = ({
             <select
               id={`${prefix}-pii`}
               className="text-input"
-              value={policy.redact_pii_mode}
+              value={piiMode}
               onChange={(e) =>
                 onChange({ ...policy, redact_pii_mode: e.target.value as RedactPiiMode })
               }
@@ -191,11 +252,21 @@ export const CommandStrip: FC<CommandStripProps> = ({
             </label>
             <input
               id={`${prefix}-regex`}
-              className="text-input mono-code"
+              className={`text-input mono-code ${regexError ? 'text-input--invalid' : ''}`.trim()}
               type="text"
               value={policy.custom_regex}
+              aria-invalid={Boolean(regexError)}
               onChange={(e) => onChange({ ...policy, custom_regex: e.target.value })}
             />
+            {regexError ? (
+              <span
+                className="field-error"
+                role="alert"
+                data-testid={`policy-regex-error-${branchKey}`}
+              >
+                Invalid regex: {regexError}
+              </span>
+            ) : null}
           </div>
 
           <div className="policy-field">
@@ -223,11 +294,16 @@ export const CommandStrip: FC<CommandStripProps> = ({
     );
   };
 
+  const filesButtonLabel =
+    selectedCount === fileCount
+      ? `${fileCount} ${fileCount === 1 ? 'file' : 'files'}`
+      : `${selectedCount}/${fileCount} files`;
+
   return (
     <div className="command-strip">
       <div className="command-strip-row">
         <div className="folder-controls">
-          <div className="folder-select-wrap">
+          <div className="folder-select-wrap" title={activeFolder?.path ?? ''}>
             <IconFolder size={14} />
             <label className="folder-prefix" htmlFor={folderSelectId}>
               Box:
@@ -236,18 +312,91 @@ export const CommandStrip: FC<CommandStripProps> = ({
               id={folderSelectId}
               className="folder-select mono-path"
               value={selectedFolderId}
+              title={activeFolder?.path ?? ''}
+              aria-label={`Box folder ${activeFolder?.path ?? ''}`}
               onChange={(e) => onSelectFolder(e.target.value)}
               data-testid="folder-select"
             >
               {folders.map((folder) => (
-                <option key={folder.id} value={folder.id}>
-                  {folder.path}
+                <option key={folder.id} value={folder.id} title={folder.path}>
+                  {formatFolderLeafName(folder.path)}
                 </option>
               ))}
             </select>
-            <span className="folder-count-meta mono-figure">
-              ({fileCount} {fileCount === 1 ? 'file' : 'files'})
-            </span>
+          </div>
+
+          <div className="popover-anchor" ref={filesPopoverRef}>
+            <button
+              type="button"
+              className={`btn btn-compact files-popover-trigger ${filesOpen ? 'btn-surface' : 'btn-secondary'}`}
+              onClick={() => setFilesOpen((prev) => !prev)}
+              aria-expanded={filesOpen}
+              data-testid="files-popover-trigger"
+            >
+              <span className="mono-figure">{filesButtonLabel}</span>
+              <IconChevron
+                className={`chevron-caret ${filesOpen ? 'is-open' : ''}`}
+                size={12}
+              />
+            </button>
+
+            {filesOpen ? (
+              <div
+                className="files-popover-panel"
+                role="region"
+                aria-label="Box source files selection"
+                data-testid="files-popover-panel"
+              >
+                <div className="files-popover-head">
+                  <span className="section-heading">
+                    Box source files ({selectedCount}/{fileCount})
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-compact"
+                    onClick={selectedCount === fileCount ? onClearAllFiles : onSelectAllFiles}
+                    data-testid="files-toggle-all-btn"
+                  >
+                    {selectedCount === fileCount ? 'Clear' : 'Select all'}
+                  </button>
+                </div>
+
+                {selectedCount === 0 ? (
+                  <p className="files-popover-warn" role="alert">
+                    Select at least one file before running a sandbox fork.
+                  </p>
+                ) : null}
+
+                <ul className="files-popover-list" data-testid="box-file-list">
+                  {folderFiles.map((file) => {
+                    const checked = selectedFileIds.includes(file.id);
+                    const isHostile = file.threat_tag === 'hostile_probe';
+                    return (
+                      <li key={file.id} className="file-row">
+                        <label className="file-check-label">
+                          <input
+                            type="checkbox"
+                            className="file-checkbox"
+                            checked={checked}
+                            onChange={() => onToggleFileSelection(file.id)}
+                          />
+                          <span className="file-name mono-path" title={file.name}>
+                            {file.name}
+                          </span>
+                        </label>
+
+                        <div className="file-meta-right">
+                          {isHostile ? <span className="chip chip--blocked">Probe</span> : null}
+                          <span className="file-size mono-figure">
+                            {formatBytes(file.size_bytes)}
+                          </span>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ) : null}
           </div>
 
           <input
@@ -313,6 +462,34 @@ export const CommandStrip: FC<CommandStripProps> = ({
                   data-testid={`preset-${preset.id}`}
                 >
                   {preset.name}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-ghost btn-compact"
+              onClick={onResetPolicies}
+              data-testid="policy-reset-btn"
+            >
+              <IconRewind size={12} />
+              <span>Reset</span>
+            </button>
+          </div>
+
+          <div className="connectors-bar">
+            <span className="field-label">Optional Sprites 2 connectors (scrubbed excerpts only)</span>
+            <div className="connector-toggle-group" role="group" aria-label="Optional connectors">
+              {CONNECTOR_OPTIONS.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  className="connector-toggle-btn"
+                  aria-pressed={useConnectors[item.key]}
+                  onClick={() => onToggleConnector(item.key)}
+                  data-testid={`connector-toggle-${item.key}`}
+                >
+                  {item.label}
                 </button>
               ))}
             </div>

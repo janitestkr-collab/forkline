@@ -8,6 +8,7 @@ interface TopNavProps {
   vmSecretsCount: number;
   mode: RunMode;
   isRunning: boolean;
+  runDisabled?: boolean;
   topActionIsPrimary: boolean;
   onRunAction: () => void;
   onOpenPalette: () => void;
@@ -19,6 +20,7 @@ export const TopNav: FC<TopNavProps> = ({
   vmSecretsCount,
   mode,
   isRunning,
+  runDisabled = false,
   topActionIsPrimary,
   onRunAction,
   onOpenPalette,
@@ -52,20 +54,22 @@ export const TopNav: FC<TopNavProps> = ({
             <span className="brand-wordmark">Forkline</span>
           </button>
 
-          <span className="nav-divider" aria-hidden="true" />
-
           <div className="runtime-bar" aria-label="Runtime status">
             <IconStatusNode
               className={`runtime-glyph ${isRunning ? 'fl-icon--pulse' : ''}`}
-              size={11}
+              size={10}
             />
             <span className="runtime-seg mono-id">{spriteName}</span>
-            <span className="runtime-sep" aria-hidden="true" />
+            <span className="runtime-dot" aria-hidden="true" />
             <span className="runtime-seg mono-id">{checkpointId}</span>
-            <span className="runtime-sep" aria-hidden="true" />
+            <span className="runtime-dot" aria-hidden="true" />
             <span className="runtime-seg mono-figure">{vmSecretsCount} VM secrets</span>
-            <span className="runtime-sep" aria-hidden="true" />
-            <span className="runtime-honest-tag" data-testid="runtime-badge">
+            <span className="runtime-dot" aria-hidden="true" />
+            <span
+              className="runtime-honest-tag"
+              data-testid="runtime-badge"
+              title={runtime?.badge_label ?? honestLabel}
+            >
               {honestLabel}
             </span>
           </div>
@@ -90,7 +94,7 @@ export const TopNav: FC<TopNavProps> = ({
             type="button"
             className={`btn ${topActionIsPrimary ? 'btn-primary' : 'btn-secondary'}`}
             onClick={onRunAction}
-            disabled={isRunning}
+            disabled={isRunning || runDisabled}
             data-testid="top-run-cta"
           >
             <IconPlay size={13} />

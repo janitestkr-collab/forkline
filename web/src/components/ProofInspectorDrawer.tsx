@@ -2,11 +2,13 @@ import { useRef, useState, type FC } from 'react';
 import type { SecurityProof } from '../types/schema';
 import { useOverlayFocus } from '../hooks/useOverlayFocus';
 import { formatTimestampShort } from '../lib/format';
+import type { TransientTimerHub } from '../lib/motion';
 import { IconCheck, IconClose, IconCopy, IconShield } from './Icons';
 
 interface ProofInspectorDrawerProps {
   isOpen: boolean;
   proof: SecurityProof | null;
+  timerHub: TransientTimerHub;
   onClose: () => void;
   onRefresh: () => void;
 }
@@ -14,6 +16,7 @@ interface ProofInspectorDrawerProps {
 export const ProofInspectorDrawer: FC<ProofInspectorDrawerProps> = ({
   isOpen,
   proof,
+  timerHub,
   onClose,
   onRefresh,
 }) => {
@@ -32,7 +35,7 @@ export const ProofInspectorDrawer: FC<ProofInspectorDrawerProps> = ({
         await navigator.clipboard.writeText(rawJson);
       }
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      timerHub.schedule(() => setCopied(false), 1800);
     } catch {
       setCopied(false);
     }

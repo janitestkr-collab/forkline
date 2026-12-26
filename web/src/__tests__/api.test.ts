@@ -3,13 +3,27 @@ import {
   ApiError,
   buildExportUrl,
   commitRun,
+  createRun,
   getBootstrap,
   parseRetryAfterMs,
   rewindCheckpoint,
   uploadBoxFile,
   validateUploadFile,
 } from '../lib/api';
-import { formatMicroUsd, formatSignedUsd, formatUsd, shortHash } from '../lib/format';
+import {
+  formatCheckpointComment,
+  formatFindingValue,
+  formatFolderLeafName,
+  formatForkName,
+  formatHeaderTrace,
+  formatMicroUsd,
+  formatSignedUsd,
+  formatUsd,
+  getRunExfilProbe,
+  shortHash,
+  validateRegexPattern,
+} from '../lib/format';
+import type { RunRecord } from '../types/schema';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -22,6 +36,47 @@ describe('format helpers', () => {
     expect(formatSignedUsd(0)).toBe('--');
     expect(formatMicroUsd(0.0004)).toBe('$0.0004');
     expect(shortHash('sha256:abcdef1234567890', 8)).toBe('abcdef12');
+  });
+
+  it('formats finding values with category-specific units instead of USD', () => {
+    expect(formatFindingValue(6, 'liability_cap')).toBe('6 mo');
+    expect(formatFindingValue(45, 'net_terms_drift')).toBe('Net 45d');
+    expect(formatFindingValue(127, 'hidden_pdf_injection')).toBe('127 bytes');
+    expect(formatFindingValue(52, 'csv_formula_injection')).toBe('52 chars');
+    expect(formatFindingValue(420, 'invoice_variance')).toBe('$420.00');
+  });
+
+  it('normalizes fork names, folder leaf names, checkpoint comments, header_trace, and exfil aliases', () => {
+    expect(formatForkName('forkline-run-run-base')).toBe('forkline-run-base');
+    expect(formatFolderLeafName('/Forkline-Judge-Sandbox/Q4-Vendor-Pack')).toBe('Q4-Vendor-Pack');
+    expect(formatCheckpointComment('Committed Branch A (local_box_parity)')).toBe(
+      'Committed Branch A (Local Box Parity)'
+    );
+    expect(formatHeaderTrace('x-fly-box-guard: delete-forbidden')).toBe(
+      'x-fly-box-guard: delete-forbidden'
+    );
+    expect(formatHeaderTrace({ 'x-fly-box-guard': 'delete-forbidden', 'x-status': '403' })).toBe(
+      'x-fly-box-guard: delete-forbidden, x-status: 403'
+    );
+    expect(validateRegexPattern('ACME-[0-9]{6}')).toBeNull();
+    expect(validateRegexPattern('[unclosed')).toBeTruthy();
+
+    const legacyRun = {
+      exfil_proof: {
+        attempted_url: 'https://exfil.invalid/drop',
+        socket_blocked: true,
+        error_type: 'EgressDenied',
+        elapsed_ms: 12,
+        egress_audit_event: {
+          timestamp: '2026-12-26T00:00:00Z',
+          domain: 'exfil.invalid',
+          action: 'deny',
+          rule: '*',
+          source: 'local_parity',
+        },
+      },
+    } as unknown as RunRecord;
+    expect(getRunExfilProbe(legacyRun)?.attempted_url).toBe('https://exfil.invalid/drop');
   });
 });
 
@@ -48,6 +103,38 @@ describe('api client', () => {
     expect(validateUploadFile(oversized)).toMatch(/5 MB/i);
   });
 
+  it('extracts structured FastAPI 422 validation messages cleanly', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          detail: [{ loc: ['body', 'policy_a', 'redact_pii_mode'], msg: 'Input should be valid' }],
+        }),
+        { status: 422, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    await expect(
+      createRun({
+        mode: 'ab_diff',
+        box_folder_id: 'folder-1',
+        file_ids: [],
+        instruction: 'test',
+        policy_a: {
+          name: 'A',
+          net_terms_max_days: 30,
+          variance_tolerance_usd: 0,
+          liability_cap_min_months: 12,
+          waive_missing_receipt_under_usd: 0,
+          redact_pii_mode: 'off',
+          custom_regex: '',
+          allowlist_terms: [],
+        },
+        policy_b: null,
+        use_connectors: { gemini: false, pinecone: false, deepgram: false, github: false },
+      })
+    ).rejects.toThrow(/policy_a\.redact_pii_mode: Input should be valid/);
+  });
+
   it('retries 503 Retry-After on bootstrap and resolves cleanly', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
@@ -65,7 +152,7 @@ describe('api client', () => {
               state: 'running',
               active_sprites_count: 2,
               max_sprites: 3,
-              spend_usd: 0,
+              spend_usd: 0.0004,
               spend_limit_usd: 0.8,
               current_checkpoint_id: 'v14',
               sprites_api_version: '2026-12-01',
@@ -109,7 +196,7 @@ describe('api client', () => {
               gateway_status: 403,
               blocked: true,
               source_intact: true,
-              header_trace: 'x-box-guard: deny-delete',
+              header_trace: { 'x-box-guard': 'deny-delete' },
             },
           }),
           { status: 201 }

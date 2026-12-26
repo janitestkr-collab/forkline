@@ -9,6 +9,11 @@ import {
   rewindCheckpoint,
   uploadBoxFile,
 } from './lib/api';
+import {
+  formatForkName,
+  normalizeRedactPiiMode,
+  validateRegexPattern,
+} from './lib/format';
 import { TransientTimerHub } from './lib/motion';
 import { useRunStream } from './hooks/useRunStream';
 import type {
@@ -22,6 +27,7 @@ import type {
   RunMode,
   RunRecord,
   SecurityProof,
+  UseConnectorsConfig,
 } from './types/schema';
 import { TopNav } from './components/TopNav';
 import { RecoveryBanner, type BannerNotice } from './components/RecoveryBanner';
@@ -32,6 +38,16 @@ import { ExfilProbePanel } from './components/ExfilProbePanel';
 import { ProofStrip } from './components/ProofStrip';
 import { ProofInspectorDrawer } from './components/ProofInspectorDrawer';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
+
+const DEFAULT_INSTRUCTION =
+  'Reconcile vendor contract PDF against invoice CSV, scrub PII locally, and quarantine hidden layers.';
+
+const DEFAULT_CONNECTORS: UseConnectorsConfig = {
+  gemini: true,
+  pinecone: false,
+  deepgram: false,
+  github: false,
+};
 
 const DEFAULT_POLICY_A: PolicyConfig = {
   name: 'Strict Audit',
@@ -51,9 +67,17 @@ const DEFAULT_POLICY_B: PolicyConfig = {
   liability_cap_min_months: 6,
   waive_missing_receipt_under_usd: 150,
   redact_pii_mode: 'standard',
-  custom_regex: 'ACME-[0-9]{6}',
+  custom_regex: '',
   allowlist_terms: ['MSA-2026-Q4'],
 };
+
+function sanitizePolicy(policy: PolicyConfig): PolicyConfig {
+  return {
+    ...policy,
+    redact_pii_mode: normalizeRedactPiiMode(policy.redact_pii_mode),
+    allowlist_terms: [...(policy.allowlist_terms ?? [])],
+  };
+}
 
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
@@ -71,9 +95,8 @@ export function App() {
   const [activePresetId, setActivePresetId] = useState<string>('');
   const [policyA, setPolicyA] = useState<PolicyConfig>(DEFAULT_POLICY_A);
   const [policyB, setPolicyB] = useState<PolicyConfig>(DEFAULT_POLICY_B);
-  const [instruction, setInstruction] = useState<string>(
-    'Reconcile vendor contract PDF against invoice CSV, scrub PII locally, and quarantine hidden layers.'
-  );
+  const [instruction, setInstruction] = useState<string>(DEFAULT_INSTRUCTION);
+  const [useConnectors, setUseConnectors] = useState<UseConnectorsConfig>(DEFAULT_CONNECTORS);
   const [policyOpen, setPolicyOpen] = useState<boolean>(false);
 
   const [activeOverlay, setActiveOverlay] = useState<OverlayId>('none');
@@ -114,8 +137,8 @@ export function App() {
       const firstPreset = data.presets[0];
       if (firstPreset) {
         setActivePresetId((prev) => prev || firstPreset.id);
-        setPolicyA(firstPreset.branch_a);
-        setPolicyB(firstPreset.branch_b);
+        setPolicyA(sanitizePolicy(firstPreset.branch_a));
+        setPolicyB(sanitizePolicy(firstPreset.branch_b));
       }
 
       setBanner(null);
@@ -168,19 +191,23 @@ export function App() {
         setIsRunning(false);
         if (!finishedId) return;
         try {
-          const [fullRun, nextProof, nextBoot] = await Promise.all([
-            getRun(finishedId),
-            getSecurityProof(finishedId),
-            getBootstrap(),
-          ]);
+          const nextBoot = await getBootstrap();
+          const bootRunMatches =
+            nextBoot.latest_run &&
+            (nextBoot.latest_run.id === finishedId || nextBoot.latest_run.run_id === finishedId);
+          const fullRun = bootRunMatches ? nextBoot.latest_run! : await getRun(finishedId);
+          const nextProof =
+            nextBoot.security_proof ?? (await getSecurityProof(finishedId));
+
           setActiveRun(fullRun);
           setSecurityProof(nextProof);
           setBootstrap(nextBoot);
+          setFolders(nextBoot.box_folders);
           setCheckpoints(nextBoot.checkpoints);
           setCommitReceipt(fullRun.box_commit ?? null);
           setBanner({
             tone: 'success',
-            message: `Air-gapped fork ${fullRun.fork_name} settled and reaped with zero cold storage.`,
+            message: `Air-gapped fork ${formatForkName(fullRun.fork_name)} settled and reaped with zero cold storage.`,
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Failed to load completed run.';
@@ -245,10 +272,40 @@ export function App() {
     );
   }, []);
 
+  const handleSelectAllFiles = useCallback(() => {
+    setSelectedFileIds(currentFolder ? currentFolder.files.map((f) => f.id) : []);
+  }, [currentFolder]);
+
+  const handleClearAllFiles = useCallback(() => {
+    setSelectedFileIds([]);
+  }, []);
+
   const handleApplyPreset = useCallback((preset: PolicyPreset) => {
     setActivePresetId(preset.id);
-    setPolicyA({ ...preset.branch_a });
-    setPolicyB({ ...preset.branch_b });
+    setPolicyA(sanitizePolicy(preset.branch_a));
+    setPolicyB(sanitizePolicy(preset.branch_b));
+  }, []);
+
+  const handleResetPolicies = useCallback(() => {
+    const basePreset = presets[0];
+    if (basePreset) {
+      setActivePresetId(basePreset.id);
+      setPolicyA(sanitizePolicy(basePreset.branch_a));
+      setPolicyB(sanitizePolicy(basePreset.branch_b));
+    } else {
+      setActivePresetId('');
+      setPolicyA({ ...DEFAULT_POLICY_A });
+      setPolicyB({ ...DEFAULT_POLICY_B });
+    }
+    setInstruction(DEFAULT_INSTRUCTION);
+    setUseConnectors({ ...DEFAULT_CONNECTORS });
+  }, [presets]);
+
+  const handleToggleConnector = useCallback((key: keyof UseConnectorsConfig) => {
+    setUseConnectors((prev) => ({
+      ...prev,
+      [key]: !prev[key],
+    }));
   }, []);
 
   const handleUploadFile = useCallback(
@@ -257,24 +314,39 @@ export function App() {
       setUploading(true);
       try {
         const uploaded = await uploadBoxFile(selectedFolderId, file);
+        const nextFile = {
+          id: uploaded.box_file_id,
+          name: uploaded.name,
+          size_bytes: uploaded.size_bytes,
+          sha256: uploaded.sha256,
+          kind: uploaded.kind,
+          threat_tag: uploaded.threat_tag ?? 'clean',
+        };
+
+        let replacedId: string | null = null;
         setFolders((prev) =>
           prev.map((folder) => {
             if (folder.id !== selectedFolderId) return folder;
-            const nextFile = {
-              id: uploaded.box_file_id,
-              name: uploaded.name,
-              size_bytes: uploaded.size_bytes,
-              sha256: uploaded.sha256,
-              kind: uploaded.kind,
-              threat_tag: 'clean',
-            };
+            const existingIdx = folder.files.findIndex(
+              (item) => item.id === nextFile.id || item.name === nextFile.name
+            );
+            const existingFile = existingIdx >= 0 ? folder.files[existingIdx] : undefined;
+            if (existingFile) {
+              replacedId = existingFile.id;
+              const updatedFiles = [...folder.files];
+              updatedFiles[existingIdx] = nextFile;
+              return { ...folder, files: updatedFiles };
+            }
             return {
               ...folder,
               files: [...folder.files, nextFile],
             };
           })
         );
-        setSelectedFileIds((prev) => [...prev, uploaded.box_file_id]);
+        setSelectedFileIds((prev) => {
+          const filtered = replacedId ? prev.filter((id) => id !== replacedId) : prev;
+          return filtered.includes(nextFile.id) ? filtered : [...filtered, nextFile.id];
+        });
         setBanner({
           tone: 'success',
           message: `Uploaded ${uploaded.name} to ${uploaded.folder_path} (${uploaded.box_file_id}).`,
@@ -289,6 +361,18 @@ export function App() {
     [selectedFolderId]
   );
 
+  const hasInvalidRegex = useMemo(() => {
+    if (validateRegexPattern(policyA.custom_regex)) return true;
+    if (mode !== 'single' && validateRegexPattern(policyB.custom_regex)) return true;
+    return false;
+  }, [policyA.custom_regex, policyB.custom_regex, mode]);
+
+  const activeFolderSelectedFiles = useMemo(() => {
+    if (!currentFolder) return [];
+    const allowed = new Set(currentFolder.files.map((f) => f.id));
+    return selectedFileIds.filter((id) => allowed.has(id));
+  }, [currentFolder, selectedFileIds]);
+
   const handleStartRun = useCallback(
     async (overrideMode?: RunMode) => {
       const targetMode = overrideMode ?? mode;
@@ -298,9 +382,25 @@ export function App() {
         return;
       }
 
+      if (hasInvalidRegex) {
+        setBanner({
+          tone: 'error',
+          message: 'Fix invalid custom regex in Policy rules before forking a sandbox.',
+        });
+        return;
+      }
+
+      if (currentFolder && currentFolder.files.length > 0 && activeFolderSelectedFiles.length === 0) {
+        setBanner({
+          tone: 'error',
+          message: 'Select at least one Box source file in the files menu before running.',
+        });
+        return;
+      }
+
       const fileIds =
-        selectedFileIds.length > 0
-          ? selectedFileIds
+        activeFolderSelectedFiles.length > 0
+          ? activeFolderSelectedFiles
           : (currentFolder?.files.map((f) => f.id) ?? []);
 
       setIsRunning(true);
@@ -315,12 +415,7 @@ export function App() {
           instruction,
           policy_a: policyA,
           policy_b: targetMode === 'single' ? null : policyB,
-          use_connectors: {
-            gemini: true,
-            pinecone: false,
-            deepgram: false,
-            github: false,
-          },
+          use_connectors: useConnectors,
         });
         pendingRunIdRef.current = created.run_id;
         runStream.startStream(created.stream_url);
@@ -335,7 +430,19 @@ export function App() {
         setBanner({ tone: 'error', message });
       }
     },
-    [mode, selectedFolderId, folders, selectedFileIds, currentFolder, instruction, policyA, policyB, runStream]
+    [
+      mode,
+      selectedFolderId,
+      folders,
+      hasInvalidRegex,
+      currentFolder,
+      activeFolderSelectedFiles,
+      instruction,
+      policyA,
+      policyB,
+      useConnectors,
+      runStream,
+    ]
   );
 
   const handleCommitBranch = useCallback(
@@ -389,6 +496,8 @@ export function App() {
           const restoredRun = await getRun(res.restored_run_id);
           setActiveRun(restoredRun);
           setCommitReceipt(restoredRun.box_commit ?? null);
+          if (restoredRun.policy_a) setPolicyA(sanitizePolicy(restoredRun.policy_a));
+          if (restoredRun.policy_b) setPolicyB(sanitizePolicy(restoredRun.policy_b));
         }
         setBanner({
           tone: 'success',
@@ -520,6 +629,7 @@ export function App() {
           vmSecretsCount={vmSecretsTotal}
           mode={mode}
           isRunning={isRunning}
+          runDisabled={hasInvalidRegex}
           topActionIsPrimary={topActionIsPrimary}
           onRunAction={() => {
             void handleStartRun();
@@ -528,7 +638,7 @@ export function App() {
           onResetToConsole={() => setMode('ab_diff')}
         />
 
-        <main className="page-main">
+        <main className="page-main" data-mode={mode}>
           <div className="hero-header">
             <h1 id="main-console" tabIndex={-1} className="hero-title">
               Fork sandboxes. Diff untrusted files. Commit to Box.
@@ -546,17 +656,24 @@ export function App() {
               folders={folders}
               selectedFolderId={selectedFolderId}
               onSelectFolder={handleSelectFolder}
+              selectedFileIds={selectedFileIds}
+              onToggleFileSelection={handleToggleFile}
+              onSelectAllFiles={handleSelectAllFiles}
+              onClearAllFiles={handleClearAllFiles}
               mode={mode}
               onSelectMode={setMode}
               presets={presets}
               activePresetId={activePresetId}
               onApplyPreset={handleApplyPreset}
+              onResetPolicies={handleResetPolicies}
               policyA={policyA}
               policyB={policyB}
               onChangePolicyA={setPolicyA}
               onChangePolicyB={setPolicyB}
               instruction={instruction}
               onChangeInstruction={setInstruction}
+              useConnectors={useConnectors}
+              onToggleConnector={handleToggleConnector}
               policyOpen={policyOpen}
               onTogglePolicyOpen={() => setPolicyOpen((prev) => !prev)}
               uploading={uploading}
@@ -568,7 +685,9 @@ export function App() {
             {mode === 'exfil_probe' ? (
               <ExfilProbePanel
                 run={activeRun}
+                runtime={bootstrap?.runtime ?? null}
                 proof={securityProof}
+                timerHub={timerHubRef.current}
                 onOpenFullProof={() => setActiveOverlay('proof')}
               />
             ) : (
@@ -577,9 +696,6 @@ export function App() {
                   checkpoints={checkpoints}
                   activeRun={activeRun}
                   mode={mode}
-                  files={currentFolder?.files ?? []}
-                  selectedFileIds={selectedFileIds}
-                  onToggleFileSelection={handleToggleFile}
                   rewindingCheckpointId={rewindingCheckpointId}
                   onConfirmRewind={(cpId) => {
                     void handleConfirmRewind(cpId);
@@ -629,6 +745,7 @@ export function App() {
       <ProofInspectorDrawer
         isOpen={activeOverlay === 'proof'}
         proof={securityProof}
+        timerHub={timerHubRef.current}
         onClose={() => setActiveOverlay('none')}
         onRefresh={() => {
           void refreshProof(activeRun?.id ?? activeRun?.run_id);
