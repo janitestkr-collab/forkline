@@ -1,0 +1,122 @@
+"""Workspace, Health, Bootstrap, and Box Upload routes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+
+from forkline_core.config import SPRITES_API_VERSION
+from forkline_core.models import sanitize_filename, strip_pii_plaintext
+
+router = APIRouter(prefix="/api", tags=["workspace"])
+
+
+@router.get("/health")
+async def get_health(request: Request) -> dict[str, Any]:
+    settings = request.app.state.settings
+    return {
+        "status": "ok",
+        "orchestrator_mode": settings.orchestrator_mode,
+        "sprites_api_version": SPRITES_API_VERSION,
+    }
+
+
+@router.get("/bootstrap")
+async def get_bootstrap(request: Request) -> dict[str, Any]:
+    state = request.app.state
+    settings = state.settings
+    db = state.db
+    connectors = await state.gateway.discover_connectors()
+    box_folders = await state.box.list_folders()
+    checkpoints = db.list_checkpoints()
+    active_cp = db.get_active_checkpoint()
+    presets = db.list_presets()
+    latest_run = db.get_latest_run()
+    security_proof = await state.auditor.build_proof(
+        run_id=latest_run["id"] if latest_run else None
+    )
+    active_sprites = await state.orchestrator.active_sprites_count()
+
+    payload = {
+        "runtime": {
+            "environment": settings.orchestrator_mode,
+            "badge_label": settings.badge_label,
+            "sprite_name": settings.sprite_name,
+            "region": settings.region,
+            "state": "running",
+            "active_sprites_count": active_sprites,
+            "max_sprites": settings.max_sprites,
+            "spend_usd": 0.0,
+            "spend_limit_usd": settings.spend_limit_usd,
+            "current_checkpoint_id": active_cp["id"] if active_cp else "v14",
+            "sprites_api_version": SPRITES_API_VERSION,
+        },
+        "connectors": connectors,
+        "box_folders": box_folders,
+        "checkpoints": checkpoints,
+        "presets": presets,
+        "latest_run": latest_run,
+        "security_proof": security_proof,
+    }
+    return strip_pii_plaintext(payload)
+
+
+@router.post("/box/upload")
+async def upload_box_file(
+    request: Request,
+    folder_id: str = Form(default="folder-q4-vendor"),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    state = request.app.state
+    settings = state.settings
+
+    raw_name = file.filename or ""
+    safe_name = sanitize_filename(raw_name, fallback="")
+    if not safe_name:
+        raise HTTPException(status_code=400, detail="Filename is required.")
+
+    ext = Path(safe_name).suffix.lower()
+    if ext not in settings.allowed_extensions:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Disallowed file extension '{ext or '(none)'}'. "
+                f"Allowed: {', '.join(settings.allowed_extensions)}."
+            ),
+        )
+
+    max_bytes = settings.upload_max_bytes
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"File exceeds maximum upload limit of "
+                    f"{max_bytes // (1024 * 1024)} MiB."
+                ),
+            )
+        chunks.append(chunk)
+    await file.close()
+
+    content = b"".join(chunks)
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded file cannot be empty.")
+
+    res = await state.box.upload_file(folder_id, safe_name, content)
+    return {
+        "box_file_id": res["box_file_id"],
+        "name": res["name"],
+        "size_bytes": res["size_bytes"],
+        "sha256": res["sha256"],
+        "version_id": res["version_id"],
+        "folder_path": res["folder_path"],
+        "kind": res["kind"],
+    }

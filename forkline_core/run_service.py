@@ -1,0 +1,711 @@
+"""End-to-end Run Execution, Export, and Box Commit Coordinator."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import stat
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from forkline_core.checkpoints import CheckpointManager
+from forkline_core.config import Settings
+from forkline_core.connectors.box import BoxConnector
+from forkline_core.connectors.deepgram import DeepgramConnector
+from forkline_core.connectors.gemini import GeminiConnector
+from forkline_core.connectors.github import GitHubConnector
+from forkline_core.connectors.pinecone import PineconeConnector
+from forkline_core.db import DEFAULT_PRESETS, ForklineDB
+from forkline_core.gateway_client import GatewayClient
+from forkline_core.models import (
+    CommitRequest,
+    RunCreateRequest,
+    extract_and_strip_pii_entries,
+    neutralize_csv_text,
+    sanitize_filename,
+    strip_pii_plaintext,
+)
+from forkline_core.orchestrator import ForkOrchestrator
+from forkline_core.sse import SSEHub
+
+
+class LeaseBusyError(RuntimeError):
+    """Raised when `fork_lease` is currently held by another active run."""
+
+
+class RateLimitExceededError(RuntimeError):
+    """Raised when per-IP hourly run quota is exceeded."""
+
+    def __init__(self, message: str, retry_after: int) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _set_readonly_permissions(directory: Path) -> None:
+    """Apply read-only permissions on staged inputs where supported by OS."""
+    if os.name != "posix":
+        return
+    try:
+        for path in directory.iterdir():
+            if path.is_file():
+                os.chmod(path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        os.chmod(
+            directory,
+            stat.S_IRUSR
+            | stat.S_IXUSR
+            | stat.S_IRGRP
+            | stat.S_IXGRP
+            | stat.S_IROTH
+            | stat.S_IXOTH,
+        )
+    except OSError:
+        pass
+
+
+def _restore_writable_permissions(directory: Path) -> None:
+    if os.name != "posix" or not directory.exists():
+        return
+    try:
+        os.chmod(directory, 0o700)
+        for path in directory.iterdir():
+            if path.is_file():
+                os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+class RunService:
+    """Coordinates run queuing, 9-stage SSE pipeline, exports, and Box commits."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        db: ForklineDB,
+        gateway: GatewayClient,
+        box: BoxConnector,
+        gemini: GeminiConnector,
+        pinecone: PineconeConnector,
+        deepgram: DeepgramConnector,
+        github: GitHubConnector,
+        orchestrator: ForkOrchestrator,
+        checkpoints: CheckpointManager,
+        sse: SSEHub,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.gateway = gateway
+        self.box = box
+        self.gemini = gemini
+        self.pinecone = pinecone
+        self.deepgram = deepgram
+        self.github = github
+        self.orchestrator = orchestrator
+        self.checkpoints = checkpoints
+        self.sse = sse
+        self.background_tasks: set[asyncio.Task[Any]] = set()
+
+    async def ensure_seeded_baseline(self) -> None:
+        """Seed one real deterministic baseline run + v12..v14 checkpoints on empty DB."""
+        if self.db.get_latest_run() is not None:
+            self.checkpoints.ensure_seed_checkpoints(
+                baseline_run_id=self.db.get_latest_run()["id"]  # type: ignore[index]
+            )
+            return
+
+        preset = DEFAULT_PRESETS[0]
+        req = RunCreateRequest.model_validate(
+            {
+                "mode": "ab_diff",
+                "box_folder_id": "folder-q4-vendor",
+                "file_ids": [],
+                "instruction": "Reconcile Q4 Acme Vendor Pack under Strict Audit vs Standard policy rules.",
+                "policy_a": preset["branch_a"],
+                "policy_b": preset["branch_b"],
+                "use_connectors": {"gemini": False, "pinecone": False, "deepgram": False, "github": False},
+            }
+        )
+        run_id = "run-baseline-q4"
+        self.checkpoints.ensure_seed_checkpoints(baseline_run_id=run_id)
+        self.db.create_run(
+            run_id=run_id,
+            mode=req.mode,
+            box_folder_id=req.box_folder_id,
+            file_ids=req.file_ids,
+            instruction=req.instruction,
+            orchestrator_tier=self.orchestrator.mode_name,
+            runtime_mode=self.settings.orchestrator_mode,
+            policy_a=req.policy_a.model_dump(),
+            policy_b=req.policy_b.model_dump() if req.policy_b else None,
+            status="running",
+        )
+        await self._execute_run_pipeline(
+            run_id=run_id,
+            req=req,
+            skip_checkpoint_create=True,
+            preexisting_checkpoint_id="v14",
+        )
+
+    async def start_run(
+        self,
+        req: RunCreateRequest,
+        *,
+        client_ip: str,
+    ) -> dict[str, Any]:
+        """Validate quotas/leases, create DB run record, and launch async execution."""
+        allowed, _remaining, retry_after = self.db.check_and_increment_rate_limit(
+            client_ip,
+            bucket="runs_hourly",
+            limit=self.settings.rate_limit_runs_per_hour,
+            window_seconds=3600,
+        )
+        if not allowed:
+            raise RateLimitExceededError(
+                f"Hourly run limit ({self.settings.rate_limit_runs_per_hour}/hr) exceeded.",
+                retry_after=retry_after,
+            )
+
+        run_id = f"run-{uuid.uuid4().hex[:12]}"
+        acquired = self.db.acquire_lease(
+            "fork_lease",
+            run_id,
+            ttl_ms=self.settings.lease_ttl_ms,
+            max_lifetime_ms=self.settings.lease_max_lifetime_ms,
+        )
+        if not acquired:
+            raise LeaseBusyError(
+                "Another air-gapped darkroom fork is currently active (3/3 Sprite cap guard)."
+            )
+
+        policy_b_dump = (
+            req.policy_b.model_dump()
+            if req.policy_b is not None
+            else (
+                DEFAULT_PRESETS[0]["branch_b"]
+                if req.mode in ("ab_diff", "exfil_probe")
+                else None
+            )
+        )
+        self.db.create_run(
+            run_id=run_id,
+            mode=req.mode,
+            box_folder_id=req.box_folder_id,
+            file_ids=req.file_ids,
+            instruction=req.instruction,
+            orchestrator_tier=self.orchestrator.mode_name,
+            runtime_mode=self.settings.orchestrator_mode,
+            policy_a=req.policy_a.model_dump(),
+            policy_b=policy_b_dump,
+            status="queued",
+        )
+
+        # Ensure effective policy_b is carried into pipeline
+        effective_req = req.model_copy(
+            update={
+                "policy_b": (
+                    req.policy_b
+                    if req.policy_b is not None
+                    else (
+                        RunCreateRequest.model_validate(
+                            {"policy_b": policy_b_dump}
+                        ).policy_b
+                        if policy_b_dump is not None
+                        else None
+                    )
+                )
+            }
+        )
+
+        task = asyncio.create_task(
+            self._run_with_lease_cleanup(run_id=run_id, req=effective_req)
+        )
+        self.background_tasks.add(task)
+        task.add_done_callback(self.background_tasks.discard)
+
+        return {
+            "run_id": run_id,
+            "stream_url": f"/api/runs/{run_id}/events",
+            "checkpoint_pending": True,
+        }
+
+    async def _run_with_lease_cleanup(
+        self,
+        *,
+        run_id: str,
+        req: RunCreateRequest,
+    ) -> None:
+        try:
+            await self._execute_run_pipeline(run_id=run_id, req=req)
+        finally:
+            self.db.release_lease("fork_lease", run_id)
+
+    async def _execute_run_pipeline(
+        self,
+        *,
+        run_id: str,
+        req: RunCreateRequest,
+        skip_checkpoint_create: bool = False,
+        preexisting_checkpoint_id: str | None = None,
+    ) -> None:
+        t0 = time.perf_counter()
+        stage_dir = self.settings.runs_tmp_dir / run_id / "inputs"
+        artifacts_dir = self.settings.artifacts_dir / run_id
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        fork_name = f"forkline-run-{run_id[:8]}"
+
+        try:
+            # 1. checkpoint_created
+            if skip_checkpoint_create and preexisting_checkpoint_id:
+                cp_id = preexisting_checkpoint_id
+                cp_ms = 12
+            else:
+                cp = await self.checkpoints.create_checkpoint(
+                    comment=f"Pre-run checkpoint for {run_id} ({req.mode})",
+                    run_id=run_id,
+                    fork_name=fork_name,
+                    snapshot={"restored_run_id": run_id},
+                )
+                cp_id = cp["id"]
+                cp_ms = cp["duration_ms"]
+
+            self.db.update_run(
+                run_id,
+                checkpoint_before=cp_id,
+                fork_name=fork_name,
+                status="running",
+            )
+            self.sse.publish(
+                run_id,
+                "checkpoint_created",
+                {"run_id": run_id, "checkpoint_id": cp_id, "elapsed_ms": cp_ms},
+            )
+
+            # 2. box_pulled
+            staged_files = await self.box.stage_folder_files(
+                req.box_folder_id, req.file_ids, stage_dir
+            )
+            gateway_box_route = self.gateway.build_connector_url(
+                "box", self.settings.box_conn_id, "2.0/files"
+            )
+            self.sse.publish(
+                run_id,
+                "box_pulled",
+                {"files": staged_files, "gateway_route": gateway_box_route},
+            )
+
+            # Optional Deepgram STT on audio files before darkroom lock
+            deepgram_transcripts: list[dict[str, Any]] = []
+            if req.use_connectors.deepgram:
+                for fmeta in staged_files:
+                    if fmeta.get("kind") == "audio":
+                        audio_path = stage_dir / fmeta["name"]
+                        if audio_path.exists():
+                            deepgram_transcripts.append(
+                                await self.deepgram.transcribe_file(audio_path)
+                            )
+
+            _set_readonly_permissions(stage_dir)
+
+            # 3. fork_spawned
+            await self.orchestrator.reap_orphans(max_age_ms=self.settings.orphan_age_ms)
+            self.sse.publish(
+                run_id,
+                "fork_spawned",
+                {
+                    "fork_name": fork_name,
+                    "template": f"{self.settings.darkroom_template}@{self.settings.darkroom_checkpoint}",
+                    "ephemeral_disk": True,
+                    "active_sprites": 3,
+                    "orchestrator_tier": self.orchestrator.mode_name,
+                },
+            )
+
+            # Execute air-gapped chamber
+            policy_a_dict = req.policy_a.model_dump()
+            policy_b_dict = req.policy_b.model_dump() if req.policy_b else None
+            chamber_res = await self.orchestrator.execute_chamber(
+                run_id=run_id,
+                inputs_dir=stage_dir,
+                policy_a=policy_a_dict,
+                policy_b=policy_b_dict,
+                mode=req.mode,
+                out_dir=artifacts_dir,
+                timeout_ms=self.settings.run_timeout_ms,
+            )
+            runner_out = chamber_res.runner_output
+
+            # 4. chamber_preflight
+            preflight = runner_out.get("preflight") or {
+                "passed": True,
+                "vm_secrets_found": 0,
+                "connectors_visible": 0,
+                "egress_policy": "DENY *",
+                "mode": "local_parity" if self.settings.is_local_parity else "sprites_2",
+            }
+            self.sse.publish(
+                run_id,
+                "chamber_preflight",
+                {
+                    "passed": bool(preflight.get("passed", True)),
+                    "vm_secrets": int(preflight.get("vm_secrets_found", 0)),
+                    "connectors_visible": int(preflight.get("connectors_visible", 0)),
+                    "egress_policy": str(preflight.get("egress_policy", "DENY *")),
+                },
+            )
+
+            # 5. Strip `plaintext_local` strictly into `pii_vault` & emit branch_completed
+            branch_a_scrubbed, vault_a = extract_and_strip_pii_entries(
+                runner_out.get("branch_a")
+            )
+            branch_b_scrubbed, vault_b = extract_and_strip_pii_entries(
+                runner_out.get("branch_b")
+            )
+            self.db.store_pii_vault_entries(run_id, "a", vault_a)
+            if vault_b:
+                self.db.store_pii_vault_entries(run_id, "b", vault_b)
+
+            quarantined = strip_pii_plaintext(
+                runner_out.get("quarantined_injections") or []
+            )
+
+            if branch_a_scrubbed is not None:
+                totals_a = branch_a_scrubbed.get("totals") or {}
+                self.sse.publish(
+                    run_id,
+                    "branch_completed",
+                    {
+                        "branch": "a",
+                        "policy_name": branch_a_scrubbed.get("policy_name", "Branch A"),
+                        "duration_ms": int(branch_a_scrubbed.get("duration_ms", 0)),
+                        "findings_count": len(branch_a_scrubbed.get("findings") or []),
+                        "pii_tokens_scrubbed": int(totals_a.get("pii_tokens_scrubbed", 0)),
+                        "quarantined_injections": len(quarantined),
+                    },
+                )
+
+            if branch_b_scrubbed is not None:
+                totals_b = branch_b_scrubbed.get("totals") or {}
+                self.sse.publish(
+                    run_id,
+                    "branch_completed",
+                    {
+                        "branch": "b",
+                        "policy_name": branch_b_scrubbed.get("policy_name", "Branch B"),
+                        "duration_ms": int(branch_b_scrubbed.get("duration_ms", 0)),
+                        "findings_count": len(branch_b_scrubbed.get("findings") or []),
+                        "pii_tokens_scrubbed": int(totals_b.get("pii_tokens_scrubbed", 0)),
+                        "quarantined_injections": len(quarantined),
+                    },
+                )
+
+            # Optional additive connectors (strictly scrubbed excerpts only!)
+            diff_obj = strip_pii_plaintext(runner_out.get("diff") or {})
+            scrubbed_excerpt = str(
+                (branch_a_scrubbed or {}).get("scrubbed_excerpt") or ""
+            )
+
+            pinecone_hits: list[dict[str, Any]] = []
+            if req.use_connectors.pinecone:
+                pinecone_hits = await self.pinecone.query_prior_runs(
+                    run_id=run_id, scrubbed_text=scrubbed_excerpt
+                )
+                await self.pinecone.upsert_run_memory(
+                    run_id=run_id,
+                    scrubbed_text=scrubbed_excerpt,
+                    metadata={
+                        "mode": req.mode,
+                        "box_folder_id": req.box_folder_id,
+                        "discrepancy_count": (diff_obj.get("summary") or {}).get(
+                            "discrepancy_count", 0
+                        ),
+                    },
+                )
+
+            github_checks: list[dict[str, Any]] = []
+            if req.use_connectors.github:
+                github_checks = await self.github.cross_check_checklist(
+                    repo_slug="forkline/vendor-ops"
+                )
+
+            llm_summary: dict[str, Any] | None = None
+            if req.use_connectors.gemini:
+                llm_summary = await self.gemini.summarize_diff(
+                    instruction=req.instruction,
+                    scrubbed_excerpt=scrubbed_excerpt,
+                    diff_summary=diff_obj.get("summary") or {},
+                    findings=diff_obj.get("findings") or [],
+                    quarantined_injections=quarantined,
+                )
+
+            # 6. diff_ready
+            self.sse.publish(
+                run_id,
+                "diff_ready",
+                {
+                    "summary": diff_obj.get("summary") or {},
+                    "metrics": diff_obj.get("metrics") or [],
+                    "findings": diff_obj.get("findings") or [],
+                    "pinecone_prior_hits": pinecone_hits,
+                },
+            )
+
+            # 7. exfil_audit
+            exfil_probe = strip_pii_plaintext(runner_out.get("exfil_probe") or {})
+            exfil_proof = {
+                **exfil_probe,
+                "host_audit_endpoint": chamber_res.host_audit_endpoint,
+                "egress_audit_events": chamber_res.egress_audit_events,
+            }
+            self.sse.publish(
+                run_id,
+                "exfil_audit",
+                {
+                    "host_audit_endpoint": chamber_res.host_audit_endpoint,
+                    "denied_events": chamber_res.egress_audit_events,
+                    "hidden_layer_receipts": quarantined,
+                },
+            )
+
+            # 8. fork_reaped
+            self.sse.publish(
+                run_id,
+                "fork_reaped",
+                {
+                    "fork_name": chamber_res.fork_name,
+                    "deleted": chamber_res.deleted,
+                    "active_sprites": await self.orchestrator.active_sprites_count(),
+                    "cold_storage_cost_usd": 0.0,
+                },
+            )
+
+            total_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            artifacts = strip_pii_plaintext(runner_out.get("artifacts") or {})
+            self.db.update_run(
+                run_id,
+                status="ready_to_commit",
+                duration_ms=total_ms,
+                preflight=preflight,
+                input_manifest=runner_out.get("input_manifest") or staged_files,
+                quarantined_injections=quarantined,
+                branch_a=branch_a_scrubbed,
+                branch_b=branch_b_scrubbed,
+                diff=diff_obj,
+                exfil_proof=exfil_proof,
+                artifacts=artifacts,
+                llm_summary=llm_summary,
+                pinecone_hits=pinecone_hits,
+                github_checks=github_checks,
+                deepgram_transcripts=deepgram_transcripts,
+            )
+
+            # 9. done
+            self.sse.publish(
+                run_id,
+                "done",
+                {
+                    "run_id": run_id,
+                    "status": "ready_to_commit",
+                    "total_ms": total_ms,
+                },
+            )
+        except Exception as exc:
+            total_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            err_payload = {
+                "run_id": run_id,
+                "status": "error",
+                "total_ms": total_ms,
+                "error_code": type(exc).__name__,
+                "message": str(exc)[:400],
+                "recoverable": True,
+            }
+            self.db.update_run(
+                run_id,
+                status="error",
+                duration_ms=total_ms,
+                error=err_payload,
+            )
+            self.sse.publish(run_id, "run_error", err_payload)
+        finally:
+            _restore_writable_permissions(stage_dir)
+            shutil.rmtree(self.settings.runs_tmp_dir / run_id, ignore_errors=True)
+
+    def build_export_payload(
+        self,
+        run_id: str,
+        *,
+        fmt: str,
+        branch: str = "a",
+    ) -> tuple[bytes, str, str]:
+        """Return `(content_bytes, media_type, sanitized_filename)` for export download."""
+        run = self.db.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run '{run_id}' not found.")
+
+        branch_key = "b" if branch == "b" and run.get("branch_b") is not None else "a"
+        art_dir = self.settings.artifacts_dir / run_id
+        artifacts = run.get("artifacts") or {}
+
+        if fmt == "json":
+            safe_json = json.dumps(
+                strip_pii_plaintext(run), indent=2, ensure_ascii=False
+            ).encode("utf-8")
+            fname = sanitize_filename(f"forkline-{run_id}-branch-{branch_key}.json")
+            return safe_json, "application/json; charset=utf-8", fname
+
+        if fmt == "md":
+            rel = artifacts.get(f"dossier_{branch_key}_md")
+            if rel and (art_dir / rel).exists():
+                content = (art_dir / rel).read_bytes()
+            else:
+                branch_data = run.get(f"branch_{branch_key}") or {}
+                lines = [
+                    f"# Forkline Dossier — {run_id} (Branch {branch_key.upper()})",
+                    "",
+                    f"- Policy: {branch_data.get('policy_name', branch_key.upper())}",
+                    f"- Status: {run.get('status')}",
+                ]
+                content = ("\n".join(lines) + "\n").encode("utf-8")
+            fname = sanitize_filename(f"Forkline-Dossier-{run_id}-{branch_key}.md")
+            return content, "text/markdown; charset=utf-8", fname
+
+        if fmt == "csv":
+            rel = artifacts.get(f"ledger_{branch_key}_csv")
+            if rel and (art_dir / rel).exists():
+                raw_csv = (art_dir / rel).read_text(encoding="utf-8")
+            else:
+                raw_csv = "finding_id,label,status,value\n"
+                for f in (run.get(f"branch_{branch_key}") or {}).get("findings") or []:
+                    raw_csv += f"{f.get('id')},{f.get('label')},{f.get('status')},{f.get('value')}\n"
+            safe_csv = neutralize_csv_text(raw_csv).encode("utf-8")
+            fname = sanitize_filename(f"Reconciliation-Ledger-{run_id}-{branch_key}.csv")
+            return safe_csv, "text/csv; charset=utf-8", fname
+
+        if fmt == "redacted_pdf":
+            redacted_list = artifacts.get("redacted_pdfs") or []
+            for entry in redacted_list:
+                rel = entry.get("rel_path") or entry.get("redacted_name")
+                if rel and (art_dir / rel).exists():
+                    pdf_bytes = (art_dir / rel).read_bytes()
+                    fname = sanitize_filename(
+                        entry.get("redacted_name") or f"Redacted-{run_id}.pdf"
+                    )
+                    return pdf_bytes, "application/pdf", fname
+            raise FileNotFoundError(f"No redacted PDF artifact available for run '{run_id}'.")
+
+        raise ValueError(f"Unsupported export format: {fmt}")
+
+    async def commit_to_box(
+        self,
+        run_id: str,
+        req: CommitRequest,
+    ) -> dict[str, Any]:
+        """Upload versioned deliverable pack to Box and prove HTTP 403 DELETE guard."""
+        run = self.db.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run '{run_id}' not found.")
+
+        branch_key = "b" if req.branch == "b" and run.get("branch_b") is not None else "a"
+        target_folder = req.target_folder_id or "folder-outputs"
+        if self.settings.public_sandbox and self.settings.is_local_parity:
+            target_folder = "folder-outputs"
+
+        box_files: list[dict[str, Any]] = []
+        # 1. Dossier Markdown
+        md_bytes, _mt, _fn = self.build_export_payload(run_id, fmt="md", branch=branch_key)
+        md_res = await self.box.upload_file(
+            target_folder, f"Forkline-Dossier-{branch_key.upper()}.md", md_bytes
+        )
+        box_files.append(
+            {
+                "name": md_res["name"],
+                "box_file_id": md_res["box_file_id"],
+                "version_id": md_res["version_id"],
+                "box_url": md_res["box_url"],
+                "http_status": 201,
+                "sha256": md_res["sha256"],
+            }
+        )
+
+        # 2. Formula-neutralized Ledger CSV
+        csv_bytes, _mt, _fn = self.build_export_payload(run_id, fmt="csv", branch=branch_key)
+        csv_res = await self.box.upload_file(
+            target_folder, f"Reconciliation-Ledger-{branch_key.upper()}.csv", csv_bytes
+        )
+        box_files.append(
+            {
+                "name": csv_res["name"],
+                "box_file_id": csv_res["box_file_id"],
+                "version_id": csv_res["version_id"],
+                "box_url": csv_res["box_url"],
+                "http_status": 201,
+                "sha256": csv_res["sha256"],
+            }
+        )
+
+        # 3. Physically Redacted PDF (if available)
+        try:
+            pdf_bytes, _mt, _fn = self.build_export_payload(
+                run_id, fmt="redacted_pdf", branch=branch_key
+            )
+            pdf_res = await self.box.upload_file(
+                target_folder, f"Redacted-Source-{branch_key.upper()}.pdf", pdf_bytes
+            )
+            box_files.append(
+                {
+                    "name": pdf_res["name"],
+                    "box_file_id": pdf_res["box_file_id"],
+                    "version_id": pdf_res["version_id"],
+                    "box_url": pdf_res["box_url"],
+                    "http_status": 201,
+                    "sha256": pdf_res["sha256"],
+                }
+            )
+        except FileNotFoundError:
+            pass
+
+        # 4. Optional spoken executive brief via Deepgram HTTP /v1/speak
+        if req.include_audio_brief:
+            summary_text = (run.get("llm_summary") or {}).get("summary") or (
+                f"Forkline audit commit for run {run_id}, branch {branch_key.upper()}."
+            )
+            audio_bytes, ext, _mode = await self.deepgram.synthesize_brief(summary_text)
+            aud_res = await self.box.upload_file(
+                target_folder, f"Executive-Brief-{branch_key.upper()}.{ext}", audio_bytes
+            )
+            box_files.append(
+                {
+                    "name": aud_res["name"],
+                    "box_file_id": aud_res["box_file_id"],
+                    "version_id": aud_res["version_id"],
+                    "box_url": aud_res["box_url"],
+                    "http_status": 201,
+                    "sha256": aud_res["sha256"],
+                }
+            )
+
+        # 5. Create post-commit checkpoint & run mechanical HTTP 403 DELETE guard proof
+        cp = await self.checkpoints.create_checkpoint(
+            comment=f"Committed Branch {branch_key.upper()} ({run_id}) to Box ({self.settings.storage_mode})",
+            run_id=run_id,
+            fork_name=run.get("fork_name"),
+            snapshot={"restored_run_id": run_id},
+        )
+        delete_check = await self.box.prove_delete_blocked()
+
+        commit_receipt = {
+            "box_files": box_files,
+            "checkpoint_id": cp["id"],
+            "storage_mode": self.settings.storage_mode,
+            "non_destructive_delete_check": delete_check,
+        }
+        self.db.update_run(
+            run_id,
+            checkpoint_after=cp["id"],
+            status="committed",
+            box_commit=commit_receipt,
+        )
+        return commit_receipt

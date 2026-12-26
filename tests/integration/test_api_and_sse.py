@@ -1,0 +1,259 @@
+"""Integration tests for REST routes, SSE lifecycle/replay/heartbeat, exports, and SPA fallback."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from pathlib import Path
+
+import httpx
+import pytest
+
+from forkline_core.config import LOCAL_PARITY_BADGE, SPRITES_API_VERSION
+from forkline_core.db import ForklineDB
+from forkline_core.models import neutralize_csv_text
+from forkline_core.sse import SSEHub
+
+
+def _parse_sse_frames(raw_text: str) -> list[tuple[str, dict]]:
+    frames: list[tuple[str, dict]] = []
+    for block in raw_text.strip().split("\n\n"):
+        lines = [line for line in block.splitlines() if line and not line.startswith(":")]
+        event_name = None
+        data_lines: list[str] = []
+        for line in lines:
+            if line.startswith("event:"):
+                event_name = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].strip())
+        if event_name and data_lines:
+            frames.append((event_name, json.loads("\n".join(data_lines))))
+    return frames
+
+
+@pytest.mark.asyncio
+async def test_health_and_security_headers(client: httpx.AsyncClient) -> None:
+    resp = await client.get("/api/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body == {
+        "status": "ok",
+        "orchestrator_mode": "local_parity",
+        "sprites_api_version": SPRITES_API_VERSION,
+    }
+    assert resp.headers.get("cache-control") == "no-store"
+    assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
+    assert resp.headers.get("x-content-type-options") == "nosniff"
+    assert resp.headers.get("x-frame-options") == "DENY"
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_contract_and_honest_parity_labels(client: httpx.AsyncClient) -> None:
+    resp = await client.get("/api/bootstrap")
+    assert resp.status_code == 200
+    assert "plaintext_local" not in resp.text
+    data = resp.json()
+
+    runtime = data["runtime"]
+    assert runtime["environment"] == "local_parity"
+    assert runtime["badge_label"] == LOCAL_PARITY_BADGE
+    assert runtime["sprites_api_version"] == "2026-12-01"
+    assert runtime["max_sprites"] == 3
+    assert runtime["spend_limit_usd"] == 0.8
+    assert runtime["current_checkpoint_id"] == "v14"
+
+    assert any(c["provider"] == "box" and c["required"] is True for c in data["connectors"])
+    assert len(data["box_folders"]) >= 2
+    q4_folder = next(f for f in data["box_folders"] if f["id"] == "folder-q4-vendor")
+    assert q4_folder["path"] == "/Forkline-Judge-Sandbox/Q4-Vendor-Pack"
+    assert any(f["threat_tag"] == "hostile_probe" for f in q4_folder["files"])
+
+    assert len(data["checkpoints"]) >= 3
+    assert len(data["presets"]) >= 2
+    assert data["latest_run"] is not None
+    assert data["latest_run"]["status"] == "ready_to_commit"
+    assert data["security_proof"]["vm_env_secrets_found"] == 0
+
+
+@pytest.mark.asyncio
+async def test_run_ab_diff_and_sse_exact_order_and_replay(client: httpx.AsyncClient) -> None:
+    preset = (await client.get("/api/bootstrap")).json()["presets"][0]
+    create_resp = await client.post(
+        "/api/runs",
+        json={
+            "mode": "ab_diff",
+            "box_folder_id": "folder-q4-vendor",
+            "file_ids": [],
+            "instruction": "Diff Q4 vendor invoices under Strict vs Standard policies.",
+            "policy_a": preset["branch_a"],
+            "policy_b": preset["branch_b"],
+            "use_connectors": {
+                "gemini": True,
+                "pinecone": True,
+                "deepgram": True,
+                "github": True,
+            },
+        },
+    )
+    assert create_resp.status_code == 202
+    created = create_resp.json()
+    run_id = created["run_id"]
+    assert created["stream_url"] == f"/api/runs/{run_id}/events"
+    assert created["checkpoint_pending"] is True
+
+    # Stream SSE to completion
+    sse_resp = await client.get(created["stream_url"])
+    assert sse_resp.status_code == 200
+    assert "text/event-stream" in sse_resp.headers["content-type"]
+    assert "plaintext_local" not in sse_resp.text
+    frames = _parse_sse_frames(sse_resp.text)
+    event_names = [name for name, _ in frames]
+    assert event_names == [
+        "checkpoint_created",
+        "box_pulled",
+        "fork_spawned",
+        "chamber_preflight",
+        "branch_completed",
+        "branch_completed",
+        "diff_ready",
+        "exfil_audit",
+        "fork_reaped",
+        "done",
+    ]
+    branch_events = [payload["branch"] for name, payload in frames if name == "branch_completed"]
+    assert branch_events == ["a", "b"]
+
+    # Reconnecting after completion replays all completed events identically
+    replay_resp = await client.get(created["stream_url"])
+    assert replay_resp.status_code == 200
+    replay_names = [name for name, _ in _parse_sse_frames(replay_resp.text)]
+    assert replay_names == event_names
+
+    # GET /api/runs/{run_id} returns full sanitized RunRecord
+    run_resp = await client.get(f"/api/runs/{run_id}")
+    assert run_resp.status_code == 200
+    assert "plaintext_local" not in run_resp.text
+    run_data = run_resp.json()
+    assert run_data["status"] == "ready_to_commit"
+    assert run_data["branch_a"] is not None
+    assert run_data["branch_b"] is not None
+    assert run_data["diff"]["summary"]["discrepancy_count"] >= 1
+    assert len(run_data["quarantined_injections"]) >= 1
+    assert run_data["quarantined_injections"][0]["reached_llm_bytes"] == 0
+    assert run_data["llm_summary"]["mode"] == "local_parity"
+
+
+@pytest.mark.asyncio
+async def test_run_single_mode_emits_only_branch_a(client: httpx.AsyncClient) -> None:
+    preset = (await client.get("/api/bootstrap")).json()["presets"][0]
+    resp = await client.post(
+        "/api/runs",
+        json={
+            "mode": "single",
+            "box_folder_id": "folder-q4-vendor",
+            "policy_a": preset["branch_a"],
+        },
+    )
+    assert resp.status_code == 202
+    run_id = resp.json()["run_id"]
+    sse_resp = await client.get(f"/api/runs/{run_id}/events")
+    frames = _parse_sse_frames(sse_resp.text)
+    branch_events = [payload["branch"] for name, payload in frames if name == "branch_completed"]
+    assert branch_events == ["a"]
+    run_data = (await client.get(f"/api/runs/{run_id}")).json()
+    assert run_data["branch_b"] is None
+
+
+@pytest.mark.asyncio
+async def test_sse_hub_emits_keepalive_heartbeat(tmp_path: Path) -> None:
+    db = ForklineDB(tmp_path / "hb.db")
+    db.create_run(
+        run_id="run-hb-1",
+        mode="single",
+        box_folder_id="folder-q4-vendor",
+        file_ids=[],
+        instruction="",
+        orchestrator_tier="local_parity",
+        runtime_mode="local_parity",
+        policy_a={"name": "Strict"},
+        policy_b=None,
+    )
+    hub = SSEHub(db, heartbeat_sec=0.05)
+
+    async def publisher() -> None:
+        await asyncio.sleep(0.13)
+        hub.publish("run-hb-1", "done", {"run_id": "run-hb-1", "status": "ready_to_commit"})
+
+    pub_task = asyncio.create_task(publisher())
+    chunks: list[str] = []
+    async for chunk in hub.stream("run-hb-1", heartbeat_sec=0.05):
+        chunks.append(chunk)
+    await pub_task
+
+    assert any(chunk == ": keepalive\n\n" for chunk in chunks)
+    assert any("event: done" in chunk for chunk in chunks)
+
+
+@pytest.mark.asyncio
+async def test_exports_csv_formula_neutralization_and_redacted_pdf(
+    client: httpx.AsyncClient,
+) -> None:
+    run_id = (await client.get("/api/bootstrap")).json()["latest_run"]["id"]
+
+    # Markdown export
+    md_resp = await client.get(f"/api/runs/{run_id}/export?format=md&branch=a")
+    assert md_resp.status_code == 200
+    assert "attachment;" in md_resp.headers["content-disposition"]
+    assert md_resp.headers["cache-control"] == "no-store"
+    assert b"Forkline Audit Dossier" in md_resp.content
+
+    # CSV export with formula neutralization
+    csv_resp = await client.get(f"/api/runs/{run_id}/export?format=csv&branch=a")
+    assert csv_resp.status_code == 200
+    assert "attachment;" in csv_resp.headers["content-disposition"]
+    assert "'=HYPERLINK" in csv_resp.text
+    assert ",=HYPERLINK" not in csv_resp.text
+
+    # Direct sanitizer edge cases (=, +, -, @, leading whitespace)
+    neutralized = neutralize_csv_text(
+        "col1,col2,col3,col4,col5\n=CMD(),+1+1,-2+3,@SUM(A1), =EVIL()\n"
+    )
+    assert "'=CMD()" in neutralized
+    assert "'+1+1" in neutralized
+    assert "'-2+3" in neutralized
+    assert "'@SUM(A1)" in neutralized
+    assert "' =EVIL()" in neutralized
+
+    # JSON export has zero plaintext_local
+    json_resp = await client.get(f"/api/runs/{run_id}/export?format=json&branch=a")
+    assert json_resp.status_code == 200
+    assert "plaintext_local" not in json_resp.text
+
+    # Redacted PDF export returns real PDF bytes with zero raw PII
+    pdf_resp = await client.get(f"/api/runs/{run_id}/export?format=redacted_pdf&branch=a")
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.headers["content-type"] == "application/pdf"
+    assert pdf_resp.content.startswith(b"%PDF-1.4")
+    assert b"DE89370400440532013000" not in pdf_resp.content
+    assert b"123-45-6789" not in pdf_resp.content
+
+
+@pytest.mark.asyncio
+async def test_spa_fallback_and_api_404_isolation(client: httpx.AsyncClient) -> None:
+    root_resp = await client.get("/")
+    assert root_resp.status_code == 200
+    assert "Forkline SPA" in root_resp.text
+    assert "default-src 'self'" in root_resp.headers["content-security-policy"]
+
+    deep_resp = await client.get("/console/runs/123")
+    assert deep_resp.status_code == 200
+    assert "Forkline SPA" in deep_resp.text
+
+    asset_resp = await client.get("/app.js")
+    assert asset_resp.status_code == 200
+    assert "console.log('forkline')" in asset_resp.text
+
+    missing_api = await client.get("/api/does-not-exist")
+    assert missing_api.status_code == 404
+    assert re.search(r"not found", missing_api.text, re.IGNORECASE)
