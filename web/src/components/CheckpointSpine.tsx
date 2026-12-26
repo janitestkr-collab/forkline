@@ -74,9 +74,14 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
     setUnreadCount(0);
   };
 
-  const activeCp = checkpoints.find((cp) => cp.active) ?? checkpoints[0] ?? null;
+  const activeIndex = checkpoints.findIndex((cp) => cp.active);
+  const activeCp = activeIndex >= 0 ? checkpoints[activeIndex] : (checkpoints[0] ?? null);
   const visibleCheckpoints =
-    showAllCheckpoints || checkpoints.length <= 3 ? checkpoints : checkpoints.slice(0, 3);
+    showAllCheckpoints || checkpoints.length <= 3
+      ? checkpoints
+      : activeCp && activeIndex >= 3
+        ? [...checkpoints.slice(0, 2), activeCp]
+        : checkpoints.slice(0, 3);
   const hiddenCpCount = Math.max(0, checkpoints.length - visibleCheckpoints.length);
 
   const policyAName = activeRun?.policy_a.name ?? 'Strict Audit';
@@ -175,7 +180,7 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
                         <li className="spine-branch-item">
                           <span className="spine-branch-name mono-id">fork-b</span>
                           <span className="spine-branch-policy">{policyBName}</span>
-                          <span className="chip mono-id">fork-b</span>
+                          <span className="chip">isolated · Branch B</span>
                         </li>
                       ) : null}
                     </ul>

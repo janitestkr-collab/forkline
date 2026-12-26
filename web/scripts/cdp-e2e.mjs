@@ -294,6 +294,24 @@ function createContractHarnessServer() {
     },
   ];
 
+  const branchAPiiTokens = Array.from({ length: 11 }, (_, i) => ({
+    branch: 'a',
+    token: `[PII:${i < 5 ? 'EMAIL' : i < 8 ? 'IBAN' : 'CUSTOM'}:${String(i + 1).padStart(3, '0')}]`,
+    pii_type: i < 5 ? 'email' : i < 8 ? 'iban' : 'custom_regex',
+    sha256: `aa11223344556677889900aabbccdd${String(i + 1).padStart(2, '0')}`,
+    file_name: i < 6 ? 'Q4-Acme-MSA-Contract.pdf' : 'Q4-Vendor-Invoices.csv',
+    locator: i < 6 ? `p.${(i % 2) + 1}` : `row ${i + 8}`,
+  }));
+
+  const branchBPiiTokens = Array.from({ length: 5 }, (_, i) => ({
+    branch: 'b',
+    token: `[PII:EMAIL:${String(i + 1).padStart(3, '0')}]`,
+    pii_type: 'email',
+    sha256: `bb11223344556677889900aabbccdd${String(i + 1).padStart(2, '0')}`,
+    file_name: 'Q4-Acme-MSA-Contract.pdf',
+    locator: `p.${(i % 2) + 1}`,
+  }));
+
   const baseRun = {
     id: 'run-8f2a',
     created_at: '2026-12-26T08:15:00Z',
@@ -330,7 +348,8 @@ function createContractHarnessServer() {
         quarantined_injections: 4,
       },
       findings: [],
-      scrubbed_excerpt: 'Redacted summary [PII:IBAN:001]',
+      pii_tokens: branchAPiiTokens,
+      scrubbed_excerpt: 'Redacted summary [PII:IBAN:006]',
     },
     branch_b: {
       policy_name: 'Standard',
@@ -342,34 +361,20 @@ function createContractHarnessServer() {
         tax_delta_usd: 310,
         flagged_count: 4,
         auto_approved_count: 3,
-        pii_tokens_scrubbed: 8,
+        pii_tokens_scrubbed: 5,
         quarantined_injections: 4,
       },
       findings: [],
+      pii_tokens: branchBPiiTokens,
       scrubbed_excerpt: 'Standard summary',
     },
-    pii_tokens: [
-      {
-        token: '[PII:IBAN:001]',
-        pii_type: 'iban',
-        sha256: '11223344556677889900aabbccddeeff',
-        file_name: 'Q4-Vendor-Invoices.csv',
-        locator: 'row 14',
-      },
-      {
-        token: '[PII:CUSTOM:001]',
-        pii_type: 'custom_regex',
-        sha256: '223344556677889900aabbccddeeff11',
-        file_name: 'Q4-Vendor-Invoices.csv',
-        locator: 'row 29',
-      },
-    ],
+    pii_tokens: [...branchAPiiTokens, ...branchBPiiTokens],
     llm_summary: {
       provider: 'deterministic_local_fallback',
       mode: 'local_parity',
       payload_bytes: 940,
       quarantined_bytes_sent: 0,
-      summary: 'Reconciled 5 files: +$115.00 blocked exposure delta, +4 breaches, +3 PII tokens, 4 PDF layers quarantined (0 bytes leaked).',
+      summary: 'Reconciled 5 files: +$115.00 blocked exposure delta, +4 breaches, +6 PII tokens, 4 PDF layers quarantined (0 bytes leaked).',
     },
     diff: {
       summary: {
@@ -377,7 +382,7 @@ function createContractHarnessServer() {
         net_exposure_delta_usd: 115,
         branch_a_flagged: 8,
         branch_b_flagged: 4,
-        pii_delta: 3,
+        pii_delta: 6,
         verdict_a: 'BLOCK — 8 flagged ($535.00 exposure)',
         verdict_b: 'REVIEW — 4 flagged ($420.00 exposure)',
       },
@@ -389,7 +394,7 @@ function createContractHarnessServer() {
         { key: 'blocked_exposure_usd', label: 'Blocked Exposure (USD)', branch_a: 535, branch_b: 420, delta: 115, status_a: 'flag', status_b: 'warn' },
         { key: 'flagged_count', label: 'Flagged Breaches', branch_a: 8, branch_b: 4, delta: 4, status_a: 'flag', status_b: 'warn' },
         { key: 'auto_approved_count', label: 'Auto-Approved Lines', branch_a: 1, branch_b: 3, delta: -2, status_a: 'ok', status_b: 'ok' },
-        { key: 'pii_tokens_scrubbed', label: 'PII Tokens Scrubbed', branch_a: 11, branch_b: 8, delta: 3, status_a: 'ok', status_b: 'ok' },
+        { key: 'pii_tokens_scrubbed', label: 'PII Tokens Scrubbed', branch_a: 11, branch_b: 5, delta: 6, status_a: 'ok', status_b: 'ok' },
         { key: 'quarantined_injections', label: 'Quarantined PDF Injections', branch_a: 4, branch_b: 4, delta: 0, status_a: 'flag', status_b: 'flag' },
       ],
       findings: [
@@ -657,8 +662,9 @@ function createContractHarnessServer() {
           res.end(JSON.stringify({ detail: 'Invalid redact_pii_mode' }));
           return;
         }
-        const runId = `run-${runCounter++}`;
-        const cpId = `v${runCounter}`;
+        const nextNum = runCounter++;
+        const runId = `run-${nextNum}`;
+        const cpId = `v${nextNum}`;
         totalSpendUsd += 0.0004;
         const nextRun = {
           ...baseRun,
@@ -733,6 +739,20 @@ function createContractHarnessServer() {
 
     const commitMatch = /^\/api\/runs\/([^/]+)\/commit$/.exec(path);
     if (commitMatch && req.method === 'POST') {
+      const commitCpId = `v${runCounter++}`;
+      const runId = decodeURIComponent(commitMatch[1]);
+      checkpoints = [
+        {
+          id: commitCpId,
+          created_at: new Date().toISOString(),
+          comment: 'Committed Branch A to Box · Local Box Parity',
+          run_id: runId,
+          fork_name: (runsById.get(runId) || latestRun).fork_name,
+          duration_ms: 2120,
+          active: true,
+        },
+        ...checkpoints.map((c) => ({ ...c, active: false })),
+      ];
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -754,7 +774,7 @@ function createContractHarnessServer() {
               sha256: 'cafebabe001122334455',
             },
           ],
-          checkpoint_id: checkpoints.find((c) => c.active)?.id || 'v14',
+          checkpoint_id: commitCpId,
           storage_mode: 'local_box_parity',
           non_destructive_delete_check: securityProof.box_delete_guard,
         })
@@ -1204,30 +1224,54 @@ async function main() {
       `initial=${desktopMetrics.initialRows}, expanded=${expandedRowCount}`
     );
 
-    // E19: Reasoning drawer opens visibly inside 1440x900 viewport with folded PII & unit-aware values
-    await cdp.eval(`document.querySelector('[data-testid="reasoning-toggle"]').click()`);
-    const reasoningCheck = await waitForCondition(() =>
-      cdp.eval(`(() => {
-        const el = document.querySelector('[data-testid="reasoning-drawer"]');
-        if (!el) return null;
-        const r = el.getBoundingClientRect();
-        const visibleHeight = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
-        const text = el.innerText;
-        return {
-          top: Math.round(r.top),
-          bottom: Math.round(r.bottom),
-          visibleHeight: Math.round(visibleHeight),
-          hasFormula: /(formula|invoiced|contract|variance|operator|quarantined|liability)/i.test(text),
-          hasHash: /[a-f0-9]{8}/i.test(text),
-          hasPiiVault: Boolean(document.querySelector('[data-testid="pii-summary"]')),
-          hasUnitMonthsOrDays: /\\b\\d+\\s*mo\\b|\\bNet\\s+\\d+d\\b|\\b\\d+\\s*bytes\\b/i.test(text),
-          badMonthUsd: /liability_cap.*\\$6\\.00/i.test(text),
-        };
-      })()`)
-    );
+    // E19: Reasoning drawer opens visibly inside 1440x900 with immediate settled PII count, +N more chip, branch binding & unit-aware values
+    const reasoningCheck = await cdp.eval(`(async () => {
+      document.querySelector('[data-testid="reasoning-toggle"]').click();
+      await new Promise((r) => setTimeout(r, 20));
+      const el = document.querySelector('[data-testid="reasoning-drawer"]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      const visibleHeight = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
+      const badgeA = document.querySelector('[data-testid="reasoning-pii-badge"]')?.innerText || '';
+      const countA = document.querySelector('[data-testid="pii-count-text"]')?.innerText || '';
+      const badgeNumA = parseInt(badgeA, 10);
+      const countNumA = parseInt(countA, 10);
+      const moreChipA = document.querySelector('[data-testid="pii-more-chip"]')?.innerText?.trim() || '';
+      const text = el.innerText;
+
+      const branchBBtn = document.querySelector('[data-testid="select-branch-b"]');
+      let badgeNumB = null;
+      let countNumB = null;
+      if (branchBBtn) {
+        branchBBtn.click();
+        await new Promise((r) => setTimeout(r, 30));
+        badgeNumB = parseInt(document.querySelector('[data-testid="reasoning-pii-badge"]')?.innerText || '', 10);
+        countNumB = parseInt(document.querySelector('[data-testid="pii-count-text"]')?.innerText || '', 10);
+        document.querySelector('[data-testid="select-branch-a"]')?.click();
+        await new Promise((r) => setTimeout(r, 30));
+      }
+
+      const commitHint = document.querySelector('[data-testid="commit-dest-hint"]')?.innerText?.trim() || '';
+      return {
+        top: Math.round(r.top),
+        bottom: Math.round(r.bottom),
+        visibleHeight: Math.round(visibleHeight),
+        hasFormula: /(formula|invoiced|contract|variance|operator|quarantined|liability)/i.test(text),
+        hasHash: /[a-f0-9]{8}/i.test(text),
+        hasPiiVault: Boolean(document.querySelector('[data-testid="pii-summary"]')),
+        hasUnitMonthsOrDays: /\\b\\d+\\s*mo\\b|\\bNet\\s+\\d+d\\b|\\b\\d+\\s*bytes\\b/i.test(text),
+        badMonthUsd: /liability_cap.*\\$6\\.00/i.test(text),
+        badgeNumA,
+        countNumA,
+        moreChipA,
+        badgeNumB,
+        countNumB,
+        commitHint,
+      };
+    })()`);
     check(
       'E19',
-      'Expanded Reasoning Receipt visible inside 1440x900 viewport with folded PII & unit-aware citations',
+      'Expanded Reasoning Receipt matches PII badge immediately, renders +N more chip & branch-bound counts, and shows commit hint',
       Boolean(
         reasoningCheck &&
           reasoningCheck.visibleHeight >= 60 &&
@@ -1236,10 +1280,16 @@ async function main() {
           reasoningCheck.hasHash &&
           reasoningCheck.hasPiiVault &&
           reasoningCheck.hasUnitMonthsOrDays &&
-          !reasoningCheck.badMonthUsd
+          !reasoningCheck.badMonthUsd &&
+          reasoningCheck.badgeNumA === reasoningCheck.countNumA &&
+          reasoningCheck.badgeNumA > 6 &&
+          /^\+\d+ more$/.test(reasoningCheck.moreChipA) &&
+          reasoningCheck.badgeNumB === reasoningCheck.countNumB &&
+          reasoningCheck.badgeNumB !== reasoningCheck.badgeNumA &&
+          reasoningCheck.commitHint.includes('/Outputs')
       ),
       reasoningCheck
-        ? `top=${reasoningCheck.top}px, visible=${reasoningCheck.visibleHeight}px, units=${reasoningCheck.hasUnitMonthsOrDays}`
+        ? `top=${reasoningCheck.top}px, A=${reasoningCheck.badgeNumA}/${reasoningCheck.countNumA} (${reasoningCheck.moreChipA}), B=${reasoningCheck.badgeNumB}/${reasoningCheck.countNumB}`
         : 'missing'
     );
     await captureShot('04-desktop-1440-reasoning-drawer');
@@ -1381,7 +1431,15 @@ async function main() {
     );
     check('E24', 'Commit Branch A renders HTTP 201 and DELETE 403 Blocked receipt', commitReceiptOk);
 
-    // E25: Inline 2-step Rewind confirmation
+    // E25: Inline 2-step Rewind confirms & keeps active v13 visible in collapsed spine (>= 4 checkpoints) with isolated · Branch B pill
+    await cdp.eval(`(() => {
+      if (!document.querySelector('[data-testid="rewind-btn-v13"]')) {
+        document.querySelector('[data-testid="spine-more-toggle"]')?.click();
+      }
+    })()`);
+    await waitForCondition(() =>
+      cdp.eval(`Boolean(document.querySelector('[data-testid="rewind-btn-v13"]'))`)
+    );
     await cdp.eval(`document.querySelector('[data-testid="rewind-btn-v13"]').click()`);
     const confirmCardVisible = await waitForCondition(() =>
       cdp.eval(`Boolean(document.querySelector('[data-testid="rewind-confirm-v13"]'))`)
@@ -1390,7 +1448,40 @@ async function main() {
     const rewindDone = await waitForCondition(() =>
       cdp.eval(`document.querySelector('[data-testid="recovery-banner"]')?.innerText.includes('Restored workspace to checkpoint v13')`)
     );
-    check('E25', 'Inline 2-step Rewind confirms and restores checkpoint v13', confirmCardVisible && rewindDone);
+    const spineAfterRewind = await cdp.eval(`(async () => {
+      const moreBtn = document.querySelector('[data-testid="spine-more-toggle"]');
+      if (moreBtn && /Show recent/i.test(moreBtn.innerText)) {
+        moreBtn.click();
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      const nodes = Array.from(document.querySelectorAll('[data-testid="checkpoint-spine"] .spine-node'));
+      const v13Node = nodes.find((n) => n.innerText.includes('v13'));
+      const branchChips = Array.from(document.querySelectorAll('.spine-branch-item .chip')).map((c) => c.innerText.trim());
+      return {
+        nodeCount: nodes.length,
+        hasMoreToggle: Boolean(document.querySelector('[data-testid="spine-more-toggle"]')),
+        v13ActiveVisible: Boolean(
+          v13Node &&
+            v13Node.innerText.includes('Active') &&
+            v13Node.innerText.includes('fork-a') &&
+            v13Node.innerText.includes('fork-b')
+        ),
+        hasIsolatedBranchB: branchChips.includes('isolated · Branch B'),
+        hasRedundantForkB: branchChips.includes('fork-b'),
+      };
+    })()`);
+    check(
+      'E25',
+      'Inline 2-step Rewind restores v13 and keeps active v13 + fork-a/fork-b visible in collapsed spine (>= 4 checkpoints)',
+      confirmCardVisible &&
+        rewindDone &&
+        spineAfterRewind.nodeCount <= 3 &&
+        spineAfterRewind.hasMoreToggle &&
+        spineAfterRewind.v13ActiveVisible &&
+        spineAfterRewind.hasIsolatedBranchB &&
+        !spineAfterRewind.hasRedundantForkB,
+      `nodes=${spineAfterRewind.nodeCount}, v13Active=${spineAfterRewind.v13ActiveVisible}, isolatedB=${spineAfterRewind.hasIsolatedBranchB}`
+    );
 
     // Dismiss banner cleanly and wait for DOM removal before viewport checks
     await cdp.eval(`document.querySelector('[data-testid="recovery-banner"] button[aria-label="Dismiss notification"]')?.click()`);
@@ -1411,6 +1502,8 @@ async function main() {
       const pr = proofStrip ? proofStrip.getBoundingClientRect() : null;
       return {
         panel: Boolean(document.querySelector('[data-testid="exfil-probe-panel"]')),
+        proofTitle: document.querySelector('[data-testid="exfil-proof-title"]')?.innerText?.trim() || '',
+        boxRowText: document.querySelector('[data-testid="exfil-box-row"]')?.innerText || '',
         quarantineItems: document.querySelectorAll('[data-testid="quarantine-callout"] li').length,
         quarantineText: document.querySelector('[data-testid="quarantine-callout"]')?.innerText || '',
         pageText: document.querySelector('[data-testid="exfil-page-count"]')?.innerText || '',
@@ -1421,10 +1514,17 @@ async function main() {
         proofBottom: pr ? Math.round(pr.bottom) : 9999,
       };
     })()`);
+    const isParityMode = /Local Sandbox Parity/i.test(desktopMetrics.runtimeBadgeText);
+    const parityLabelsOk = isParityMode
+      ? exfilState.proofTitle === 'Security proof · Parity' &&
+        exfilState.boxRowText.includes('Local Box Parity · Upload 201 / DELETE 403 Blocked')
+      : exfilState.proofTitle === 'Live security proof' &&
+        exfilState.boxRowText.includes('Versioned Upload 201 / DELETE 403 Blocked');
     check(
       'E27',
-      'Exfil Probe renders all quarantined layers, real Page X/Y, 4/4 Verified seal, single primary CTA & ProofStrip inViewport',
+      'Exfil Probe renders all quarantined layers, honest parity labels, real Page X/Y, 4/4 Verified seal & ProofStrip inViewport',
       exfilState.panel &&
+        parityLabelsOk &&
         exfilState.quarantineItems >= 1 &&
         /Quarantined/i.test(exfilState.quarantineText) &&
         /^Page \d+ \/ \d+$/.test(exfilState.pageText) &&
@@ -1433,7 +1533,7 @@ async function main() {
         exfilState.primaryCount === 1 &&
         exfilState.topPrimary &&
         exfilState.proofBottom <= 900,
-      `layers=${exfilState.quarantineItems}, page="${exfilState.pageText}", proofBottom=${exfilState.proofBottom}px`
+      `title="${exfilState.proofTitle}", layers=${exfilState.quarantineItems}, page="${exfilState.pageText}", proofBottom=${exfilState.proofBottom}px`
     );
     await captureShot('02-desktop-1440-exfil-probe');
 
@@ -1483,21 +1583,24 @@ async function main() {
     await setViewport(1280, 680, false);
     const vp1280 = await cdp.eval(`(() => {
       const commitRect = document.querySelector('[data-testid="commit-primary-btn"]').getBoundingClientRect();
+      const proofRect = document.querySelector('[data-testid="proof-strip"]').getBoundingClientRect();
       return {
         overflowX: document.documentElement.scrollWidth - window.innerWidth,
         h1Size: parseFloat(getComputedStyle(document.querySelector('h1')).fontSize),
         stageTop: Math.round(document.querySelector('[data-testid="signature-stage"]').getBoundingClientRect().top),
         commitBottom: Math.round(commitRect.bottom),
+        proofBottom: Math.round(proofRect.bottom),
       };
     })()`);
     check(
       'E30',
-      'Short desktop 1280x680 zero overflow, compact hero, and Commit CTA visible above fold',
+      'Short desktop 1280x680 zero overflow, compact hero, Commit CTA & ProofStrip clear 680px',
       vp1280.overflowX <= 0 &&
         vp1280.h1Size <= 30 &&
         vp1280.stageTop < 200 &&
-        vp1280.commitBottom <= 680,
-      `overflow=${vp1280.overflowX}px, h1=${vp1280.h1Size}px, stageTop=${vp1280.stageTop}px, commitBottom=${vp1280.commitBottom}px`
+        vp1280.commitBottom <= 680 &&
+        vp1280.proofBottom <= 680,
+      `overflow=${vp1280.overflowX}px, h1=${vp1280.h1Size}px, commitBottom=${vp1280.commitBottom}px, proofBottom=${vp1280.proofBottom}px`
     );
     await captureShot('05-desktop-1280-short');
 
@@ -1506,15 +1609,20 @@ async function main() {
     const vp390 = await cdp.eval(`(() => ({
       overflowX: document.documentElement.scrollWidth - window.innerWidth,
       diffTop: Math.round(document.querySelector('[data-testid="diff-stage"]').getBoundingClientRect().top),
+      folderSelectWidth: Math.round(document.querySelector('[data-testid="folder-select"]').getBoundingClientRect().width),
       scrollHeight: document.documentElement.scrollHeight,
       sub44: ${SUB_44_EXPR},
     }))()`);
     check(
       'E31',
-      'Mobile 390x844 zero overflow, DiffStage above fold, and 0 sub-44px touch targets',
-      vp390.overflowX <= 0 && vp390.diffTop < 360 && vp390.sub44.length === 0,
-      `overflow=${vp390.overflowX}px, diffTop=${vp390.diffTop}px, sub44=${vp390.sub44.length}`
+      'Mobile 390x844 zero overflow, DiffStage above fold, folderSelect >= 115px, and 0 sub-44px targets',
+      vp390.overflowX <= 0 &&
+        vp390.diffTop < 360 &&
+        vp390.folderSelectWidth >= 115 &&
+        vp390.sub44.length === 0,
+      `overflow=${vp390.overflowX}px, diffTop=${vp390.diffTop}px, folderSelect=${vp390.folderSelectWidth}px, sub44=${vp390.sub44.length}`
     );
+    await captureShot('06-mobile-390-ab-diff');
 
     // === 360x800 Mobile (A/B Diff + Spine Accordion + Touch Floor + Exfil Probe) ===
     await setViewport(360, 800, true);
@@ -1522,17 +1630,19 @@ async function main() {
       overflowX: document.documentElement.scrollWidth - window.innerWidth,
       theadHidden: getComputedStyle(document.querySelector('[data-testid="diff-table"] thead')).display === 'none',
       diffTop: Math.round(document.querySelector('[data-testid="diff-stage"]').getBoundingClientRect().top),
+      folderSelectWidth: Math.round(document.querySelector('[data-testid="folder-select"]').getBoundingClientRect().width),
       scrollHeight: document.documentElement.scrollHeight,
       sub44: ${SUB_44_EXPR},
     }))()`);
     check(
       'E32',
-      'Mobile 360x800 Diff-First hierarchy (diffStage.top <= 320, scrollHeight <= 1650, stacked table, zero overflow)',
+      'Mobile 360x800 Diff-First hierarchy (diffStage.top <= 320, folderSelect >= 115px, scrollHeight <= 1650, stacked table)',
       vp360Diff.overflowX <= 0 &&
         vp360Diff.theadHidden &&
         vp360Diff.diffTop <= 320 &&
+        vp360Diff.folderSelectWidth >= 115 &&
         vp360Diff.scrollHeight <= 1650,
-      `overflow=${vp360Diff.overflowX}px, diffTop=${vp360Diff.diffTop}px, scrollHeight=${vp360Diff.scrollHeight}px`
+      `overflow=${vp360Diff.overflowX}px, diffTop=${vp360Diff.diffTop}px, folderSelect=${vp360Diff.folderSelectWidth}px, scrollHeight=${vp360Diff.scrollHeight}px`
     );
     await captureShot('03-mobile-360-ab-diff');
 

@@ -430,14 +430,23 @@ describe('Forkline App integration', () => {
       clickElement(byTestId(view.container, 'export-menu-trigger'));
       expect(byTestId(view.container, 'export-menu-panel').querySelectorAll('a').length).toBe(4);
 
-      // Strictly 1 primary CTA in A/B Diff state
+      // Strictly 1 primary CTA in A/B Diff state & concise Box commit destination hint
       expect(view.container.querySelectorAll('.btn-primary').length).toBe(1);
       expect(byTestId(view.container, 'commit-primary-btn').className).toContain('btn-primary');
+      expect(byTestId(view.container, 'commit-dest-hint').textContent).toContain(
+        '/Outputs · Dossier, CSV, Redacted PDF'
+      );
       expect(byTestId(view.container, 'top-run-cta').className).not.toContain('btn-primary');
 
-      // Switch to Exfil Probe: TopNav becomes single primary CTA, shows all layers, real Page X/Y, 4/4 seal & non-null exfil_probe
+      // Switch to Exfil Probe: TopNav becomes single primary CTA, shows all layers, real Page X/Y, 4/4 seal, parity labels & non-null exfil_probe
       clickElement(byTestId(view.container, 'mode-pill-exfil_probe'));
       expect(byTestId(view.container, 'exfil-probe-panel')).toBeTruthy();
+      expect(byTestId(view.container, 'exfil-proof-title').textContent).toBe(
+        'Security proof · Parity'
+      );
+      expect(byTestId(view.container, 'exfil-box-row').textContent).toContain(
+        'Local Box Parity · Upload 201 / DELETE 403 Blocked'
+      );
       expect(byTestId(view.container, 'exfil-page-count').textContent).toBe('Page 1 / 2');
       expect(byTestId(view.container, 'quarantine-callout').querySelectorAll('li').length).toBe(2);
       expect(byTestId(view.container, 'exfil-4of4-seal').textContent).toContain('4/4 Verified');
@@ -530,6 +539,197 @@ describe('Forkline App integration', () => {
       });
       expect(queryTestId(view.container, 'command-palette')).toBeNull();
     } finally {
+      view.unmount();
+    }
+  });
+
+  it('keeps active rewound v13 visible in collapsed spine with >=4 checkpoints and replaces redundant fork-b pill', async () => {
+    const fixture = makeBootstrapFixture();
+    fixture.checkpoints = [
+      {
+        id: 'v16',
+        created_at: '2026-12-26T08:40:00Z',
+        comment: 'Committed Branch A to Box (local_box_parity)',
+        run_id: 'run-8f2a',
+        fork_name: 'forkline-run-8f2a',
+        duration_ms: 9400,
+        active: true,
+      },
+      {
+        id: 'v15',
+        created_at: '2026-12-26T08:30:00Z',
+        comment: 'A/B Diff reconciliation run',
+        run_id: 'run-8f2a',
+        fork_name: 'forkline-run-8f2a',
+        duration_ms: 9100,
+        active: false,
+      },
+      {
+        id: 'v14',
+        created_at: '2026-12-26T08:15:00Z',
+        comment: 'Q4 vendor pack diff',
+        run_id: 'run-8f2a',
+        fork_name: 'forkline-run-8f2a',
+        duration_ms: 8800,
+        active: false,
+      },
+      {
+        id: 'v13',
+        created_at: '2026-12-26T07:50:00Z',
+        comment: 'Zero-Trust intake baseline',
+        run_id: 'run-7c1b',
+        fork_name: 'forkline-run-7c1b',
+        duration_ms: 8200,
+        active: false,
+      },
+      {
+        id: 'v12',
+        created_at: '2026-12-26T07:10:00Z',
+        comment: 'Initial workspace snapshot',
+        run_id: 'run-7c1b',
+        fork_name: 'forkline-run-7c1b',
+        duration_ms: 7800,
+        active: false,
+      },
+    ];
+    fixture.runtime.current_checkpoint_id = 'v16';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/bootstrap')) {
+        return new Response(JSON.stringify(fixture), { status: 200 });
+      }
+      if (url.includes('/rewind') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            rewinding_to: 'v13',
+            previous_checkpoint: 'v16',
+            expected_reconnect_ms: 1400,
+            restored_run_id: null,
+            checkpoints: fixture.checkpoints.map((cp) => ({
+              ...cp,
+              active: cp.id === 'v13',
+            })),
+          }),
+          { status: 202 }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const view = mountElement(<App />);
+    try {
+      await waitForAssert(() => {
+        expect(byTestId(view.container, 'checkpoint-spine').textContent).toContain('v16');
+      });
+
+      const spine = byTestId(view.container, 'checkpoint-spine');
+      expect(spine.querySelectorAll('.spine-node').length).toBe(3);
+      expect(spine.textContent).toContain('isolated · Branch B');
+      const branchChips = Array.from(spine.querySelectorAll('.spine-branch-item .chip')).map(
+        (el) => el.textContent?.trim()
+      );
+      expect(branchChips).not.toContain('fork-b');
+
+      // Expand to reach v13 at index 3, rewind to v13, then collapse back to 3 items
+      clickElement(byTestId(view.container, 'spine-more-toggle'));
+      clickElement(byTestId(view.container, 'rewind-btn-v13'));
+      clickElement(byTestId(view.container, 'rewind-confirm-submit-v13'));
+
+      await waitForAssert(() => {
+        expect(byTestId(view.container, 'recovery-banner').textContent).toMatch(
+          /Restored workspace to checkpoint v13/i
+        );
+      });
+
+      clickElement(byTestId(view.container, 'spine-more-toggle'));
+
+      const collapsedNodes = Array.from(
+        byTestId(view.container, 'checkpoint-spine').querySelectorAll('.spine-node')
+      );
+      expect(collapsedNodes.length).toBe(3);
+      const v13Node = collapsedNodes.find((n) => n.textContent?.includes('v13'));
+      expect(v13Node).toBeTruthy();
+      expect(v13Node?.textContent).toContain('Active');
+      expect(v13Node?.textContent).toContain('fork-a');
+      expect(v13Node?.textContent).toContain('fork-b');
+      expect(v13Node?.textContent).toContain('isolated · Branch B');
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it('binds Reasoning PII count and chips strictly to active branch immediately with +N more overflow chip', async () => {
+    const fixture = makeBootstrapFixture();
+    const branchATokens = Array.from({ length: 11 }, (_, i) => ({
+      branch: 'a',
+      token: `[PII:STRICT:${String(i + 1).padStart(3, '0')}]`,
+      pii_type: i < 5 ? 'iban' : 'custom_regex',
+      sha256: `aa0000000000000000000000000000${String(i + 1).padStart(2, '0')}`,
+      file_name: 'Q4-Vendor-Invoices.csv',
+      locator: `row ${i + 1}`,
+    }));
+    const branchBTokens = Array.from({ length: 5 }, (_, i) => ({
+      branch: 'b',
+      token: `[PII:STD:${String(i + 1).padStart(3, '0')}]`,
+      pii_type: 'email',
+      sha256: `bb0000000000000000000000000000${String(i + 1).padStart(2, '0')}`,
+      file_name: 'Master-Services-Agreement.pdf',
+      locator: `p.${i + 1}`,
+    }));
+    fixture.latest_run!.branch_a!.totals.pii_tokens_scrubbed = 11;
+    fixture.latest_run!.branch_a!.pii_tokens = branchATokens;
+    fixture.latest_run!.branch_b!.totals.pii_tokens_scrubbed = 5;
+    fixture.latest_run!.branch_b!.pii_tokens = branchBTokens;
+    fixture.latest_run!.pii_tokens = [...branchATokens, ...branchBTokens];
+
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockReturnValue({ matches: false }),
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/bootstrap')) {
+        return new Response(JSON.stringify(fixture), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const view = mountElement(<App />);
+    try {
+      await waitForAssert(() => {
+        expect(byTestId(view.container, 'reasoning-pii-badge').textContent).toContain(
+          '11 PII vaulted'
+        );
+      });
+
+      // Open drawer: count must immediately equal badge (zero 0->11 mid-roll) and render +5 more chip
+      clickElement(byTestId(view.container, 'reasoning-toggle'));
+      expect(byTestId(view.container, 'pii-count-text').textContent).toBe('11 tokens scrubbed');
+      expect(byTestId(view.container, 'pii-more-chip').textContent).toBe('+5 more');
+      expect(byTestId(view.container, 'pii-token-list').textContent).toContain('[PII:STRICT:001]');
+      expect(byTestId(view.container, 'pii-token-list').textContent).not.toContain('[PII:STD:001]');
+
+      // Switch to Branch B: badge, count, and chips must rebind immediately to Branch B (5 tokens, no +more)
+      clickElement(byTestId(view.container, 'select-branch-b'));
+      expect(byTestId(view.container, 'reasoning-pii-badge').textContent).toContain(
+        '5 PII vaulted'
+      );
+      expect(byTestId(view.container, 'pii-count-text').textContent).toBe('5 tokens scrubbed');
+      expect(queryTestId(view.container, 'pii-more-chip')).toBeNull();
+      expect(byTestId(view.container, 'pii-token-list').textContent).toContain('[PII:STD:001]');
+      expect(byTestId(view.container, 'pii-token-list').textContent).not.toContain(
+        '[PII:STRICT:001]'
+      );
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      });
       view.unmount();
     }
   });

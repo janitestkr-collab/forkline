@@ -1710,6 +1710,16 @@ kbd {
   gap: var(--fl-s-2);
 }
 
+.commit-dest-hint {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--fl-ink-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .paired-cta-group--single {
   margin-left: auto;
   display: flex;
@@ -2223,7 +2233,7 @@ kbd {
   }
 
   .hero-header {
-    margin-bottom: var(--fl-s-2);
+    margin-bottom: var(--fl-s-1);
   }
 
   .hero-title {
@@ -2232,16 +2242,47 @@ kbd {
   }
 
   .console-stage {
-    min-height: 448px;
+    min-height: 400px;
+  }
+
+  .command-strip {
+    padding: var(--fl-s-1) var(--fl-s-4);
   }
 
   .stage-split {
-    min-height: 392px;
+    min-height: 348px;
   }
 
   .spine-rail,
   .diff-stage {
     padding: var(--fl-s-3) var(--fl-s-4);
+    gap: var(--fl-s-2);
+  }
+
+  .spine-body,
+  .spine-list,
+  .spine-branches {
+    gap: var(--fl-s-1);
+  }
+
+  .spine-branches {
+    margin: 0;
+  }
+
+  .section-heading-row {
+    margin-bottom: var(--fl-s-2);
+  }
+
+  .rail-section {
+    padding-top: var(--fl-s-2);
+  }
+
+  .stream-log {
+    max-height: 80px;
+  }
+
+  .stage-footer-bar {
+    padding-top: var(--fl-s-2);
   }
 
   .diff-table th,
@@ -2252,6 +2293,11 @@ kbd {
 
   .reasoning-drawer {
     max-height: 160px;
+  }
+
+  .proof-strip {
+    margin-top: var(--fl-s-2);
+    padding: 0;
   }
 
   .proof-row {
@@ -2389,7 +2435,8 @@ kbd {
   }
 
   .folder-select-wrap {
-    flex: 1 1 140px;
+    flex: 1 1 190px;
+    min-width: 190px;
     min-height: 44px;
     padding: 0 var(--fl-s-2);
   }

@@ -92,16 +92,35 @@ export const DiffStage: FC<DiffStageProps> = ({
   const [reasoningOpen, setReasoningOpen] = useState(false);
   const [showAllMetrics, setShowAllMetrics] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
-  const previousCountRef = useRef<number>(0);
   const piiCountRef = useRef<HTMLSpanElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
 
+  const isSingle = mode === 'single';
+  const effectiveBranch: 'a' | 'b' = isSingle ? 'a' : selectedBranch;
+
   const metrics: DiffMetricRow[] = run?.diff?.metrics ?? [];
   const findings: DiffFinding[] = run?.diff?.findings ?? [];
-  const piiTokens: PiiTokenMetadata[] =
-    run?.pii_tokens ?? run?.branch_a?.pii_tokens ?? [];
+  const activeBranchResult =
+    effectiveBranch === 'b' ? (run?.branch_b ?? null) : (run?.branch_a ?? null);
   const totalPiiScrubbed =
-    run?.branch_a?.totals.pii_tokens_scrubbed ?? piiTokens.length;
+    activeBranchResult?.totals.pii_tokens_scrubbed ??
+    (effectiveBranch === 'a' ? (run?.pii_tokens?.length ?? 0) : 0);
+  const rawBranchTokens = activeBranchResult?.pii_tokens;
+  const vaultBranchTokens = (run?.pii_tokens ?? []).filter(
+    (item) => item.branch === effectiveBranch
+  );
+  const piiTokens: PiiTokenMetadata[] =
+    rawBranchTokens && (rawBranchTokens.length > 0 || totalPiiScrubbed === 0)
+      ? rawBranchTokens
+      : vaultBranchTokens.length > 0
+        ? vaultBranchTokens
+        : effectiveBranch === 'a'
+          ? (run?.pii_tokens ?? []).filter((item) => !item.branch || item.branch === 'a')
+          : [];
+  const overflowPiiCount = Math.max(0, piiTokens.length - 6);
+
+  const previousCountRef = useRef<number>(totalPiiScrubbed);
+  const previousBranchRef = useRef<'a' | 'b'>(effectiveBranch);
 
   const visibleMetrics = useMemo(
     () => (showAllMetrics ? metrics : selectExecutiveMetrics(metrics, 4)),
@@ -111,15 +130,22 @@ export const DiffStage: FC<DiffStageProps> = ({
   const hiddenMetricsCount = Math.max(0, metrics.length - visibleMetrics.length);
 
   useEffect(() => {
-    if (!reasoningOpen) return;
+    if (!reasoningOpen) {
+      previousCountRef.current = totalPiiScrubbed;
+      previousBranchRef.current = effectiveBranch;
+      return;
+    }
+    const branchChanged = previousBranchRef.current !== effectiveBranch;
+    const fromValue = branchChanged ? totalPiiScrubbed : previousCountRef.current;
     rollNumericText(
       piiCountRef.current,
-      previousCountRef.current,
+      fromValue,
       totalPiiScrubbed,
       (v) => `${Math.round(v)} tokens scrubbed`
     );
     previousCountRef.current = totalPiiScrubbed;
-  }, [totalPiiScrubbed, reasoningOpen]);
+    previousBranchRef.current = effectiveBranch;
+  }, [totalPiiScrubbed, effectiveBranch, reasoningOpen]);
 
   useEffect(() => {
     if (!exportOpen) return;
@@ -145,8 +171,6 @@ export const DiffStage: FC<DiffStageProps> = ({
   const branchBLabel = `Branch B (${run?.policy_b?.name ?? 'Standard'})`;
   const firstReasoning = findings[0]?.reasoning ?? null;
   const activeRunId = run?.id ?? run?.run_id ?? '';
-  const isSingle = mode === 'single';
-  const effectiveBranch: 'a' | 'b' = isSingle ? 'a' : selectedBranch;
   const commitBtnText = committing
     ? 'Committing to Box'
     : `Commit Branch ${effectiveBranch.toUpperCase()} to Box`;
@@ -303,7 +327,7 @@ export const DiffStage: FC<DiffStageProps> = ({
             <span className="chip">
               {findings.length} {findings.length === 1 ? 'citation' : 'citations'}
             </span>
-            <span className="chip chip--secure mono-figure">
+            <span className="chip chip--secure mono-figure" data-testid="reasoning-pii-badge">
               <IconLock size={11} />
               <span>{totalPiiScrubbed} PII vaulted</span>
             </span>
@@ -327,21 +351,26 @@ export const DiffStage: FC<DiffStageProps> = ({
               <div className="recovery-banner-left">
                 <IconLock className="proof-pill-icon" size={13} />
                 <span>Local PII vault (SQLite WAL, zero plaintext exposed):</span>
-                <span ref={piiCountRef} className="mono-figure">
+                <span ref={piiCountRef} className="mono-figure" data-testid="pii-count-text">
                   {totalPiiScrubbed} tokens scrubbed
                 </span>
               </div>
 
               {piiTokens.length > 0 ? (
-                <div className="pii-token-list">
-                  {piiTokens.slice(0, 6).map((item) => (
+                <div className="pii-token-list" data-testid="pii-token-list">
+                  {piiTokens.slice(0, 6).map((item, idx) => (
                     <span
-                      key={`${item.token}-${item.sha256}`}
+                      key={`${item.branch ?? effectiveBranch}-${item.token}-${item.sha256}-${idx}`}
                       className="chip chip--secure mono-code"
                     >
                       {item.token}
                     </span>
                   ))}
+                  {overflowPiiCount > 0 ? (
+                    <span className="chip mono-figure" data-testid="pii-more-chip">
+                      +{overflowPiiCount} more
+                    </span>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -554,12 +583,21 @@ export const DiffStage: FC<DiffStageProps> = ({
           ) : null}
         </div>
 
+        <span
+          className="commit-dest-hint"
+          title="/Outputs · Dossier, CSV, Redacted PDF"
+          data-testid="commit-dest-hint"
+        >
+          <span className="mono-path">/Outputs</span> · Dossier, CSV, Redacted PDF
+        </span>
+
         <div className={isSingle ? 'paired-cta-group--single' : 'paired-cta-group'}>
           {!isSingle ? (
             <button
               type="button"
               className="btn btn-secondary"
               disabled={!activeRunId || committing}
+              title="/Outputs · Dossier, CSV, Redacted PDF"
               onClick={() => onCommitBranch(effectiveBranch === 'a' ? 'b' : 'a')}
               data-testid="commit-alt-btn"
             >
@@ -571,6 +609,7 @@ export const DiffStage: FC<DiffStageProps> = ({
             type="button"
             className={`btn ${commitIsPrimary ? 'btn-primary' : 'btn-secondary'}`}
             disabled={!activeRunId || committing}
+            title="/Outputs · Dossier, CSV, Redacted PDF"
             onClick={() => onCommitBranch(effectiveBranch)}
             data-testid="commit-primary-btn"
           >
