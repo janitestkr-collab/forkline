@@ -15,7 +15,14 @@ from pathlib import Path
 import httpx
 import pytest
 
-from broker.app import create_broker_app, sign_broker_request
+from pydantic import ValidationError
+
+from broker.app import (
+    MAX_INPUTS_B64_BYTES,
+    ForkExecRequest,
+    create_broker_app,
+    sign_broker_request,
+)
 from forkline_core.checkpoints import CheckpointManager
 from forkline_core.config import SPRITES_API_VERSION, Settings
 from forkline_core.connectors.box import BoxConnector
@@ -1220,3 +1227,69 @@ async def test_broker_build_context_and_security_audit_fly_broker_degradation(
     proof_t1 = await auditor_t1.build_proof()
     assert proof_t1["host_egress_policy"] == {"domain": "*", "action": "unverified"}
     assert proof_t1["host_egress_policy_source"] == "live_sprites2_unverified"
+
+
+@pytest.mark.asyncio
+async def test_broker_fork_name_regex_and_b64_payload_guards() -> None:
+    """Verify strict fork_name regex, 24 MiB base64 upper bound, and HTTP 400 on malformed base64."""
+    assert MAX_INPUTS_B64_BYTES == 24 * 1024 * 1024
+
+    # Oversized (> 24 MiB) base64 payload rejected by ForkExecRequest bound
+    with pytest.raises(ValidationError):
+        ForkExecRequest(
+            fork_name="forkline-run-valid1",
+            inputs_tar_gz_b64="A" * (MAX_INPUTS_B64_BYTES + 1),
+        )
+
+    secret = "broker-strict-guards-secret"
+    broker_app = create_broker_app(sprites_token="fm2_attenuated", hmac_secret=secret)
+
+    def signed_headers(nonce: str, body: bytes = b"") -> dict[str, str]:
+        ts = str(int(time.time()))
+        headers = {
+            "X-Forkline-Timestamp": ts,
+            "X-Forkline-Nonce": nonce,
+            "X-Forkline-Signature": sign_broker_request(secret, ts, nonce, body),
+        }
+        if body:
+            headers["Content-Type"] = "application/json"
+        return headers
+
+    async with asgi_client(broker_app) as tc:
+        # Strict regex inside _assert_fork_prefix rejects uppercase / shell chars on path routes (403)
+        r_bad_del = await tc.delete(
+            "/fork/forkline-run-BAD;id", headers=signed_headers("guard-nonce-1")
+        )
+        assert r_bad_del.status_code == 403
+        r_bad_audit = await tc.get(
+            "/audit/forkline-run-UPPER", headers=signed_headers("guard-nonce-2")
+        )
+        assert r_bad_audit.status_code == 403
+
+        # Strict regex on ForkExecRequest.fork_name rejects malformed fork names (422)
+        bad_fork_body = json.dumps(
+            {
+                "fork_name": "forkline-run-BAD;id",
+                "inputs_tar_gz_b64": base64.b64encode(b"ok").decode("ascii"),
+            }
+        ).encode("utf-8")
+        r_bad_fork = await tc.post(
+            "/fork-exec",
+            content=bad_fork_body,
+            headers=signed_headers("guard-nonce-3", bad_fork_body),
+        )
+        assert r_bad_fork.status_code == 422
+
+        # Invalid base64 payload returns HTTP 400 instead of 500
+        bad_b64_body = json.dumps(
+            {
+                "fork_name": "forkline-run-badb64",
+                "inputs_tar_gz_b64": "!!!not-valid-base64!!!",
+            }
+        ).encode("utf-8")
+        r_bad_b64 = await tc.post(
+            "/fork-exec",
+            content=bad_b64_body,
+            headers=signed_headers("guard-nonce-4", bad_b64_body),
+        )
+        assert r_bad_b64.status_code == 400
