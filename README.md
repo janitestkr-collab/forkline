@@ -1,6 +1,6 @@
 # Forkline
 
-**Fork sandboxes. Diff untrusted files. Commit to Box.**
+**Fork sandboxes. Diff untrusted files. Commit to Box.** · [78s Walkthrough Demo (YouTube)](https://youtu.be/9aAEh6Di_QI)
 
 Forkline is a zero-credential, air-gapped A/B policy diff console for untrusted document packs, built on **Fly.io Sprites 2** (`Sprites-Api-Version: 2026-12-01`) and **Box**. Drop an untrusted vendor contract PDF, invoice CSV, checklist Markdown, or executive voice note into Box, fork an ephemeral Linux chamber from a stopped golden checkpoint (`darkroom-base@v1`), inspect deterministic DuckDB deltas with SHA-256 reasoning citations, and commit the winning branch back to Box as versioned, physically PII-redacted artifacts—without ever storing an API key or OAuth token inside a VM.
 
