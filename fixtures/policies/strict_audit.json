@@ -1,0 +1,12 @@
+{
+  "name": "Strict Audit",
+  "net_terms_max_days": 30,
+  "variance_tolerance_usd": 0.0,
+  "liability_cap_min_months": 12,
+  "waive_missing_receipt_under_usd": 0.0,
+  "redact_pii_mode": "strict",
+  "custom_regex": "ACME-[0-9]{6}",
+  "allowlist_terms": [
+    "MSA-2026-Q4"
+  ]
+}

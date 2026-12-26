@@ -1,0 +1,12 @@
+{
+  "name": "Standard Reconciliation",
+  "net_terms_max_days": 45,
+  "variance_tolerance_usd": 25.0,
+  "liability_cap_min_months": 6,
+  "waive_missing_receipt_under_usd": 150.0,
+  "redact_pii_mode": "standard",
+  "custom_regex": "",
+  "allowlist_terms": [
+    "MSA-2026-Q4"
+  ]
+}

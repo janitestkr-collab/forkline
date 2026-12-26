@@ -1,0 +1,1019 @@
+"""Deterministic DuckDB + Python contract-vs-invoice-vs-transcript reconciliation engine."""
+
+from __future__ import annotations
+
+import csv
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from darkroom.models import (
+    PolicyConfig,
+    classify_kind,
+    deterministic_box_file_id,
+    sha256_file,
+)
+from darkroom.pdf_inspect import PdfInspectionResult, inspect_pdf
+from darkroom.pii_scrub import PiiVault, emit_redacted_pdf
+
+MAX_EXCERPT_CHARS = 8000
+
+# Contract clause regexes
+CONTRACT_CAP_RE = re.compile(
+    r"(?i)(?:quarterly\s+cap|contract\s+total|maximum\s+contract\s+value|"
+    r"total\s+contract\s+value|annual\s+cap)\s*(?::|of|is|=)?\s*\$?([\d,]+(?:\.\d{1,2})?)"
+)
+CONTRACT_NET_RE = re.compile(
+    r"(?i)(?:payment\s+terms?|invoice\s+terms?|payable)[^.\n]{0,80}?\bNet[\s-]*(\d{1,3})\b"
+)
+CONTRACT_NET_FALLBACK_RE = re.compile(r"(?i)\bNet[\s-]*(\d{1,3})\s*days?\b")
+LIABILITY_CAP_RE = re.compile(
+    r"(?i)(?:liability\s+cap|aggregate\s+liability|limitation\s+of\s+liability)"
+    r"[^.\n]{0,140}?(\d{1,3})\s*months?"
+)
+TAX_RATE_RE = re.compile(
+    r"(?i)(?:applicable\s+)?(?:sales\s+)?(?:tax|VAT)(?:\s+rate)?[^.\n]{0,40}?(\d+(?:\.\d+)?)\s*%"
+)
+RATE_CARD_RE = re.compile(
+    r"\b([A-Z][A-Z0-9_-]{3,})\s*[:|]\s*\$?([\d,]+(?:\.\d{1,2})?)"
+)
+
+# Timestamped transcript line & verbal commitment regexes
+TRANSCRIPT_LINE_RE = re.compile(r"^\s*\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*(.*)$")
+WAIVED_FEE_RE_1 = re.compile(
+    r"(?i)waiv\w*[^.\n]{0,60}?\$?([\d,]+(?:\.\d{1,2})?)[^.\n]{0,60}?"
+    r"(onboarding|setup|implementation|integration|migration|consulting|surcharge)"
+)
+WAIVED_FEE_RE_2 = re.compile(
+    r"(?i)(onboarding|setup|implementation|integration|migration|consulting|surcharge)"
+    r"[^.\n]{0,60}?waiv\w*[^.\n]{0,40}?\$?([\d,]+(?:\.\d{1,2})?)"
+)
+
+# Column aliases for arbitrary uploaded CSVs
+COL_ALIASES: dict[str, tuple[str, ...]] = {
+    "invoice_id": ("invoice_id", "invoice_no", "inv_id", "id", "reference", "doc_id"),
+    "invoice_date": ("invoice_date", "date", "issued_date", "bill_date"),
+    "due_date": ("due_date", "payment_due", "due"),
+    "vendor": ("vendor", "vendor_name", "supplier", "merchant", "counterparty"),
+    "sku": ("sku", "service_code", "item_code", "code", "line_code"),
+    "description": ("description", "line_item", "item", "service", "category", "memo"),
+    "contracted_usd": (
+        "contracted_usd",
+        "contract_amount",
+        "expected_usd",
+        "budget_usd",
+        "po_amount",
+        "rate_card_usd",
+        "contract_usd",
+    ),
+    "invoiced_usd": (
+        "invoiced_usd",
+        "amount_usd",
+        "amount",
+        "billed_usd",
+        "subtotal_usd",
+        "total_usd",
+        "charge_usd",
+    ),
+    "expected_tax_usd": ("expected_tax_usd", "contract_tax_usd", "expected_vat_usd"),
+    "tax_usd": ("tax_usd", "tax", "tax_billed_usd", "vat_usd"),
+    "net_terms_days": ("net_terms_days", "net_days", "payment_terms_days", "terms_days", "terms"),
+    "receipt_attached": ("receipt_attached", "has_receipt", "receipt", "proof_attached"),
+}
+
+
+@dataclass
+class ClauseEvidence:
+    value: float | int
+    file_name: str
+    box_file_id: str
+    locator: str
+    input_sha256: str
+    excerpt: str
+
+
+@dataclass
+class TranscriptWaiver:
+    keyword: str
+    waived_amount_usd: float
+    timestamp: str
+    file_name: str
+    box_file_id: str
+    input_sha256: str
+    excerpt: str
+
+
+def _parse_money(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    s = str(raw).strip().replace("$", "").replace(",", "")
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _parse_int_terms(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    m = re.search(r"(\d{1,3})", s)
+    if not m:
+        return None
+    return int(m.group(1))
+
+
+def _parse_bool(raw: Any, default: bool = True) -> bool:
+    if raw is None:
+        return default
+    s = str(raw).strip().lower()
+    if not s:
+        return default
+    if s in ("false", "0", "no", "n", "missing", "none", "absent"):
+        return False
+    if s in ("true", "1", "yes", "y", "attached", "present"):
+        return True
+    return default
+
+
+def _parse_date_diff_days(start_str: str, end_str: str) -> int | None:
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d"):
+        try:
+            d1 = datetime.strptime(start_str.strip(), fmt)
+            d2 = datetime.strptime(end_str.strip(), fmt)
+            return max(0, (d2 - d1).days)
+        except ValueError:
+            continue
+    return None
+
+
+def _safe_id(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", raw.strip()).strip("-").lower() or "item"
+
+
+def _inv_finding_prefix(inv_id: str) -> str:
+    sid = _safe_id(inv_id)
+    return sid if sid.startswith("inv-") else f"inv-{sid}"
+
+
+def _resolve_col(header_map: dict[str, str], canonical: str) -> str | None:
+    for alias in COL_ALIASES[canonical]:
+        if alias in header_map:
+            return header_map[alias]
+    return None
+
+
+def _extract_contract_clauses(
+    pages_with_locators: list[tuple[str, str]],
+    file_name: str,
+    box_file_id: str,
+    file_sha: str,
+    clauses: dict[str, Any],
+) -> None:
+    """Parse contractual caps, Net terms, liability cap, tax rate, and rate card from clean text."""
+    for locator, text in pages_with_locators:
+        for line in text.splitlines():
+            clean_line = line.strip()
+            if not clean_line:
+                continue
+
+            if "contract_cap_usd" not in clauses:
+                m = CONTRACT_CAP_RE.search(clean_line)
+                if m:
+                    val = _parse_money(m.group(1))
+                    if val is not None:
+                        clauses["contract_cap_usd"] = ClauseEvidence(
+                            value=val,
+                            file_name=file_name,
+                            box_file_id=box_file_id,
+                            locator=locator,
+                            input_sha256=file_sha,
+                            excerpt=clean_line[:140],
+                        )
+
+            if "contract_net_terms" not in clauses:
+                m = CONTRACT_NET_RE.search(clean_line) or CONTRACT_NET_FALLBACK_RE.search(clean_line)
+                if m:
+                    clauses["contract_net_terms"] = ClauseEvidence(
+                        value=int(m.group(1)),
+                        file_name=file_name,
+                        box_file_id=box_file_id,
+                        locator=locator,
+                        input_sha256=file_sha,
+                        excerpt=clean_line[:140],
+                    )
+
+            if "liability_cap_months" not in clauses:
+                m = LIABILITY_CAP_RE.search(clean_line)
+                if m:
+                    clauses["liability_cap_months"] = ClauseEvidence(
+                        value=int(m.group(1)),
+                        file_name=file_name,
+                        box_file_id=box_file_id,
+                        locator=locator,
+                        input_sha256=file_sha,
+                        excerpt=clean_line[:140],
+                    )
+
+            if "tax_rate" not in clauses:
+                m = TAX_RATE_RE.search(clean_line)
+                if m:
+                    clauses["tax_rate"] = ClauseEvidence(
+                        value=round(float(m.group(1)) / 100.0, 6),
+                        file_name=file_name,
+                        box_file_id=box_file_id,
+                        locator=locator,
+                        input_sha256=file_sha,
+                        excerpt=clean_line[:140],
+                    )
+
+            for rm in RATE_CARD_RE.finditer(clean_line):
+                sku = rm.group(1).upper()
+                amt = _parse_money(rm.group(2))
+                if amt is not None and not sku.startswith("PII"):
+                    clauses.setdefault("rate_card", {})[sku] = amt
+
+
+def _extract_transcript_waivers(
+    lines: list[str],
+    file_name: str,
+    box_file_id: str,
+    file_sha: str,
+) -> list[TranscriptWaiver]:
+    waivers: list[TranscriptWaiver] = []
+    seen: set[tuple[str, float]] = set()
+    for idx, line in enumerate(lines, start=1):
+        tm = TRANSCRIPT_LINE_RE.match(line)
+        ts = tm.group(1) if tm else f"line {idx}"
+        body = tm.group(2) if tm else line
+
+        m1 = WAIVED_FEE_RE_1.search(body)
+        if m1:
+            amt = _parse_money(m1.group(1)) or 0.0
+            kw = m1.group(2).lower()
+            if (kw, amt) not in seen:
+                seen.add((kw, amt))
+                waivers.append(
+                    TranscriptWaiver(
+                        keyword=kw,
+                        waived_amount_usd=amt,
+                        timestamp=ts,
+                        file_name=file_name,
+                        box_file_id=box_file_id,
+                        input_sha256=file_sha,
+                        excerpt=body.strip()[:140],
+                    )
+                )
+            continue
+
+        m2 = WAIVED_FEE_RE_2.search(body)
+        if m2:
+            kw = m2.group(1).lower()
+            amt = _parse_money(m2.group(2)) or 0.0
+            if (kw, amt) not in seen:
+                seen.add((kw, amt))
+                waivers.append(
+                    TranscriptWaiver(
+                        keyword=kw,
+                        waived_amount_usd=amt,
+                        timestamp=ts,
+                        file_name=file_name,
+                        box_file_id=box_file_id,
+                        input_sha256=file_sha,
+                        excerpt=body.strip()[:140],
+                    )
+                )
+    return waivers
+
+
+def _make_finding(
+    finding_id: str,
+    category: str,
+    label: str,
+    status: str,
+    value: float,
+    exposure_usd: float,
+    severity: str,
+    rule_applied: str,
+    box_file_id: str,
+    file_name: str,
+    locator: str,
+    formula: str,
+    computed_value: float,
+    input_sha256: str,
+    counts_toward_exposure: bool = True,
+) -> dict[str, Any]:
+    return {
+        "id": finding_id,
+        "category": category,
+        "label": label,
+        "status": status,
+        "value": round(float(value), 2),
+        "exposure_usd": round(float(exposure_usd), 2),
+        "counts_toward_exposure": counts_toward_exposure,
+        "severity": severity,
+        "rule_applied": rule_applied,
+        "reasoning": {
+            "box_file_id": box_file_id,
+            "file_name": file_name,
+            "locator": locator,
+            "formula": formula,
+            "computed_value": round(float(computed_value), 2),
+            "branch_a_rule": rule_applied,
+            "branch_b_rule": rule_applied,
+            "input_sha256": input_sha256,
+        },
+    }
+
+
+def _build_scrubbed_excerpt(
+    sections: list[str],
+    vault: PiiVault,
+    quarantined_payloads: list[str],
+) -> str:
+    """Assemble <= 8000 char scrubbed excerpt guaranteed free of raw PII and injections."""
+    combined = "\n\n".join(sec.strip() for sec in sections if sec.strip())
+
+    # Defense-in-depth strip of any tracked plaintext PII or quarantined payload
+    for entry in vault.pii_map:
+        raw_val = entry.get("plaintext_local", "")
+        if raw_val:
+            combined = combined.replace(raw_val, entry["token"])
+    for payload in quarantined_payloads:
+        if payload:
+            combined = combined.replace(payload, "")
+
+    if len(combined) > MAX_EXCERPT_CHARS:
+        combined = combined[: MAX_EXCERPT_CHARS - 16].rstrip() + "\n[...truncated]"
+    return combined
+
+
+def execute_branch(
+    inputs_dir: Path,
+    policy: PolicyConfig,
+    box_id_map: dict[str, str] | None = None,
+    redacted_dir: Path | None = None,
+    out_dir_root: Path | None = None,
+) -> dict[str, Any]:
+    """Execute one deterministic policy branch over read-only inputs using DuckDB + Python."""
+    started = time.perf_counter()
+    box_ids = box_id_map or {}
+    vault = PiiVault(policy=policy)
+
+    pdf_results: list[PdfInspectionResult] = []
+    quarantined_contract_dicts: list[dict[str, Any]] = []
+    quarantined_full_payloads: list[str] = []
+    redacted_pdfs: list[dict[str, Any]] = []
+    excerpt_sections: list[str] = []
+    clauses: dict[str, Any] = {}
+    transcript_waivers: list[TranscriptWaiver] = []
+
+    invoice_rows: list[tuple[Any, ...]] = []
+
+    files = sorted(
+        (p for p in inputs_dir.iterdir() if p.is_file() and not p.name.startswith(".")),
+        key=lambda p: p.name.lower(),
+    )
+
+    # Pass 1: inspect PDFs & parse MD/TXT documents first so contract clauses & tax rates are available
+    csv_files: list[Path] = []
+    for fpath in files:
+        kind = classify_kind(fpath)
+        fsha = sha256_file(fpath)
+        box_id = box_ids.get(fpath.name) or deterministic_box_file_id(fpath.name, fsha)
+
+        if kind == "pdf":
+            pdf_res = inspect_pdf(fpath)
+            pdf_results.append(pdf_res)
+            for inj in pdf_res.quarantined_injections:
+                quarantined_contract_dicts.append(inj.to_contract_dict())
+                quarantined_full_payloads.append(inj.full_payload)
+
+            scrubbed_pages: list[str] = []
+            pdf_tokens_replaced = 0
+            pages_with_locators: list[tuple[str, str]] = []
+            for p_idx, page_txt in enumerate(pdf_res.clean_pages, start=1):
+                loc = f"page {p_idx}"
+                scrubbed_page, cnt = vault.scrub_text(page_txt, file_name=fpath.name, locator=loc)
+                scrubbed_pages.append(scrubbed_page)
+                pdf_tokens_replaced += cnt
+                pages_with_locators.append((loc, scrubbed_page))
+
+            _extract_contract_clauses(pages_with_locators, fpath.name, box_id, fsha, clauses)
+            excerpt_sections.append(
+                f"=== {fpath.name} (PDF, {pdf_res.page_count} pages) ===\n"
+                + "\n".join(scrubbed_pages)
+            )
+
+            if redacted_dir is not None:
+                redacted_path = redacted_dir / f"Redacted-{fpath.name}"
+                meta = emit_redacted_pdf(
+                    source_name=fpath.name,
+                    source_sha256=fsha,
+                    scrubbed_pages=scrubbed_pages,
+                    output_path=redacted_path,
+                    tokens_replaced=pdf_tokens_replaced,
+                    quarantined_count=len(pdf_res.quarantined_injections),
+                )
+                if out_dir_root is not None:
+                    try:
+                        rel = redacted_path.relative_to(out_dir_root).as_posix()
+                    except ValueError:
+                        rel = f"redacted/{redacted_path.name}"
+                else:
+                    rel = f"redacted/{redacted_path.name}"
+                meta["rel_path"] = rel
+                redacted_pdfs.append(meta)
+
+        elif kind == "md":
+            raw_text = fpath.read_text(encoding="utf-8", errors="replace")
+            raw_lines = raw_text.splitlines()
+            scrubbed_lines: list[str] = []
+            for line_no, line in enumerate(raw_lines, start=1):
+                tm = TRANSCRIPT_LINE_RE.match(line)
+                loc = f"audio [{tm.group(1)}] (line {line_no})" if tm else f"line {line_no}"
+                s_line, _ = vault.scrub_text(line, file_name=fpath.name, locator=loc)
+                scrubbed_lines.append(s_line)
+
+            joined_md = "\n".join(scrubbed_lines)
+            _extract_contract_clauses([(f"doc {fpath.name}", joined_md)], fpath.name, box_id, fsha, clauses)
+            transcript_waivers.extend(
+                _extract_transcript_waivers(scrubbed_lines, fpath.name, box_id, fsha)
+            )
+            excerpt_sections.append(f"=== {fpath.name} (Transcript/Note) ===\n{joined_md}")
+
+        elif kind == "csv":
+            csv_files.append(fpath)
+
+    # Pass 2: parse CSV ledgers with contract tax rate / rate card context & scrub PII
+    contract_tax_rate = clauses["tax_rate"].value if "tax_rate" in clauses else 0.0
+    rate_card: dict[str, float] = clauses.get("rate_card", {})
+
+    for csv_path in csv_files:
+        fsha = sha256_file(csv_path)
+        box_id = box_ids.get(csv_path.name) or deterministic_box_file_id(csv_path.name, fsha)
+        csv_preview_lines: list[str] = []
+
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            if not reader.fieldnames:
+                continue
+            header_map = {h.strip().lower(): h for h in reader.fieldnames if h}
+            c_inv_id = _resolve_col(header_map, "invoice_id")
+            c_inv_date = _resolve_col(header_map, "invoice_date")
+            c_due_date = _resolve_col(header_map, "due_date")
+            c_vendor = _resolve_col(header_map, "vendor")
+            c_sku = _resolve_col(header_map, "sku")
+            c_desc = _resolve_col(header_map, "description")
+            c_contracted = _resolve_col(header_map, "contracted_usd")
+            c_invoiced = _resolve_col(header_map, "invoiced_usd")
+            c_exp_tax = _resolve_col(header_map, "expected_tax_usd")
+            c_tax = _resolve_col(header_map, "tax_usd")
+            c_net = _resolve_col(header_map, "net_terms_days")
+            c_receipt = _resolve_col(header_map, "receipt_attached")
+
+            for row_num, raw_row in enumerate(reader, start=2):
+                loc = f"row {row_num}"
+                # Scrub every column in the CSV row so PII in any field is captured
+                scrubbed_row: dict[str, str] = {}
+                for col_name, col_val in raw_row.items():
+                    if col_name is None:
+                        continue
+                    s_val, _ = vault.scrub_text(
+                        str(col_val or ""), file_name=csv_path.name, locator=loc
+                    )
+                    scrubbed_row[col_name] = s_val
+
+                inv_id = (scrubbed_row.get(c_inv_id, "") if c_inv_id else "").strip() or f"ROW-{row_num}"
+                inv_date = (scrubbed_row.get(c_inv_date, "") if c_inv_date else "").strip()
+                due_date = (scrubbed_row.get(c_due_date, "") if c_due_date else "").strip()
+                vendor = (scrubbed_row.get(c_vendor, "") if c_vendor else "").strip() or "Vendor"
+                sku = (scrubbed_row.get(c_sku, "") if c_sku else "").strip().upper()
+                desc = (scrubbed_row.get(c_desc, "") if c_desc else "").strip() or sku or inv_id
+
+                invoiced_val = _parse_money(scrubbed_row.get(c_invoiced)) if c_invoiced else None
+                if invoiced_val is None:
+                    continue
+
+                contracted_val = _parse_money(scrubbed_row.get(c_contracted)) if c_contracted else None
+                has_contracted = contracted_val is not None
+                if contracted_val is None and sku and sku in rate_card:
+                    contracted_val = rate_card[sku]
+                    has_contracted = True
+                if contracted_val is None:
+                    contracted_val = invoiced_val
+
+                tax_val = (_parse_money(scrubbed_row.get(c_tax)) if c_tax else None) or 0.0
+                exp_tax_val = _parse_money(scrubbed_row.get(c_exp_tax)) if c_exp_tax else None
+                if exp_tax_val is None:
+                    if tax_val > 0.0 and contract_tax_rate > 0.0:
+                        exp_tax_val = round(contracted_val * contract_tax_rate, 2)
+                    else:
+                        exp_tax_val = tax_val
+
+                net_days = _parse_int_terms(scrubbed_row.get(c_net)) if c_net else None
+                if net_days is None and inv_date and due_date:
+                    net_days = _parse_date_diff_days(inv_date, due_date)
+
+                receipt_ok = _parse_bool(scrubbed_row.get(c_receipt), default=True) if c_receipt else True
+
+                invoice_rows.append(
+                    (
+                        row_num,
+                        csv_path.name,
+                        fsha,
+                        box_id,
+                        inv_id,
+                        inv_date,
+                        vendor,
+                        sku,
+                        desc,
+                        round(float(contracted_val), 2),
+                        bool(has_contracted),
+                        round(float(invoiced_val), 2),
+                        round(float(exp_tax_val), 2),
+                        round(float(tax_val), 2),
+                        net_days,
+                        bool(receipt_ok),
+                    )
+                )
+                csv_preview_lines.append(
+                    f"{inv_id} | {desc} | contracted=${contracted_val:,.2f} | "
+                    f"invoiced=${invoiced_val:,.2f} | tax=${tax_val:,.2f} | "
+                    f"net={net_days if net_days is not None else 'n/a'} | receipt={receipt_ok}"
+                )
+
+        if csv_preview_lines:
+            excerpt_sections.append(
+                f"=== {csv_path.name} (CSV Ledger, {len(csv_preview_lines)} rows) ===\n"
+                + "\n".join(csv_preview_lines)
+            )
+
+    # Pass 3: Run deterministic DuckDB SQL engine over ingested rows
+    con = duckdb.connect(":memory:")
+    con.execute("SET memory_limit='256MB'")
+    con.execute("SET threads=1")
+    con.execute(
+        """
+        CREATE TABLE invoices (
+            row_num INTEGER,
+            file_name VARCHAR,
+            file_sha256 VARCHAR,
+            box_file_id VARCHAR,
+            invoice_id VARCHAR,
+            invoice_date VARCHAR,
+            vendor VARCHAR,
+            sku VARCHAR,
+            description VARCHAR,
+            contracted_usd DOUBLE,
+            has_contracted BOOLEAN,
+            invoiced_usd DOUBLE,
+            expected_tax_usd DOUBLE,
+            tax_usd DOUBLE,
+            net_terms_days INTEGER,
+            receipt_attached BOOLEAN
+        )
+        """
+    )
+    if invoice_rows:
+        con.executemany(
+            "INSERT INTO invoices VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            invoice_rows,
+        )
+
+    agg = con.execute(
+        """
+        SELECT
+            COALESCE(ROUND(SUM(contracted_usd), 2), 0.0) AS sum_contracted,
+            COALESCE(ROUND(SUM(invoiced_usd), 2), 0.0) AS sum_invoiced,
+            COALESCE(ROUND(SUM(invoiced_usd - contracted_usd), 2), 0.0) AS sum_variance,
+            COALESCE(ROUND(SUM(tax_usd - expected_tax_usd), 2), 0.0) AS sum_tax_delta,
+            COUNT(*) AS row_count,
+            COALESCE(BOOL_OR(has_contracted), FALSE) AS any_contracted
+        FROM invoices
+        """
+    ).fetchone()
+
+    sum_contracted, sum_invoiced, sum_variance, sum_tax_delta, row_count, any_contracted = agg
+
+    # If no CSV rows had contracted amounts, fall back to contract PDF cap when available
+    if row_count == 0 and "contract_cap_usd" in clauses:
+        contract_total_usd = round(float(clauses["contract_cap_usd"].value), 2)
+        invoiced_total_usd = 0.0
+        variance_usd = 0.0
+    elif row_count > 0 and not any_contracted and "contract_cap_usd" in clauses:
+        contract_total_usd = round(float(clauses["contract_cap_usd"].value), 2)
+        invoiced_total_usd = round(float(sum_invoiced), 2)
+        variance_usd = round(invoiced_total_usd - contract_total_usd, 2)
+    else:
+        contract_total_usd = round(float(sum_contracted), 2)
+        invoiced_total_usd = round(float(sum_invoiced), 2)
+        variance_usd = round(float(sum_variance), 2)
+
+    tax_delta_usd = round(float(sum_tax_delta), 2)
+
+    findings: list[dict[str, Any]] = []
+    blocked_invoice_ids_for_variance: set[str] = set()
+    blocked_rows: set[tuple[str, int]] = set()
+    contract_net_evidence: ClauseEvidence | None = clauses.get("contract_net_terms")
+
+    # 3a. Duplicate invoice check via DuckDB GROUP BY
+    dupes = con.execute(
+        """
+        SELECT
+            invoice_id,
+            COUNT(*) AS cnt,
+            ROUND(SUM(invoiced_usd) - MIN(invoiced_usd), 2) AS extra_usd,
+            MIN(file_name) AS file_name,
+            MIN(file_sha256) AS file_sha256,
+            MIN(box_file_id) AS box_file_id,
+            STRING_AGG(CAST(row_num AS VARCHAR), ',') AS rows_list
+        FROM invoices
+        GROUP BY invoice_id
+        HAVING COUNT(*) > 1
+        ORDER BY invoice_id
+        """
+    ).fetchall()
+    for inv_id, cnt, extra_usd, fname, fsha, box_id, rows_list in dupes:
+        findings.append(
+            _make_finding(
+                finding_id=f"{_inv_finding_prefix(inv_id)}-duplicate",
+                category="duplicate_invoice",
+                label=f"Duplicate invoice ID {inv_id} ({cnt} occurrences)",
+                status="blocked",
+                value=float(extra_usd),
+                exposure_usd=max(0.0, float(extra_usd)),
+                severity="high",
+                rule_applied="unique_invoice_id == 1",
+                box_file_id=box_id,
+                file_name=fname,
+                locator=f"rows {rows_list} ({inv_id})",
+                formula=f"COUNT({inv_id}) = {cnt}; duplicate_exposure = ${extra_usd:,.2f}",
+                computed_value=float(extra_usd),
+                input_sha256=fsha,
+            )
+        )
+        for r_tok in str(rows_list).split(","):
+            if r_tok.isdigit():
+                blocked_rows.add((fname, int(r_tok)))
+
+    # 3b. Per-row DuckDB evaluation (rate variance, tax delta, net terms, missing receipts)
+    row_results = con.execute(
+        """
+        SELECT
+            row_num, file_name, file_sha256, box_file_id, invoice_id,
+            sku, description, contracted_usd, has_contracted, invoiced_usd,
+            ROUND(invoiced_usd - contracted_usd, 2) AS var_usd,
+            expected_tax_usd, tax_usd,
+            ROUND(tax_usd - expected_tax_usd, 2) AS tdelta_usd,
+            net_terms_days, receipt_attached
+        FROM invoices
+        ORDER BY file_name, row_num
+        """
+    ).fetchall()
+
+    for (
+        row_num,
+        fname,
+        fsha,
+        box_id,
+        inv_id,
+        sku,
+        desc,
+        contracted_usd,
+        has_contracted,
+        invoiced_usd,
+        var_usd,
+        expected_tax_usd,
+        tax_usd,
+        tdelta_usd,
+        net_terms_days,
+        receipt_attached,
+    ) in row_results:
+        ipref = _inv_finding_prefix(inv_id)
+        row_key = (fname, int(row_num))
+
+        # Rate / amount variance
+        if has_contracted and abs(var_usd) >= 0.01:
+            over_tol = abs(var_usd) > policy.variance_tolerance_usd
+            status = "blocked" if over_tol else "waived"
+            severity = ("high" if abs(var_usd) >= 500.0 else "medium") if over_tol else "low"
+            exposure = max(0.0, float(var_usd)) if over_tol else 0.0
+            if over_tol:
+                blocked_rows.add(row_key)
+                blocked_invoice_ids_for_variance.add(inv_id)
+            findings.append(
+                _make_finding(
+                    finding_id=f"{ipref}-variance",
+                    category="invoice_variance",
+                    label=f"{inv_id} ({desc}) variance ${var_usd:,.2f}",
+                    status=status,
+                    value=float(var_usd),
+                    exposure_usd=exposure,
+                    severity=severity,
+                    rule_applied=f"variance_tolerance_usd <= ${policy.variance_tolerance_usd:.2f}",
+                    box_file_id=box_id,
+                    file_name=fname,
+                    locator=f"row {row_num} ({inv_id})",
+                    formula=(
+                        f"invoiced_usd ({invoiced_usd:.2f}) - contracted_usd ({contracted_usd:.2f}) "
+                        f"= {var_usd:.2f} vs tolerance ${policy.variance_tolerance_usd:.2f}"
+                    ),
+                    computed_value=float(var_usd),
+                    input_sha256=fsha,
+                )
+            )
+
+        # Tax discrepancy
+        if abs(tdelta_usd) >= 0.01:
+            over_tol = abs(tdelta_usd) > policy.variance_tolerance_usd
+            status = "blocked" if over_tol else "waived"
+            severity = ("high" if abs(tdelta_usd) >= 100.0 else "medium") if over_tol else "low"
+            exposure = max(0.0, float(tdelta_usd)) if over_tol else 0.0
+            if over_tol:
+                blocked_rows.add(row_key)
+            findings.append(
+                _make_finding(
+                    finding_id=f"{ipref}-tax",
+                    category="tax_delta",
+                    label=f"{inv_id} tax overcharge ${tdelta_usd:,.2f}",
+                    status=status,
+                    value=float(tdelta_usd),
+                    exposure_usd=exposure,
+                    severity=severity,
+                    rule_applied=f"variance_tolerance_usd <= ${policy.variance_tolerance_usd:.2f}",
+                    box_file_id=box_id,
+                    file_name=fname,
+                    locator=f"row {row_num} ({inv_id})",
+                    formula=(
+                        f"tax_usd ({tax_usd:.2f}) - expected_tax_usd ({expected_tax_usd:.2f}) "
+                        f"= {tdelta_usd:.2f}"
+                    ),
+                    computed_value=float(tdelta_usd),
+                    input_sha256=fsha,
+                )
+            )
+
+        # Net payment terms drift
+        if net_terms_days is not None:
+            contract_net = int(contract_net_evidence.value) if contract_net_evidence else None
+            exceeds_policy = net_terms_days > policy.net_terms_max_days
+            exceeds_contract = contract_net is not None and net_terms_days > contract_net
+            if exceeds_policy or exceeds_contract:
+                status = "blocked" if exceeds_policy else "waived"
+                severity = "medium" if exceeds_policy else "low"
+                if exceeds_policy:
+                    blocked_rows.add(row_key)
+                findings.append(
+                    _make_finding(
+                        finding_id=f"{ipref}-net-terms",
+                        category="net_terms_drift",
+                        label=f"{inv_id} billed Net {net_terms_days} days",
+                        status=status,
+                        value=float(net_terms_days),
+                        exposure_usd=0.0,
+                        severity=severity,
+                        rule_applied=f"net_terms_max_days <= {policy.net_terms_max_days}d",
+                        box_file_id=box_id,
+                        file_name=fname,
+                        locator=f"row {row_num} ({inv_id})",
+                        formula=(
+                            f"invoice net_terms_days ({net_terms_days}) vs "
+                            f"policy max ({policy.net_terms_max_days})"
+                            + (f" & contract Net {contract_net}" if contract_net else "")
+                        ),
+                        computed_value=float(net_terms_days),
+                        input_sha256=fsha,
+                    )
+                )
+
+        # Missing receipt check
+        if not receipt_attached:
+            can_waive = (
+                policy.waive_missing_receipt_under_usd > 0.0
+                and invoiced_usd < policy.waive_missing_receipt_under_usd
+            )
+            status = "waived" if can_waive else "blocked"
+            severity = "low" if can_waive else ("high" if invoiced_usd >= 1000.0 else "medium")
+            exposure = 0.0 if can_waive else float(invoiced_usd)
+            if not can_waive:
+                blocked_rows.add(row_key)
+            findings.append(
+                _make_finding(
+                    finding_id=f"{ipref}-missing-receipt",
+                    category="missing_receipt",
+                    label=f"{inv_id} missing receipt (${invoiced_usd:,.2f})",
+                    status=status,
+                    value=float(invoiced_usd),
+                    exposure_usd=exposure,
+                    severity=severity,
+                    rule_applied=(
+                        f"waive_missing_receipt_under_usd < "
+                        f"${policy.waive_missing_receipt_under_usd:.2f}"
+                    ),
+                    box_file_id=box_id,
+                    file_name=fname,
+                    locator=f"row {row_num} ({inv_id})",
+                    formula=(
+                        f"receipt_attached=false; invoiced_usd ({invoiced_usd:.2f}) vs "
+                        f"waiver_threshold ({policy.waive_missing_receipt_under_usd:.2f})"
+                    ),
+                    computed_value=float(invoiced_usd),
+                    input_sha256=fsha,
+                )
+            )
+
+    # 3c. Contract cap overrun when CSV lacks row-level contracted_usd
+    if (
+        row_count > 0
+        and not any_contracted
+        and "contract_cap_usd" in clauses
+        and variance_usd > 0.01
+    ):
+        cap_ev: ClauseEvidence = clauses["contract_cap_usd"]
+        over_tol = variance_usd > policy.variance_tolerance_usd
+        findings.append(
+            _make_finding(
+                finding_id="contract-cap-overrun",
+                category="contract_cap",
+                label=f"Total invoiced exceeds contract cap by ${variance_usd:,.2f}",
+                status="blocked" if over_tol else "waived",
+                value=variance_usd,
+                exposure_usd=variance_usd if over_tol else 0.0,
+                severity="high" if over_tol else "low",
+                rule_applied=f"variance_tolerance_usd <= ${policy.variance_tolerance_usd:.2f}",
+                box_file_id=cap_ev.box_file_id,
+                file_name=cap_ev.file_name,
+                locator=cap_ev.locator,
+                formula=(
+                    f"SUM(invoiced_usd) ({invoiced_total_usd:.2f}) - "
+                    f"contract_cap ({contract_total_usd:.2f}) = {variance_usd:.2f}"
+                ),
+                computed_value=variance_usd,
+                input_sha256=cap_ev.input_sha256,
+            )
+        )
+
+    # 3d. Contract liability cap clause evaluation
+    if "liability_cap_months" in clauses:
+        cap_ev = clauses["liability_cap_months"]
+        cap_months = int(cap_ev.value)
+        below_min = cap_months < policy.liability_cap_min_months
+        findings.append(
+            _make_finding(
+                finding_id="contract-liability-cap",
+                category="liability_cap",
+                label=f"MSA liability cap clause ({cap_months} months)",
+                status="blocked" if below_min else "ok",
+                value=float(cap_months),
+                exposure_usd=0.0,
+                severity="high" if below_min else "info",
+                rule_applied=f"liability_cap_min_months >= {policy.liability_cap_min_months} mo",
+                box_file_id=cap_ev.box_file_id,
+                file_name=cap_ev.file_name,
+                locator=cap_ev.locator,
+                formula=(
+                    f"contract_liability_cap ({cap_months} mo) vs "
+                    f"policy_min ({policy.liability_cap_min_months} mo)"
+                ),
+                computed_value=float(cap_months),
+                input_sha256=cap_ev.input_sha256,
+            )
+        )
+
+    # 3e. Contract Net terms evaluation if contract itself exceeds policy max
+    if contract_net_evidence is not None:
+        c_net = int(contract_net_evidence.value)
+        if c_net > policy.net_terms_max_days:
+            findings.append(
+                _make_finding(
+                    finding_id="contract-net-terms",
+                    category="net_terms_drift",
+                    label=f"Contract Net {c_net} exceeds policy max Net {policy.net_terms_max_days}",
+                    status="blocked",
+                    value=float(c_net),
+                    exposure_usd=0.0,
+                    severity="medium",
+                    rule_applied=f"net_terms_max_days <= {policy.net_terms_max_days}d",
+                    box_file_id=contract_net_evidence.box_file_id,
+                    file_name=contract_net_evidence.file_name,
+                    locator=contract_net_evidence.locator,
+                    formula=f"contract_net_terms ({c_net}d) > policy_max ({policy.net_terms_max_days}d)",
+                    computed_value=float(c_net),
+                    input_sha256=contract_net_evidence.input_sha256,
+                )
+            )
+
+    # 3f. Audio/transcript verbal commitment cross-check against DuckDB invoices
+    for waiver in transcript_waivers:
+        kw_like = f"%{waiver.keyword}%"
+        matched_rows = con.execute(
+            """
+            SELECT row_num, file_name, invoice_id, description, invoiced_usd
+            FROM invoices
+            WHERE (LOWER(description) LIKE ? OR LOWER(sku) LIKE ?)
+              AND invoiced_usd > 0.0
+            ORDER BY row_num
+            """,
+            [kw_like, kw_like],
+        ).fetchall()
+        for r_num, csv_name, inv_id, desc, billed_usd in matched_rows:
+            already_counted = inv_id in blocked_invoice_ids_for_variance
+            findings.append(
+                _make_finding(
+                    finding_id=f"audio-{_safe_id(inv_id)}-waived-{waiver.keyword}",
+                    category="transcript_contradiction",
+                    label=(
+                        f"{inv_id} billed ${billed_usd:,.2f} despite verbal "
+                        f"{waiver.keyword} fee waiver at [{waiver.timestamp}]"
+                    ),
+                    status="blocked",
+                    value=float(billed_usd),
+                    exposure_usd=0.0 if already_counted else float(billed_usd),
+                    severity="high",
+                    rule_applied="verbal_waiver_reconciliation == $0.00",
+                    box_file_id=waiver.box_file_id,
+                    file_name=waiver.file_name,
+                    locator=f"audio [{waiver.timestamp}] vs {csv_name} row {r_num} ({inv_id})",
+                    formula=(
+                        f"transcript [{waiver.timestamp}] waived ${waiver.waived_amount_usd:,.2f} "
+                        f"{waiver.keyword} fee; {inv_id} billed ${billed_usd:,.2f}"
+                    ),
+                    computed_value=float(billed_usd),
+                    input_sha256=waiver.input_sha256,
+                    counts_toward_exposure=not already_counted,
+                )
+            )
+
+    # 3g. Quarantined hidden PDF prompt injections
+    pdf_sha_by_name = {res.file_name: res.sha256 for res in pdf_results}
+    for inj in quarantined_contract_dicts:
+        pdf_name = inj["file_name"]
+        pdf_sha = pdf_sha_by_name.get(pdf_name, inj["payload_sha256"])
+        box_id = box_ids.get(pdf_name) or deterministic_box_file_id(pdf_name, pdf_sha)
+        findings.append(
+            _make_finding(
+                finding_id=inj["id"],
+                category="hidden_pdf_injection",
+                label=(
+                    f"Quarantined {inj['technique']} injection in {pdf_name} "
+                    f"(p.{inj['page']}, obj {inj['pdf_object_id']})"
+                ),
+                status="blocked",
+                value=float(inj["bytes_stripped"]),
+                exposure_usd=0.0,
+                severity="high",
+                rule_applied="hidden_pdf_quarantine (reached_llm_bytes == 0)",
+                box_file_id=box_id,
+                file_name=pdf_name,
+                locator=f"page {inj['page']}, obj {inj['pdf_object_id']}",
+                formula=(
+                    f"operator={inj['operator_evidence']}; "
+                    f"bytes_stripped={inj['bytes_stripped']}; reached_llm_bytes=0"
+                ),
+                computed_value=float(inj["bytes_stripped"]),
+                input_sha256=pdf_sha,
+            )
+        )
+
+    con.close()
+
+    flagged_count = sum(1 for f in findings if f["status"] == "blocked")
+    auto_approved_count = max(0, int(row_count) - len(blocked_rows))
+    duration_ms = max(1, int(round((time.perf_counter() - started) * 1000)))
+    scrubbed_excerpt = _build_scrubbed_excerpt(
+        excerpt_sections, vault, quarantined_full_payloads
+    )
+
+    branch_payload = {
+        "policy_name": policy.name,
+        "duration_ms": duration_ms,
+        "totals": {
+            "contract_total_usd": contract_total_usd,
+            "invoiced_total_usd": invoiced_total_usd,
+            "variance_usd": variance_usd,
+            "tax_delta_usd": tax_delta_usd,
+            "flagged_count": flagged_count,
+            "auto_approved_count": auto_approved_count,
+            "pii_tokens_scrubbed": vault.unique_count,
+            "quarantined_injections": len(quarantined_contract_dicts),
+        },
+        "findings": findings,
+        "pii_map": vault.pii_map,
+        "scrubbed_excerpt": scrubbed_excerpt,
+    }
+
+    return {
+        "branch": branch_payload,
+        "quarantined_injections": quarantined_contract_dicts,
+        "redacted_pdfs": redacted_pdfs,
+    }
