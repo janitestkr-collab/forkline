@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node / Web
+node_modules/
+web/dist/
+forkline_core/static/
+
+# Local Runtime Data & DB
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+
+# Scratch & Verification Shots
+tmp/
+v*-live-shots/
+*.log
+.DS_Store
+Thumbs.db
