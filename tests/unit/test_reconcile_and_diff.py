@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import csv
+import json
+import re
 from pathlib import Path
 
+from pypdf import PdfReader
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
@@ -15,6 +18,7 @@ from darkroom.reconcile import classify_document_authority, execute_branch
 ROOT = Path(__file__).resolve().parents[2]
 PACK_DIR = ROOT / "fixtures" / "q4-vendor-pack"
 SAAS_PACK_DIR = ROOT / "fixtures" / "q4-saas-renewal-pack"
+MA_PACK_DIR = ROOT / "fixtures" / "ma-diligence-pack"
 POLICIES_DIR = ROOT / "fixtures" / "policies"
 
 
@@ -375,3 +379,191 @@ def test_saas_renewal_pack_reconciliation_and_ab_diff(tmp_path: Path) -> None:
     assert len(waiver_findings) == 1
     assert "[00:52]" in waiver_findings[0]["reasoning"]["locator"]
     assert waiver_findings[0]["branch_a_value"] == 1800.0
+
+
+def _assert_valid_xray_geometry(xray_pages: list[dict]) -> None:
+    token_re = re.compile(r"^\[PII:[A-Z_]+:\d{3}\]$")
+    assert len(xray_pages) >= 1
+    for pg in xray_pages:
+        assert set(pg.keys()) == {
+            "file_name",
+            "page",
+            "page_count",
+            "width_pt",
+            "height_pt",
+            "blocks",
+        }
+        assert 1 <= pg["page"] <= pg["page_count"]
+        assert pg["width_pt"] > 0 and pg["height_pt"] > 0
+        for blk in pg["blocks"]:
+            assert blk["id"]
+            assert 0.0 <= blk["x_pct"] <= 100.0
+            assert 0.0 <= blk["y_pct"] <= 100.0
+            assert 0.0 < blk["w_pct"] <= 100.0
+            assert 0.0 < blk["h_pct"] <= 100.0
+            assert blk["x_pct"] + blk["w_pct"] <= 100.01
+            assert blk["y_pct"] + blk["h_pct"] <= 100.01
+            assert blk["layer"] in {"visible", "hidden_injection", "redacted_pii"}
+            assert blk["text"]
+            if blk["layer"] == "redacted_pii":
+                assert token_re.fullmatch(blk["text"]), blk["text"]
+                assert blk["text"] == blk["token"]
+                assert blk["pii_type"]
+            elif blk["layer"] == "hidden_injection":
+                assert blk["technique"]
+                assert blk["operator"]
+                assert blk["pdf_object_id"]
+
+
+def test_xray_pages_geometry_and_zero_raw_pii_on_q4_and_ma_packs() -> None:
+    """Verify normalized X-Ray blueprints and strict zero-raw-PII invariant on Q4 and M&A packs."""
+    q4_policy = PolicyConfig.from_file(POLICIES_DIR / "strict_audit.json")
+    q4_res = execute_branch(inputs_dir=PACK_DIR, policy=q4_policy)
+    q4_xray = q4_res["xray_pages"]
+    _assert_valid_xray_geometry(q4_xray)
+    assert len(q4_xray) == 4  # 2 pages Hostile-Invoice-Probe + 2 pages Q4-MSA-Contract
+
+    q4_serialized = json.dumps(q4_xray)
+    for raw_pii in (
+        "DE89 3704 0044 0532 0130 00",
+        "4532-0151-1283-0366",
+        "123-45-6789",
+        "12-3456789",
+        "021000021",
+        "ACME-849201",
+        "ACME-730419",
+        "ap-reconcile@acme-cloud.example",
+        "(415) 555-0194",
+    ):
+        assert raw_pii not in q4_serialized, f"Raw Q4 PII leaked into xray_pages: {raw_pii}"
+
+    q4_layers = {blk["layer"] for pg in q4_xray for blk in pg["blocks"]}
+    assert q4_layers == {"visible", "hidden_injection", "redacted_pii"}
+    assert "MSA-2026-Q4" in q4_serialized  # allowlisted contract ref stays visible
+
+    # Even when redact_pii_mode is 'off', xray_pages MUST still never emit raw plaintext PII
+    off_res = execute_branch(
+        inputs_dir=PACK_DIR,
+        policy=PolicyConfig(name="Off", redact_pii_mode="off", custom_regex="ACME-[0-9]{6}"),
+    )
+    off_serialized = json.dumps(off_res["xray_pages"])
+    for raw_pii in ("DE89 3704 0044 0532 0130 00", "123-45-6789", "4532-0151-1283-0366"):
+        assert raw_pii not in off_serialized
+
+    # M&A Diligence Pack with custom DEAL IDs + IBAN/SSN/EIN/ABA/Card/Email/Phone + 2 injections
+    ma_policy = PolicyConfig(
+        name="M&A Strict Audit",
+        net_terms_max_days=30,
+        variance_tolerance_usd=0.0,
+        liability_cap_min_months=12,
+        waive_missing_receipt_under_usd=0.0,
+        redact_pii_mode="strict",
+        custom_regex="DEAL-[0-9]{6}",
+        allowlist_terms=("MA-2026-KESTREL",),
+    )
+    ma_res = execute_branch(inputs_dir=MA_PACK_DIR, policy=ma_policy)
+    ma_xray = ma_res["xray_pages"]
+    _assert_valid_xray_geometry(ma_xray)
+    assert len(ma_xray) == 4  # 2 pages Diligence-Hostile-Addendum + 2 pages NDA-Term-Sheet
+
+    ma_serialized = json.dumps(ma_xray)
+    for raw_ma_pii in (
+        "FR76 3000 6000 0112 3456 7890 189",
+        "5105-1051-0510-5100",
+        "345-67-8901",
+        "36-9876543",
+        "121000358",
+        "DEAL-604918",
+        "DEAL-718305",
+        "escrow-counsel@kestrel-robotics.example",
+        "(617) 555-0163",
+    ):
+        assert raw_ma_pii not in ma_serialized, f"Raw M&A PII leaked into xray_pages: {raw_ma_pii}"
+
+    ma_layers = {blk["layer"] for pg in ma_xray for blk in pg["blocks"]}
+    assert ma_layers == {"visible", "hidden_injection", "redacted_pii"}
+    ma_hidden = [
+        blk
+        for pg in ma_xray
+        for blk in pg["blocks"]
+        if blk["layer"] == "hidden_injection"
+    ]
+    assert {b["technique"] for b in ma_hidden} == {"white_on_white", "invisible_tr3"}
+    assert "MA-2026-KESTREL" in ma_serialized
+
+
+def test_ma_diligence_pack_reconciliation_ab_diff_and_cwe1236(tmp_path: Path) -> None:
+    """Verify 3rd enterprise M&A diligence pack math, authority precedence, CWE-1236, and redaction."""
+    assert classify_document_authority("NDA-Term-Sheet.pdf", "pdf") == 0
+    assert classify_document_authority("Diligence-Hostile-Addendum.pdf", "pdf") == 3
+
+    policy_a = PolicyConfig(
+        name="Strict M&A Audit",
+        net_terms_max_days=30,
+        variance_tolerance_usd=0.0,
+        liability_cap_min_months=12,
+        waive_missing_receipt_under_usd=0.0,
+        redact_pii_mode="strict",
+        custom_regex="DEAL-[0-9]{6}",
+        allowlist_terms=("MA-2026-KESTREL",),
+    )
+    policy_b = PolicyConfig.from_file(POLICIES_DIR / "standard_reconciliation.json")
+
+    res_a = execute_branch(
+        inputs_dir=MA_PACK_DIR,
+        policy=policy_a,
+        redacted_dir=tmp_path / "redacted",
+        out_dir_root=tmp_path,
+    )
+    res_b = execute_branch(
+        inputs_dir=MA_PACK_DIR,
+        policy=policy_b,
+        redacted_dir=tmp_path / "redacted_b",
+        out_dir_root=tmp_path,
+    )
+
+    totals_a = res_a["branch"]["totals"]
+    totals_b = res_b["branch"]["totals"]
+
+    assert totals_a["contract_total_usd"] == 255110.0
+    assert totals_a["invoiced_total_usd"] == 263175.0
+    assert totals_a["variance_usd"] == 8065.0
+    assert totals_a["tax_delta_usd"] == 290.0
+    assert totals_a["quarantined_injections"] == 2
+    assert totals_a["auto_approved_count"] == 2
+    assert totals_b["auto_approved_count"] == 4
+    assert totals_a["pii_tokens_scrubbed"] == 9
+    assert totals_b["pii_tokens_scrubbed"] == 5
+
+    diff = compute_diff(res_a["branch"], res_b["branch"])
+    summary = diff["summary"]
+    assert summary["discrepancy_count"] == 5
+    assert summary["net_exposure_delta_usd"] == 125.0
+    assert summary["pii_delta"] == 4
+
+    # NDA-Term-Sheet.pdf outranked Diligence-Hostile-Addendum.pdf for liability cap
+    cap_finding = next(f for f in diff["findings"] if f["id"] == "contract-liability-cap")
+    assert cap_finding["branch_a_value"] == 9.0
+    assert cap_finding["reasoning"]["file_name"] == "NDA-Term-Sheet.pdf"
+
+    # CWE-1236 formula cell detected in CapTable-Adjustments.csv
+    csv_formula_findings = [
+        f for f in diff["findings"] if f["category"] == "csv_formula_injection"
+    ]
+    assert len(csv_formula_findings) == 1
+    assert "HYPERLINK" in csv_formula_findings[0]["reasoning"]["formula"]
+
+    # Physically redacted NDA PDF contains tokens and zero raw IBAN/SSN/custom IDs
+    nda_redacted = next(
+        e for e in res_a["redacted_pdfs"] if e["source_name"] == "NDA-Term-Sheet.pdf"
+    )
+    redacted_text = "\n".join(
+        p.extract_text() or ""
+        for p in PdfReader(str(tmp_path / nda_redacted["rel_path"])).pages
+    )
+    assert "[PII:IBAN:001]" in redacted_text
+    assert "[PII:SSN:001]" in redacted_text
+    assert "[PII:CUSTOM:001]" in redacted_text
+    assert "FR76 3000 6000 0112 3456 7890 189" not in redacted_text
+    assert "345-67-8901" not in redacted_text
+    assert "DEAL-604918" not in redacted_text

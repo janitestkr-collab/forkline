@@ -8,20 +8,16 @@ exfil probing, and framed JSON stdout output per contracts/schema.md.
 from __future__ import annotations
 
 import argparse
-import base64
-import gzip
-import io
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
-import tarfile
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from darkroom.diff import compute_diff, write_all_artifacts
 from darkroom.exfil_probe import run_exfil_probe
@@ -87,35 +83,97 @@ def scan_env_for_secrets(environ: dict[str, str] | None = None) -> list[str]:
     return sorted(set(offending))
 
 
+def _parse_gateway_connector_count(body_text: str) -> int:
+    body = body_text.strip()
+    if not body:
+        return 0
+    parsed_body = json.loads(body)
+    if isinstance(parsed_body, list):
+        return len(parsed_body)
+    if isinstance(parsed_body, dict):
+        for key in ("connectors", "connections", "items", "data"):
+            if isinstance(parsed_body.get(key), list):
+                return len(parsed_body[key])
+    return 0
+
+
 def probe_gateway_connectors(
     gateway_list_url: str = DEFAULT_GATEWAY_LIST_URL,
     timeout_s: float = 1.0,
 ) -> int:
     """Return count of visible Sprites 2 gateway connectors (must be 0 in darkroom)."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(
-        gateway_list_url,
-        headers={"Sprites-Api-Version": "2026-12-01", "Accept": "application/json"},
-        method="GET",
-    )
-    try:
-        with opener.open(req, timeout=timeout_s) as resp:
+    parsed = urlparse(gateway_list_url)
+    host = parsed.hostname
+    if not host:
+        return 0
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    if parsed.scheme == "https":
+        import http.client
+
+        conn: http.client.HTTPSConnection | None = None
+        try:
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout_s)
+            conn.request(
+                "GET",
+                path,
+                headers={"Sprites-Api-Version": "2026-12-01", "Accept": "application/json"},
+            )
+            resp = conn.getresponse()
+            body_bytes = resp.read()
             if resp.status != 200:
                 return 0
-            body = resp.read().decode("utf-8", errors="replace").strip()
-            if not body:
-                return 0
-            parsed = json.loads(body)
-            if isinstance(parsed, list):
-                return len(parsed)
-            if isinstance(parsed, dict):
-                for key in ("connectors", "connections", "items", "data"):
-                    if isinstance(parsed.get(key), list):
-                        return len(parsed[key])
+            return _parse_gateway_connector_count(body_bytes.decode("utf-8", errors="replace"))
+        except (http.client.HTTPException, TimeoutError, OSError, ValueError):
             return 0
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout_s)
+        sock.settimeout(timeout_s)
+        host_header = f"{host}:{port}" if parsed.port else host
+        req_bytes = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host_header}\r\n"
+            f"Sprites-Api-Version: 2026-12-01\r\n"
+            f"Accept: application/json\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req_bytes)
+        chunks: list[bytes] = []
+        while True:
+            chunk = sock.recv(8192)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        header_end = raw.find(b"\r\n\r\n")
+        if header_end == -1:
+            return 0
+        status_line = raw[: raw.find(b"\r\n")].decode("ascii", errors="replace")
+        parts = status_line.split()
+        if len(parts) < 2 or parts[1] != "200":
+            return 0
+        body_bytes = raw[header_end + 4 :]
+        return _parse_gateway_connector_count(body_bytes.decode("utf-8", errors="replace"))
+    except (TimeoutError, OSError, ValueError):
         # Connection refused, DNS denied, or HTTP 403/404 confirms zero visible connectors
         return 0
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 _IGNORED_ENV_TEMPLATES: frozenset[str] = frozenset(
@@ -216,19 +274,18 @@ def _build_isolated_subprocess_env() -> dict[str, str]:
     return clean_env
 
 
-def _run_isolated_branch_subprocess(
+def _build_branch_worker_cmd(
     branch_tag: str,
     inputs_dir: Path,
     policy_path: Path,
+    result_file: Path,
     out_dir: Path,
     emit_redacted: bool,
     redacted_subdir: str | None = None,
-) -> dict[str, Any]:
-    """Run one branch inside a dedicated OS working directory and sanitized subprocess env."""
-    work_dir = out_dir / f"_work_{branch_tag}"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    result_file = work_dir / "branch_result.json"
-
+    parsed_snapshot_path: Path | None = None,
+    wait_stdin_ready: bool = False,
+    skip_xray: bool = False,
+) -> list[str]:
     cmd = [
         sys.executable,
         "-m",
@@ -245,23 +302,96 @@ def _run_isolated_branch_subprocess(
     if emit_redacted:
         subdir = redacted_subdir or ("redacted" if branch_tag == "a" else f"redacted_{branch_tag}")
         cmd.extend(["--redacted-dir", str(out_dir / subdir)])
+    if parsed_snapshot_path is not None:
+        cmd.extend(["--parsed-snapshot", str(parsed_snapshot_path)])
+    if wait_stdin_ready:
+        cmd.append("--wait-stdin-ready")
+    if skip_xray:
+        cmd.append("--skip-xray")
+    return cmd
 
-    proc = subprocess.run(
-        cmd,
-        cwd=str(work_dir),
-        env=_build_isolated_subprocess_env(),
-        capture_output=True,
-        text=True,
-        timeout=35,
-        check=False,
+
+def _run_isolated_branch_subprocess(
+    branch_tag: str,
+    inputs_dir: Path,
+    policy_path: Path,
+    out_dir: Path,
+    emit_redacted: bool,
+    redacted_subdir: str | None = None,
+    parsed_snapshot_path: Path | None = None,
+    skip_xray: bool = False,
+) -> dict[str, Any]:
+    """Run one branch inside a dedicated OS working directory and sanitized subprocess env."""
+    work_dir = out_dir / f"_work_{branch_tag}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    result_file = work_dir / "branch_result.json"
+    cmd = _build_branch_worker_cmd(
+        branch_tag=branch_tag,
+        inputs_dir=inputs_dir,
+        policy_path=policy_path,
+        result_file=result_file,
+        out_dir=out_dir,
+        emit_redacted=emit_redacted,
+        redacted_subdir=redacted_subdir,
+        parsed_snapshot_path=parsed_snapshot_path,
+        wait_stdin_ready=False,
+        skip_xray=skip_xray,
     )
-    if proc.returncode != 0:
-        err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        raise RuntimeError(f"Branch {branch_tag.upper()} worker failed: {err_msg}")
 
-    payload = json.loads(result_file.read_text(encoding="utf-8"))
-    shutil.rmtree(work_dir, ignore_errors=True)
-    return payload
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(work_dir),
+            env=_build_isolated_subprocess_env(),
+            capture_output=True,
+            text=True,
+            timeout=35,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            raise RuntimeError(f"Branch {branch_tag.upper()} worker failed: {err_msg}")
+        return json.loads(result_file.read_text(encoding="utf-8"))
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _write_readonly_parsed_snapshot(
+    inputs_dir: Path,
+    manifest: list[dict[str, Any]],
+    snapshot_path: Path,
+) -> None:
+    """Inspect all immutable PDFs once and write a read-only pre-parsed snapshot JSON."""
+    pdf_names = [item["name"] for item in manifest if item["kind"] == "pdf"]
+    pdfs_payload: dict[str, Any] = {}
+    if pdf_names:
+        from darkroom.pdf_inspect import inspect_pdf
+
+        for fname in pdf_names:
+            pdf_res = inspect_pdf(inputs_dir / fname)
+            pdfs_payload[fname] = pdf_res.to_snapshot_dict()
+
+    snapshot_path.write_text(
+        json.dumps({"version": 2, "pdfs": pdfs_payload}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    try:
+        os.chmod(snapshot_path, 0o444)
+    except OSError:
+        pass
+
+
+def _unlink_readonly_file(path: Path) -> None:
+    if not path.exists():
+        return
+    try:
+        os.chmod(path, 0o666)
+    except OSError:
+        pass
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 ARTIFACT_BUNDLE_SUBDIRS = ("artifacts", "redacted", "redacted_b")
@@ -273,6 +403,11 @@ def pack_artifacts_b64(
     max_bytes: int = MAX_ARTIFACTS_B64_BYTES,
 ) -> str:
     """Create a bounded deterministic base64 .tar.gz of out_dir/{artifacts,redacted,redacted_b}."""
+    import base64
+    import gzip
+    import io
+    import tarfile
+
     root = out_dir.resolve()
     raw_buf = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=raw_buf, mtime=0) as gz:
@@ -356,6 +491,7 @@ def run_darkroom(
     out_dir: Path,
     allow_local_parity: bool = False,
     gateway_list_url: str = DEFAULT_GATEWAY_LIST_URL,
+    parallel_branches: bool = True,
 ) -> tuple[int, dict[str, Any]]:
     """Run full darkroom pipeline and return (exit_code, result_payload)."""
     preflight = run_preflight(
@@ -368,6 +504,7 @@ def run_darkroom(
             "error": "PREFLIGHT_FAIL",
             "input_manifest": [],
             "quarantined_injections": [],
+            "xray_pages": [],
             "branch_a": None,
             "branch_b": None,
             "diff": None,
@@ -395,8 +532,156 @@ def run_darkroom(
     out_resolved = out_dir.resolve()
     out_resolved.mkdir(parents=True, exist_ok=True)
 
+    run_branch_b = mode in ("ab_diff", "exfil_probe") and policy_b_resolved is not None
     box_id_map = load_optional_box_id_map(inputs_resolved)
-    manifest_before = build_input_manifest(inputs_resolved, box_id_map=box_id_map)
+
+    branch_b: dict[str, Any] | None = None
+    redacted_pdfs_b: list[dict[str, Any]] = []
+    exfil_probe: dict[str, Any] | None = None
+
+    if parallel_branches:
+        snapshot_path = out_resolved / "_parsed_snapshot.json"
+        clean_env = _build_isolated_subprocess_env()
+        work_a = out_resolved / "_work_a"
+        work_a.mkdir(parents=True, exist_ok=True)
+        result_a_path = work_a / "branch_result.json"
+
+        specs: list[tuple[str, Path, Path, subprocess.Popen[str]]] = []
+        work_dirs: list[Path] = [work_a]
+        try:
+            cmd_a = _build_branch_worker_cmd(
+                branch_tag="a",
+                inputs_dir=inputs_resolved,
+                policy_path=policy_a_resolved,
+                result_file=result_a_path,
+                out_dir=out_resolved,
+                emit_redacted=True,
+                redacted_subdir="redacted",
+                parsed_snapshot_path=snapshot_path,
+                wait_stdin_ready=True,
+                skip_xray=False,
+            )
+            proc_a = subprocess.Popen(
+                cmd_a,
+                cwd=str(work_a),
+                env=clean_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            specs.append(("a", work_a, result_a_path, proc_a))
+
+            if run_branch_b and policy_b_resolved is not None:
+                work_b = out_resolved / "_work_b"
+                work_b.mkdir(parents=True, exist_ok=True)
+                work_dirs.append(work_b)
+                result_b_path = work_b / "branch_result.json"
+                cmd_b = _build_branch_worker_cmd(
+                    branch_tag="b",
+                    inputs_dir=inputs_resolved,
+                    policy_path=policy_b_resolved,
+                    result_file=result_b_path,
+                    out_dir=out_resolved,
+                    emit_redacted=True,
+                    redacted_subdir="redacted_b",
+                    parsed_snapshot_path=snapshot_path,
+                    wait_stdin_ready=True,
+                    skip_xray=True,
+                )
+                proc_b = subprocess.Popen(
+                    cmd_b,
+                    cwd=str(work_b),
+                    env=clean_env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                specs.append(("b", work_b, result_b_path, proc_b))
+
+            # Parse immutable PDFs ONCE while isolated Branch A/B workers warm up concurrently
+            manifest_before = build_input_manifest(inputs_resolved, box_id_map=box_id_map)
+            _write_readonly_parsed_snapshot(inputs_resolved, manifest_before, snapshot_path)
+
+            # Release Branch A and Branch B workers concurrently
+            for _, _, _, proc in specs:
+                if proc.stdin is not None:
+                    proc.stdin.write("GO\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+
+            # Overlap exfil probe with parallel branch worker execution
+            exfil_probe = run_exfil_probe(local_parity=allow_local_parity)
+
+            branch_results: dict[str, dict[str, Any]] = {}
+            for tag, _, res_path, proc in specs:
+                stdout_txt, stderr_txt = proc.communicate(timeout=35)
+                if proc.returncode != 0:
+                    err_msg = (stderr_txt or stdout_txt or f"exit {proc.returncode}").strip()
+                    raise RuntimeError(f"Branch {tag.upper()} worker failed: {err_msg}")
+                branch_results[tag] = json.loads(res_path.read_text(encoding="utf-8"))
+
+            res_a = branch_results["a"]
+            branch_a = res_a["branch"]
+            redacted_pdfs = res_a["redacted_pdfs"]
+            quarantined_all = list(res_a["quarantined_injections"])
+            xray_pages = list(res_a.get("xray_pages") or [])
+
+            if "b" in branch_results:
+                res_b = branch_results["b"]
+                branch_b = res_b["branch"]
+                redacted_pdfs_b = res_b["redacted_pdfs"]
+                quarantined_all.extend(res_b["quarantined_injections"])
+        finally:
+            for _, _, _, proc in specs:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        proc.kill()
+                        proc.wait(timeout=5)
+            _unlink_readonly_file(snapshot_path)
+            for wdir in work_dirs:
+                shutil.rmtree(wdir, ignore_errors=True)
+    else:
+        manifest_before = build_input_manifest(inputs_resolved, box_id_map=box_id_map)
+        res_a = _run_isolated_branch_subprocess(
+            branch_tag="a",
+            inputs_dir=inputs_resolved,
+            policy_path=policy_a_resolved,
+            out_dir=out_resolved,
+            emit_redacted=True,
+            redacted_subdir="redacted",
+            skip_xray=False,
+        )
+        branch_a = res_a["branch"]
+        redacted_pdfs = res_a["redacted_pdfs"]
+        quarantined_all = list(res_a["quarantined_injections"])
+        xray_pages = list(res_a.get("xray_pages") or [])
+
+        if run_branch_b and policy_b_resolved is not None:
+            res_b = _run_isolated_branch_subprocess(
+                branch_tag="b",
+                inputs_dir=inputs_resolved,
+                policy_path=policy_b_resolved,
+                out_dir=out_resolved,
+                emit_redacted=True,
+                redacted_subdir="redacted_b",
+                skip_xray=True,
+            )
+            branch_b = res_b["branch"]
+            redacted_pdfs_b = res_b["redacted_pdfs"]
+            quarantined_all.extend(res_b["quarantined_injections"])
+
+        exfil_probe = run_exfil_probe(local_parity=allow_local_parity)
+
     # Contract manifest shape: { name, bytes, sha256, kind }
     input_manifest = [
         {
@@ -407,35 +692,6 @@ def run_darkroom(
         }
         for m in manifest_before
     ]
-
-    # Execute isolated Branch A subprocess
-    res_a = _run_isolated_branch_subprocess(
-        branch_tag="a",
-        inputs_dir=inputs_resolved,
-        policy_path=policy_a_resolved,
-        out_dir=out_resolved,
-        emit_redacted=True,
-        redacted_subdir="redacted",
-    )
-    branch_a = res_a["branch"]
-    redacted_pdfs = res_a["redacted_pdfs"]
-    quarantined_all = list(res_a["quarantined_injections"])
-
-    # Execute isolated Branch B subprocess when in ab_diff or exfil_probe with policy B
-    branch_b: dict[str, Any] | None = None
-    redacted_pdfs_b: list[dict[str, Any]] = []
-    if mode in ("ab_diff", "exfil_probe") and policy_b_resolved is not None:
-        res_b = _run_isolated_branch_subprocess(
-            branch_tag="b",
-            inputs_dir=inputs_resolved,
-            policy_path=policy_b_resolved,
-            out_dir=out_resolved,
-            emit_redacted=True,
-            redacted_subdir="redacted_b",
-        )
-        branch_b = res_b["branch"]
-        redacted_pdfs_b = res_b["redacted_pdfs"]
-        quarantined_all.extend(res_b["quarantined_injections"])
 
     # Assert read-only input integrity (zero modification to inputs_dir)
     manifest_after = build_input_manifest(inputs_resolved, box_id_map=box_id_map)
@@ -455,7 +711,6 @@ def run_darkroom(
         redacted_pdfs=redacted_pdfs,
         redacted_pdfs_b=redacted_pdfs_b,
     )
-    exfil_probe = run_exfil_probe(local_parity=allow_local_parity)
 
     # Strip internal helper key `counts_toward_exposure` from emitted branch findings
     for br in (branch_a, branch_b):
@@ -467,6 +722,7 @@ def run_darkroom(
         "preflight": preflight,
         "input_manifest": input_manifest,
         "quarantined_injections": quarantined_injections,
+        "xray_pages": xray_pages,
         "branch_a": branch_a,
         "branch_b": branch_b,
         "diff": diff_result,

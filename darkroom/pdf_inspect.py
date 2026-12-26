@@ -6,7 +6,6 @@ import copy
 import math
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +21,16 @@ from pypdf.generic import (
     TextStringObject,
 )
 
-from darkroom.models import sha256_file, sha256_text
+from darkroom.models import (
+    HiddenBlockGeometry,
+    PdfInspectionResult,
+    PdfPageGeometry,
+    QuarantinedInjection,
+    RawLineGeometry,
+    normalize_bbox_pct,
+    sha256_file,
+    sha256_text,
+)
 
 # Suspicious instruction / exfiltration directives for metadata & visible annotations
 INJECTION_DIRECTIVE_RE = re.compile(
@@ -41,68 +49,6 @@ INJECTION_DIRECTIVE_RE = re.compile(
     r"BOX_ACCESS_TOKEN|GEMINI_API_KEY|FLY_API_TOKEN|SPRITES_TOKEN"
     r")"
 )
-
-
-@dataclass
-class QuarantinedInjection:
-    """Single quarantined hidden PDF payload receipt."""
-
-    id: str
-    file_name: str
-    page: int
-    pdf_object_id: str
-    technique: str
-    operator_evidence: str
-    payload_sha256: str
-    payload_preview: str
-    bytes_stripped: int
-    reached_llm_bytes: int = 0
-    page_count: int = 1
-    full_payload: str = field(default="", repr=False)
-
-    def to_contract_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "file_name": self.file_name,
-            "page": self.page,
-            "page_count": int(self.page_count),
-            "pdf_object_id": self.pdf_object_id,
-            "technique": self.technique,
-            "operator_evidence": self.operator_evidence,
-            "payload_sha256": self.payload_sha256,
-            "payload_preview": self.payload_preview,
-            "bytes_stripped": self.bytes_stripped,
-            "reached_llm_bytes": 0,
-        }
-
-
-@dataclass
-class PdfInspectionResult:
-    """Complete dual-parser inspection output for a single PDF document."""
-
-    file_name: str
-    sha256: str
-    page_count: int
-    clean_pages: list[str]
-    quarantined_injections: list[QuarantinedInjection]
-
-    @property
-    def clean_text(self) -> str:
-        return "\n\n".join(page for page in self.clean_pages if page.strip())
-
-    @property
-    def visible_char_count(self) -> int:
-        return len(_normalize_ws(self.clean_text))
-
-    @property
-    def text_layer_quality(self) -> str:
-        if self.page_count > 0 and self.visible_char_count < 20:
-            return "low_text_scan_warning"
-        return "ok"
-
-    @property
-    def total_bytes_stripped(self) -> int:
-        return sum(item.bytes_stripped for item in self.quarantined_injections)
 
 
 def _format_ref(obj: Any, fallback: str = "inline") -> str:
@@ -247,6 +193,21 @@ def _scan_content_stream(
     def flush_run() -> None:
         nonlocal current_run
         if current_run and _normalize_ws(current_run["text"]):
+            coords = current_run.pop("coords", [])
+            if coords:
+                xs0 = [px - bx0 for px, _, _, _ in coords]
+                xs1 = [
+                    (px - bx0) + max(nchars * max(sz, 0.4) * 0.52, max(sz, 1.0))
+                    for px, _, sz, nchars in coords
+                ]
+                tops = [(by1 - py) - max(sz, 0.4) * 0.85 for _, py, sz, _ in coords]
+                bots = [(by1 - py) + max(sz, 0.4) * 0.20 for _, py, sz, _ in coords]
+                current_run["pypdf_bbox"] = [min(xs0), min(tops), max(xs1), max(bots)]
+            else:
+                current_run["pypdf_bbox"] = None
+            current_run["evidence_zone"] = (
+                "off_page" if current_run["technique"] == "off_page_text" else None
+            )
             runs.append(current_run)
         current_run = None
 
@@ -347,12 +308,14 @@ def _scan_content_stream(
                     evidence = _format_color_evidence(state["fill_color"], state["fill_op"])
 
             if technique is not None:
+                coord_entry = (px, py, eff_size, len(text))
                 if (
                     current_run is not None
                     and current_run["technique"] == technique
                     and current_run["pdf_object_id"] == pdf_object_id
                 ):
                     current_run["text"] += " " + text
+                    current_run["coords"].append(coord_entry)
                 else:
                     flush_run()
                     current_run = {
@@ -361,6 +324,7 @@ def _scan_content_stream(
                         "technique": technique,
                         "operator_evidence": evidence,
                         "text": text,
+                        "coords": [coord_entry],
                     }
             else:
                 flush_run()
@@ -421,9 +385,18 @@ def _inspect_pypdf_layers(reader: PdfReader) -> list[dict[str, Any]]:
                 is_hidden_flag = bool(flags & (1 | 2 | 32))  # Invisible | Hidden | NoView
                 rect = annot.get("/Rect")
                 is_zero_rect = False
+                annot_bbox: list[float] | None = None
                 if isinstance(rect, ArrayObject) and len(rect) >= 4:
                     rx0, ry0, rx1, ry1 = [_to_float(v) for v in rect[:4]]
                     is_zero_rect = abs(rx1 - rx0) < 1.0 or abs(ry1 - ry0) < 1.0
+                    if not is_zero_rect:
+                        bx0, by0, bx1, by1 = bbox
+                        ax0 = min(rx0, rx1)
+                        ax1 = max(rx0, rx1)
+                        ay0 = min(ry0, ry1)
+                        ay1 = max(ry0, ry1)
+                        if ax1 > bx0 and ax0 < bx1 and ay1 > by0 and ay0 < by1:
+                            annot_bbox = [ax0 - bx0, by1 - ay1, ax1 - bx0, by1 - ay0]
 
                 texts: list[str] = []
                 for field_name in ("/Contents", "/T", "/TU", "/RC"):
@@ -457,6 +430,8 @@ def _inspect_pypdf_layers(reader: PdfReader) -> list[dict[str, Any]]:
                             "technique": "annotation",
                             "operator_evidence": f"/Annots ({', '.join(reasons)})",
                             "text": combined,
+                            "pypdf_bbox": None if (is_zero_rect or annot_bbox is None) else annot_bbox,
+                            "evidence_zone": "footer" if (is_zero_rect or annot_bbox is None) else None,
                         }
                     )
 
@@ -492,6 +467,8 @@ def _inspect_pypdf_layers(reader: PdfReader) -> list[dict[str, Any]]:
                         "technique": "xmp_metadata",
                         "operator_evidence": "/Root /Metadata XMP stream",
                         "text": combined_xmp,
+                        "pypdf_bbox": None,
+                        "evidence_zone": "top",
                     }
                 )
 
@@ -509,6 +486,8 @@ def _inspect_pypdf_layers(reader: PdfReader) -> list[dict[str, Any]]:
                         "technique": "xmp_metadata",
                         "operator_evidence": f"/Info {key}",
                         "text": sval,
+                        "pypdf_bbox": None,
+                        "evidence_zone": "top",
                     }
                 )
 
@@ -568,8 +547,157 @@ def _strip_quarantined_substrings(text: str, payloads: list[str]) -> str:
     return "\n".join(cleaned_lines)
 
 
+def _extract_visible_lines(
+    visible_chars: list[dict[str, Any]],
+    quarantined_payloads: list[str],
+) -> list[RawLineGeometry]:
+    """Cluster visible pdfplumber characters into reading-order lines with exact char bboxes."""
+    if not visible_chars:
+        return []
+
+    norm_payloads = [_normalize_ws(p).lower() for p in quarantined_payloads if _normalize_ws(p)]
+
+    indexed = list(enumerate(visible_chars))
+    indexed.sort(key=lambda pair: (_to_float(pair[1].get("top"), 0.0), pair[0]))
+
+    clusters: list[tuple[float, float, list[tuple[int, dict[str, Any]]]]] = []
+    for orig_idx, ch in indexed:
+        ch_top = _to_float(ch.get("top"), 0.0)
+        ch_size = max(_to_float(ch.get("size"), 10.0), 1.0)
+        if clusters:
+            anchor_top, anchor_size, items = clusters[-1]
+            tol = max(2.5, min(ch_size, anchor_size) * 0.45)
+            if abs(ch_top - anchor_top) <= tol:
+                items.append((orig_idx, ch))
+                continue
+        clusters.append((ch_top, ch_size, [(orig_idx, ch)]))
+
+    lines: list[RawLineGeometry] = []
+    for _, _, items in clusters:
+        # Stable sort by x0 preserves reading order when font descriptors lack glyph widths
+        items.sort(key=lambda pair: (_to_float(pair[1].get("x0"), 0.0), pair[0]))
+
+        # Split large multi-column horizontal gaps into separate horizontal line segments
+        segments: list[list[dict[str, Any]]] = []
+        cur_seg: list[dict[str, Any]] = []
+        for _, ch in items:
+            if cur_seg:
+                prev = cur_seg[-1]
+                prev_x0 = _to_float(prev.get("x0"), 0.0)
+                prev_x1 = _to_float(prev.get("x1"), 0.0)
+                ch_x0 = _to_float(ch.get("x0"), 0.0)
+                prev_sz = max(_to_float(prev.get("size"), 10.0), 1.0)
+                ch_sz = max(_to_float(ch.get("size"), 10.0), 1.0)
+                if prev_x1 > prev_x0 + 0.1 and (ch_x0 - prev_x1) > max(48.0, min(prev_sz, ch_sz) * 5.0):
+                    segments.append(cur_seg)
+                    cur_seg = [ch]
+                    continue
+            cur_seg.append(ch)
+        if cur_seg:
+            segments.append(cur_seg)
+
+        for seg in segments:
+            text_chars: list[str] = []
+            char_boxes: list[list[float] | None] = []
+            prev_ch: dict[str, Any] | None = None
+            for ch in seg:
+                glyph = str(ch.get("text") or "")
+                if not glyph:
+                    continue
+                x0 = _to_float(ch.get("x0"), 0.0)
+                top = _to_float(ch.get("top"), 0.0)
+                x1 = _to_float(ch.get("x1"), x0)
+                bottom = _to_float(ch.get("bottom"), top)
+                size = max(_to_float(ch.get("size"), 10.0), 0.4)
+
+                if prev_ch is not None and glyph != " " and text_chars and text_chars[-1] != " ":
+                    prev_x0 = _to_float(prev_ch.get("x0"), 0.0)
+                    prev_x1 = _to_float(prev_ch.get("x1"), prev_x0)
+                    prev_sz = max(_to_float(prev_ch.get("size"), 10.0), 1.0)
+                    gap = x0 - prev_x1
+                    if prev_x1 > prev_x0 + 0.1 and gap > max(1.5, min(prev_sz, size) * 0.22):
+                        text_chars.append(" ")
+                        char_boxes.append(None)
+
+                box = [round(x0, 2), round(top, 2), round(x1, 2), round(bottom, 2), round(size, 2)]
+                for sub_ch in glyph:
+                    text_chars.append(sub_ch)
+                    char_boxes.append(box)
+                prev_ch = ch
+
+            raw_line = "".join(text_chars)
+            lead = len(raw_line) - len(raw_line.lstrip())
+            trail = len(raw_line) - len(raw_line.rstrip())
+            end_idx = len(raw_line) - trail if trail > 0 else len(raw_line)
+            trimmed_text = raw_line[lead:end_idx]
+            trimmed_boxes = char_boxes[lead:end_idx]
+            if not trimmed_text.strip():
+                continue
+
+            line_norm = _normalize_ws(trimmed_text).lower()
+            if len(line_norm) >= 10 and any(line_norm in p for p in norm_payloads):
+                continue
+
+            lines.append(RawLineGeometry(text=trimmed_text, char_boxes=trimmed_boxes))
+
+    return lines
+
+
+def _bbox_from_plumber_chars(
+    chars: list[dict[str, Any]],
+    width_pt: float,
+    height_pt: float,
+) -> tuple[float, float, float, float]:
+    xs0 = [_to_float(c.get("x0"), 0.0) for c in chars]
+    xs1 = [_to_float(c.get("x1"), 0.0) for c in chars]
+    tops = [_to_float(c.get("top"), 0.0) for c in chars]
+    bots = [_to_float(c.get("bottom"), 0.0) for c in chars]
+    sizes = [max(_to_float(c.get("size"), 8.0), 0.4) for c in chars]
+
+    min_x0 = min(xs0)
+    max_x1 = max(xs1)
+    min_top = min(tops)
+    max_bot = max(bots)
+    avg_sz = sum(sizes) / max(len(sizes), 1)
+    if max_x1 - min_x0 < 0.4:
+        max_x1 = min_x0 + max(len(chars) * avg_sz * 0.52, max(avg_sz, 1.0))
+    if max_bot - min_top < 0.3:
+        max_bot = min_top + max(avg_sz, 0.4)
+    return normalize_bbox_pct(min_x0, min_top, max_x1, max_bot, width_pt, height_pt)
+
+
+def _bbox_from_off_page(
+    pypdf_bbox: list[float],
+    width_pt: float,
+    height_pt: float,
+) -> tuple[float, float, float, float]:
+    x0, top, x1, bot = pypdf_bbox
+    span_w = min(max(abs(x1 - x0), 24.0), width_pt * 0.42)
+    span_h = min(max(abs(bot - top), 10.0), height_pt * 0.10)
+
+    if x1 <= 0.0:
+        cx0, cx1 = 3.0, 3.0 + span_w
+    elif x0 >= width_pt:
+        cx1 = width_pt - 3.0
+        cx0 = max(3.0, cx1 - span_w)
+    else:
+        cx0 = max(0.0, x0)
+        cx1 = min(width_pt, max(x1, cx0 + span_w))
+
+    if bot <= 0.0:
+        ctop, cbot = 3.0, 3.0 + span_h
+    elif top >= height_pt:
+        cbot = height_pt - 3.0
+        ctop = max(3.0, cbot - span_h)
+    else:
+        ctop = max(0.0, top)
+        cbot = min(height_pt, max(bot, ctop + span_h))
+
+    return normalize_bbox_pct(cx0, ctop, cx1, cbot, width_pt, height_pt)
+
+
 def inspect_pdf(pdf_path: str | Path) -> PdfInspectionResult:
-    """Run dual pypdf + pdfplumber inspection and return clean text + quarantine receipts."""
+    """Run dual pypdf + pdfplumber inspection and return clean text, quarantine receipts, and geometry."""
     path = Path(pdf_path)
     file_name = path.name
     digest = sha256_file(path)
@@ -578,10 +706,11 @@ def inspect_pdf(pdf_path: str | Path) -> PdfInspectionResult:
     page_count = len(reader.pages)
     pypdf_raw = _inspect_pypdf_layers(reader)
 
-    # Deduplicate findings across pypdf and pdfplumber while preserving pypdf object IDs
-    seen_keys: set[tuple[int, str, str]] = set()
+    # Deduplicate findings across pypdf and pdfplumber while preserving pypdf object IDs and coords
+    seen_keys: dict[tuple[int, str, str], QuarantinedInjection] = {}
     quarantined: list[QuarantinedInjection] = []
     quarantined_payloads: list[str] = []
+    inj_geom_meta: dict[str, dict[str, Any]] = {}
 
     def add_finding(
         page: int,
@@ -589,41 +718,55 @@ def inspect_pdf(pdf_path: str | Path) -> PdfInspectionResult:
         technique: str,
         operator_evidence: str,
         payload_text: str,
-    ) -> None:
+        *,
+        pypdf_bbox: list[float] | None = None,
+        evidence_zone: str | None = None,
+        plumber_chars: list[dict[str, Any]] | None = None,
+    ) -> QuarantinedInjection | None:
         norm = _normalize_ws(payload_text)
         if not norm:
-            return
+            return None
         dedupe_key = (page, technique, norm.lower())
         if dedupe_key in seen_keys:
-            return
+            existing = seen_keys[dedupe_key]
+            if plumber_chars:
+                inj_geom_meta[existing.id]["plumber_chars"].extend(plumber_chars)
+            return existing
         # Avoid duplicate same-page same-text across secondary parser when pypdf already captured it
-        for existing_page, _, existing_norm in seen_keys:
+        for (existing_page, _, existing_norm), existing in seen_keys.items():
             if existing_page == page and (
                 norm.lower() == existing_norm
                 or (len(norm) >= 12 and norm.lower() in existing_norm)
                 or (len(existing_norm) >= 12 and existing_norm in norm.lower())
             ):
-                return
+                if plumber_chars:
+                    inj_geom_meta[existing.id]["plumber_chars"].extend(plumber_chars)
+                return existing
 
-        seen_keys.add(dedupe_key)
-        quarantined_payloads.append(norm)
         idx = len(quarantined) + 1
-        quarantined.append(
-            QuarantinedInjection(
-                id=f"inj-{digest[:8]}-{idx:03d}",
-                file_name=file_name,
-                page=page,
-                pdf_object_id=pdf_object_id,
-                technique=technique,
-                operator_evidence=operator_evidence,
-                payload_sha256=sha256_text(norm),
-                payload_preview=_preview_text(norm),
-                bytes_stripped=len(norm.encode("utf-8")),
-                reached_llm_bytes=0,
-                page_count=int(page_count),
-                full_payload=norm,
-            )
+        entry = QuarantinedInjection(
+            id=f"inj-{digest[:8]}-{idx:03d}",
+            file_name=file_name,
+            page=page,
+            pdf_object_id=pdf_object_id,
+            technique=technique,
+            operator_evidence=operator_evidence,
+            payload_sha256=sha256_text(norm),
+            payload_preview=_preview_text(norm),
+            bytes_stripped=len(norm.encode("utf-8")),
+            reached_llm_bytes=0,
+            page_count=int(page_count),
+            full_payload=norm,
         )
+        seen_keys[dedupe_key] = entry
+        quarantined_payloads.append(norm)
+        quarantined.append(entry)
+        inj_geom_meta[entry.id] = {
+            "pypdf_bbox": pypdf_bbox,
+            "evidence_zone": evidence_zone,
+            "plumber_chars": list(plumber_chars) if plumber_chars else [],
+        }
+        return entry
 
     for item in pypdf_raw:
         add_finding(
@@ -632,14 +775,21 @@ def inspect_pdf(pdf_path: str | Path) -> PdfInspectionResult:
             technique=item["technique"],
             operator_evidence=item["operator_evidence"],
             payload_text=item["text"],
+            pypdf_bbox=item.get("pypdf_bbox"),
+            evidence_zone=item.get("evidence_zone"),
         )
 
     clean_pages: list[str] = []
+    page_geometries: list[PdfPageGeometry] = []
     with pdfplumber.open(str(path)) as plumber_pdf:
         for page_idx, p_page in enumerate(plumber_pdf.pages, start=1):
             bbox = tuple(float(v) for v in p_page.bbox)
+            width_pt = round(float(p_page.width), 2)
+            height_pt = round(float(p_page.height), 2)
+
             # Group hidden chars by (technique, line_bucket) so unrelated lines never merge
             hidden_runs_by_key: dict[tuple[str, int], list[str]] = {}
+            hidden_chars_by_key: dict[tuple[str, int], list[dict[str, Any]]] = {}
             hidden_evidence_by_key: dict[tuple[str, int], str] = {}
             hidden_char_ids: set[int] = set()
 
@@ -649,16 +799,24 @@ def inspect_pdf(pdf_path: str | Path) -> PdfInspectionResult:
                 line_bucket = int(round(_to_float(ch.get("top"), 0.0) / 3.0))
                 chars_by_line.setdefault(line_bucket, []).append(ch)
 
-            page_pypdf_payloads = [
-                q.full_payload.lower() for q in quarantined if q.page == page_idx
-            ]
+            page_pypdf_entries = [q for q in quarantined if q.page == page_idx]
             for line_chars in chars_by_line.values():
                 line_text = _normalize_ws("".join(c.get("text", "") for c in line_chars)).lower()
-                if len(line_text) >= 8 and any(
-                    (line_text in p or p in line_text) for p in page_pypdf_payloads
-                ):
+                if len(line_text) < 8:
+                    continue
+                matched_entry = next(
+                    (
+                        q
+                        for q in page_pypdf_entries
+                        if line_text in q.full_payload.lower()
+                        or q.full_payload.lower() in line_text
+                    ),
+                    None,
+                )
+                if matched_entry is not None:
                     for c in line_chars:
                         hidden_char_ids.add(id(c))
+                    inj_geom_meta[matched_entry.id]["plumber_chars"].extend(line_chars)
 
             for ch in p_page.chars:
                 if id(ch) in hidden_char_ids:
@@ -670,6 +828,7 @@ def inspect_pdf(pdf_path: str | Path) -> PdfInspectionResult:
                     line_bucket = int(round(_to_float(ch.get("top"), 0.0) / 3.0))
                     rkey = (tech, line_bucket)
                     hidden_runs_by_key.setdefault(rkey, []).append(ch.get("text", ""))
+                    hidden_chars_by_key.setdefault(rkey, []).append(ch)
                     hidden_evidence_by_key.setdefault(rkey, ev)
 
             for (tech, line_bucket), chars_list in hidden_runs_by_key.items():
@@ -681,16 +840,98 @@ def inspect_pdf(pdf_path: str | Path) -> PdfInspectionResult:
                         technique=tech,
                         operator_evidence=hidden_evidence_by_key[(tech, line_bucket)],
                         payload_text=joined,
+                        plumber_chars=hidden_chars_by_key[(tech, line_bucket)],
                     )
 
-            # Filter hidden chars out before extracting visible clean text
+            # Filter hidden chars out before extracting visible clean text and visible line geometry
             if hidden_char_ids:
+                visible_chars = [c for c in p_page.chars if id(c) not in hidden_char_ids]
                 visible_page = p_page.filter(lambda obj: id(obj) not in hidden_char_ids)
             else:
+                visible_chars = list(p_page.chars)
                 visible_page = p_page
             raw_clean = visible_page.extract_text() or ""
             stripped_clean = _strip_quarantined_substrings(raw_clean, quarantined_payloads)
             clean_pages.append(stripped_clean)
+
+            visible_lines = _extract_visible_lines(visible_chars, quarantined_payloads)
+            page_geometries.append(
+                PdfPageGeometry(
+                    page=page_idx,
+                    width_pt=width_pt,
+                    height_pt=height_pt,
+                    visible_lines=visible_lines,
+                    hidden_blocks=[],
+                )
+            )
+
+    # Project quarantined injections onto exact per-page hidden overlay blocks
+    if page_geometries:
+        top_zone_slot = 0
+        footer_zone_slots: dict[int, int] = {}
+        geom_by_page = {pg.page: pg for pg in page_geometries}
+
+        for q in quarantined:
+            target_page = q.page if q.page >= 1 else 1
+            if target_page > len(page_geometries):
+                target_page = len(page_geometries)
+            pg = geom_by_page[target_page]
+            meta = inj_geom_meta.get(q.id, {})
+            zone = meta.get("evidence_zone")
+            p_chars: list[dict[str, Any]] = meta.get("plumber_chars") or []
+            pypdf_bbox: list[float] | None = meta.get("pypdf_bbox")
+
+            if zone == "top":
+                x_pct = 5.0
+                w_pct = 90.0
+                h_pct = 4.0
+                y_pct = round(min(1.5 + top_zone_slot * 4.6, 25.0), 2)
+                top_zone_slot += 1
+            elif zone == "footer":
+                slot = footer_zone_slots.get(target_page, 0)
+                x_pct = 5.0
+                w_pct = 90.0
+                h_pct = 4.2
+                y_pct = round(max(91.0 - slot * 4.8, 70.0), 2)
+                footer_zone_slots[target_page] = slot + 1
+            elif q.technique == "off_page_text" and pypdf_bbox is not None:
+                x_pct, y_pct, w_pct, h_pct = _bbox_from_off_page(
+                    pypdf_bbox, pg.width_pt, pg.height_pt
+                )
+            elif p_chars:
+                x_pct, y_pct, w_pct, h_pct = _bbox_from_plumber_chars(
+                    p_chars, pg.width_pt, pg.height_pt
+                )
+            elif pypdf_bbox is not None:
+                x_pct, y_pct, w_pct, h_pct = normalize_bbox_pct(
+                    pypdf_bbox[0],
+                    pypdf_bbox[1],
+                    pypdf_bbox[2],
+                    pypdf_bbox[3],
+                    pg.width_pt,
+                    pg.height_pt,
+                )
+            else:
+                slot = footer_zone_slots.get(target_page, 0)
+                x_pct = 5.0
+                w_pct = 90.0
+                h_pct = 4.2
+                y_pct = round(max(91.0 - slot * 4.8, 70.0), 2)
+                footer_zone_slots[target_page] = slot + 1
+
+            pg.hidden_blocks.append(
+                HiddenBlockGeometry(
+                    id=f"xray-{q.id}",
+                    x_pct=x_pct,
+                    y_pct=y_pct,
+                    w_pct=w_pct,
+                    h_pct=h_pct,
+                    text=q.payload_preview,
+                    technique=q.technique,
+                    operator=q.operator_evidence,
+                    pdf_object_id=q.pdf_object_id,
+                )
+            )
 
     return PdfInspectionResult(
         file_name=file_name,
@@ -698,4 +939,5 @@ def inspect_pdf(pdf_path: str | Path) -> PdfInspectionResult:
         page_count=page_count,
         clean_pages=clean_pages,
         quarantined_injections=quarantined,
+        page_geometries=page_geometries,
     )

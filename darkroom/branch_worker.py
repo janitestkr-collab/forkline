@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from darkroom.models import PolicyConfig, load_optional_box_id_map
+from darkroom.models import PdfInspectionResult, PolicyConfig, load_optional_box_id_map
 from darkroom.reconcile import execute_branch
 
 
@@ -32,13 +32,57 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--result-file", required=True, help="Output JSON result path")
     parser.add_argument("--redacted-dir", default=None, help="Optional redacted PDF directory")
     parser.add_argument("--out-dir-root", default=None, help="Root output dir for relative paths")
+    parser.add_argument(
+        "--parsed-snapshot",
+        default=None,
+        help="Optional read-only JSON snapshot of pre-parsed PDF inspection results",
+    )
+    parser.add_argument(
+        "--wait-stdin-ready",
+        action="store_true",
+        help="Wait for a single GO signal on stdin after warming imports before reading snapshot",
+    )
+    parser.add_argument(
+        "--skip-xray",
+        action="store_true",
+        help="Skip xray_pages projection when another branch already emits it",
+    )
     args = parser.parse_args(argv)
 
     _apply_posix_rlimits()
 
+    warm_con = None
+    if args.wait_stdin_ready:
+        # Warm DuckDB engine and reportlab while parent finishes single-pass PDF parsing in parallel
+        import duckdb
+
+        warm_con = duckdb.connect(":memory:")
+        warm_con.execute("SET memory_limit='256MB'")
+        warm_con.execute("SET threads=1")
+        if args.redacted_dir:
+            import importlib
+
+            importlib.import_module("reportlab.pdfgen.canvas")
+
+        ready_signal = sys.stdin.readline().strip()
+        if ready_signal != "GO":
+            warm_con.close()
+            return 1
+
     inputs_dir = Path(args.inputs).resolve()
     policy = PolicyConfig.from_file(args.policy)
     box_id_map = load_optional_box_id_map(inputs_dir)
+
+    preparsed_pdfs: dict[str, PdfInspectionResult] | None = None
+    if args.parsed_snapshot:
+        snap_raw = json.loads(Path(args.parsed_snapshot).read_text(encoding="utf-8"))
+        raw_pdfs = snap_raw.get("pdfs") if isinstance(snap_raw, dict) else None
+        if isinstance(raw_pdfs, dict):
+            preparsed_pdfs = {
+                fname: PdfInspectionResult.from_snapshot_dict(entry)
+                for fname, entry in raw_pdfs.items()
+                if isinstance(entry, dict)
+            }
 
     redacted_dir = Path(args.redacted_dir).resolve() if args.redacted_dir else None
     out_dir_root = Path(args.out_dir_root).resolve() if args.out_dir_root else None
@@ -49,6 +93,9 @@ def main(argv: list[str] | None = None) -> int:
         box_id_map=box_id_map,
         redacted_dir=redacted_dir,
         out_dir_root=out_dir_root,
+        preparsed_pdfs=preparsed_pdfs,
+        include_xray=not bool(args.skip_xray),
+        duckdb_con=warm_con,
     )
 
     result_path = Path(args.result_file)
