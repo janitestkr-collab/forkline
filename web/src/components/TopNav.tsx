@@ -1,0 +1,103 @@
+import type { FC } from 'react';
+import type { RunMode, RuntimeInfo } from '../types/schema';
+import { formatRuntimeLabel } from '../lib/format';
+import { IconCommand, IconForkMark, IconPlay, IconStatusNode } from './Icons';
+
+interface TopNavProps {
+  runtime: RuntimeInfo | null;
+  vmSecretsCount: number;
+  mode: RunMode;
+  isRunning: boolean;
+  topActionIsPrimary: boolean;
+  onRunAction: () => void;
+  onOpenPalette: () => void;
+  onResetToConsole: () => void;
+}
+
+export const TopNav: FC<TopNavProps> = ({
+  runtime,
+  vmSecretsCount,
+  mode,
+  isRunning,
+  topActionIsPrimary,
+  onRunAction,
+  onOpenPalette,
+  onResetToConsole,
+}) => {
+  const spriteName = runtime?.sprite_name ?? 'forkline-core';
+  const checkpointId = runtime?.current_checkpoint_id ?? 'v14';
+  const honestLabel = runtime
+    ? formatRuntimeLabel(runtime.environment, runtime.badge_label)
+    : 'Connecting sandbox';
+  const ctaLabel =
+    mode === 'exfil_probe'
+      ? isRunning
+        ? 'Running Probe'
+        : 'Re-run Probe'
+      : isRunning
+        ? 'Forking Sandbox'
+        : 'Fork & Run';
+
+  return (
+    <header className="top-nav">
+      <div className="top-nav-inner">
+        <div className="brand-cluster">
+          <button
+            type="button"
+            className="brand-mark-btn"
+            onClick={onResetToConsole}
+            aria-label="Forkline console home"
+          >
+            <IconForkMark className="brand-mark-glyph" size={19} />
+            <span className="brand-wordmark">Forkline</span>
+          </button>
+
+          <span className="nav-divider" aria-hidden="true" />
+
+          <div className="runtime-bar" aria-label="Runtime status">
+            <IconStatusNode
+              className={`runtime-glyph ${isRunning ? 'fl-icon--pulse' : ''}`}
+              size={11}
+            />
+            <span className="runtime-seg mono-id">{spriteName}</span>
+            <span className="runtime-sep" aria-hidden="true" />
+            <span className="runtime-seg mono-id">{checkpointId}</span>
+            <span className="runtime-sep" aria-hidden="true" />
+            <span className="runtime-seg mono-figure">{vmSecretsCount} VM secrets</span>
+            <span className="runtime-sep" aria-hidden="true" />
+            <span className="runtime-honest-tag" data-testid="runtime-badge">
+              {honestLabel}
+            </span>
+          </div>
+        </div>
+
+        <div className="nav-actions">
+          <button
+            type="button"
+            className="btn btn-secondary kbd-btn"
+            onClick={onOpenPalette}
+            aria-label="Open command palette"
+            aria-keyshortcuts="Meta+K Control+K"
+            data-testid="palette-trigger"
+          >
+            <kbd className="kbd-chip">
+              <IconCommand size={12} />
+              <span>K</span>
+            </kbd>
+          </button>
+
+          <button
+            type="button"
+            className={`btn ${topActionIsPrimary ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={onRunAction}
+            disabled={isRunning}
+            data-testid="top-run-cta"
+          >
+            <IconPlay size={13} />
+            <span>{ctaLabel}</span>
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+};
