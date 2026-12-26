@@ -1,0 +1,641 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ApiError,
+  commitRun,
+  createRun,
+  getBootstrap,
+  getRun,
+  getSecurityProof,
+  rewindCheckpoint,
+  uploadBoxFile,
+} from './lib/api';
+import { TransientTimerHub } from './lib/motion';
+import { useRunStream } from './hooks/useRunStream';
+import type {
+  BootstrapResponse,
+  BoxFolder,
+  CheckpointEntry,
+  CommitResponse,
+  OverlayId,
+  PolicyConfig,
+  PolicyPreset,
+  RunMode,
+  RunRecord,
+  SecurityProof,
+} from './types/schema';
+import { TopNav } from './components/TopNav';
+import { RecoveryBanner, type BannerNotice } from './components/RecoveryBanner';
+import { CommandStrip } from './components/CommandStrip';
+import { CheckpointSpine } from './components/CheckpointSpine';
+import { DiffStage } from './components/DiffStage';
+import { ExfilProbePanel } from './components/ExfilProbePanel';
+import { ProofStrip } from './components/ProofStrip';
+import { ProofInspectorDrawer } from './components/ProofInspectorDrawer';
+import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
+
+const DEFAULT_POLICY_A: PolicyConfig = {
+  name: 'Strict Audit',
+  net_terms_max_days: 30,
+  variance_tolerance_usd: 0,
+  liability_cap_min_months: 12,
+  waive_missing_receipt_under_usd: 0,
+  redact_pii_mode: 'strict',
+  custom_regex: 'ACME-[0-9]{6}',
+  allowlist_terms: ['MSA-2026-Q4'],
+};
+
+const DEFAULT_POLICY_B: PolicyConfig = {
+  name: 'Standard',
+  net_terms_max_days: 45,
+  variance_tolerance_usd: 25,
+  liability_cap_min_months: 6,
+  waive_missing_receipt_under_usd: 150,
+  redact_pii_mode: 'standard',
+  custom_regex: 'ACME-[0-9]{6}',
+  allowlist_terms: ['MSA-2026-Q4'],
+};
+
+export function App() {
+  const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
+  const [folders, setFolders] = useState<BoxFolder[]>([]);
+  const [checkpoints, setCheckpoints] = useState<CheckpointEntry[]>([]);
+  const [presets, setPresets] = useState<PolicyPreset[]>([]);
+  const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
+  const [securityProof, setSecurityProof] = useState<SecurityProof | null>(null);
+  const [commitReceipt, setCommitReceipt] = useState<CommitResponse | null>(null);
+
+  const [selectedFolderId, setSelectedFolderId] = useState<string>('');
+  const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
+  const [mode, setMode] = useState<RunMode>('ab_diff');
+  const [selectedBranch, setSelectedBranch] = useState<'a' | 'b'>('a');
+  const [activePresetId, setActivePresetId] = useState<string>('');
+  const [policyA, setPolicyA] = useState<PolicyConfig>(DEFAULT_POLICY_A);
+  const [policyB, setPolicyB] = useState<PolicyConfig>(DEFAULT_POLICY_B);
+  const [instruction, setInstruction] = useState<string>(
+    'Reconcile vendor contract PDF against invoice CSV, scrub PII locally, and quarantine hidden layers.'
+  );
+  const [policyOpen, setPolicyOpen] = useState<boolean>(false);
+
+  const [activeOverlay, setActiveOverlay] = useState<OverlayId>('none');
+  const [banner, setBanner] = useState<BannerNotice | null>(null);
+  const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [uploading, setUploading] = useState<boolean>(false);
+  const [committing, setCommitting] = useState<boolean>(false);
+  const [rewindingCheckpointId, setRewindingCheckpointId] = useState<string | null>(null);
+
+  const pendingRunIdRef = useRef<string | null>(null);
+  const timerHubRef = useRef<TransientTimerHub>(new TransientTimerHub());
+
+  const loadWorkspace = useCallback(async () => {
+    try {
+      const data = await getBootstrap((waitMs) => {
+        setBanner({
+          tone: 'reconnect',
+          message: `Sandbox waking from idle, reconnecting in ${(waitMs / 1000).toFixed(1)}s.`,
+        });
+      });
+
+      setBootstrap(data);
+      setFolders(data.box_folders);
+      setCheckpoints(data.checkpoints);
+      setPresets(data.presets);
+      setActiveRun(data.latest_run);
+      setSecurityProof(data.security_proof);
+      setCommitReceipt(data.latest_run?.box_commit ?? null);
+
+      const firstFolder = data.box_folders[0];
+      if (firstFolder) {
+        setSelectedFolderId((prev) => prev || firstFolder.id);
+        setSelectedFileIds((prev) =>
+          prev.length > 0 ? prev : firstFolder.files.map((f) => f.id)
+        );
+      }
+
+      const firstPreset = data.presets[0];
+      if (firstPreset) {
+        setActivePresetId((prev) => prev || firstPreset.id);
+        setPolicyA(firstPreset.branch_a);
+        setPolicyB(firstPreset.branch_b);
+      }
+
+      setBanner(null);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Unable to reach Forkline API.';
+      setBanner({
+        tone: 'error',
+        message: `Workspace unavailable: ${message}`,
+        actionLabel: 'Retry',
+        onAction: () => {
+          void loadWorkspace();
+        },
+      });
+    }
+  }, []);
+
+  const refreshProof = useCallback(async (runId?: string) => {
+    try {
+      const nextProof = await getSecurityProof(runId);
+      setSecurityProof(nextProof);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to refresh security proof.';
+      setBanner({ tone: 'error', message: msg });
+    }
+  }, []);
+
+  const streamCallbacks = useMemo(
+    () => ({
+      onEvent: (eventType: string, payload: Record<string, unknown>) => {
+        if (eventType === 'checkpoint_created' && typeof payload.checkpoint_id === 'string') {
+          const cpId = payload.checkpoint_id;
+          setBootstrap((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  runtime: {
+                    ...prev.runtime,
+                    current_checkpoint_id: cpId,
+                  },
+                }
+              : prev
+          );
+        }
+      },
+      onDone: async () => {
+        const finishedId = pendingRunIdRef.current;
+        setIsRunning(false);
+        if (!finishedId) return;
+        try {
+          const [fullRun, nextProof, nextBoot] = await Promise.all([
+            getRun(finishedId),
+            getSecurityProof(finishedId),
+            getBootstrap(),
+          ]);
+          setActiveRun(fullRun);
+          setSecurityProof(nextProof);
+          setBootstrap(nextBoot);
+          setCheckpoints(nextBoot.checkpoints);
+          setCommitReceipt(fullRun.box_commit ?? null);
+          setBanner({
+            tone: 'success',
+            message: `Air-gapped fork ${fullRun.fork_name} settled and reaped with zero cold storage.`,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Failed to load completed run.';
+          setBanner({ tone: 'error', message: msg });
+        }
+      },
+      onError: (msg: string) => {
+        setIsRunning(false);
+        setBanner({ tone: 'error', message: msg });
+      },
+    }),
+    []
+  );
+
+  const runStream = useRunStream(streamCallbacks);
+
+  useEffect(() => {
+    void loadWorkspace();
+    const hub = timerHubRef.current;
+    return () => {
+      hub.clearAll();
+    };
+  }, [loadWorkspace]);
+
+  useEffect(() => {
+    if (runStream.reconnecting && runStream.retryInMs !== null) {
+      setBanner({
+        tone: 'reconnect',
+        message: `Sandbox returned 503 Retry-After, reconnecting stream in ${(runStream.retryInMs / 1000).toFixed(1)}s.`,
+      });
+    }
+  }, [runStream.reconnecting, runStream.retryInMs]);
+
+  useEffect(() => {
+    const handleGlobalShortcut = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setActiveOverlay((prev) => (prev === 'palette' ? 'none' : 'palette'));
+      }
+    };
+    window.addEventListener('keydown', handleGlobalShortcut);
+    return () => window.removeEventListener('keydown', handleGlobalShortcut);
+  }, []);
+
+  const currentFolder = useMemo(
+    () => folders.find((f) => f.id === selectedFolderId) ?? folders[0] ?? null,
+    [folders, selectedFolderId]
+  );
+
+  const handleSelectFolder = useCallback(
+    (folderId: string) => {
+      setSelectedFolderId(folderId);
+      const next = folders.find((f) => f.id === folderId);
+      setSelectedFileIds(next ? next.files.map((f) => f.id) : []);
+    },
+    [folders]
+  );
+
+  const handleToggleFile = useCallback((fileId: string) => {
+    setSelectedFileIds((prev) =>
+      prev.includes(fileId) ? prev.filter((id) => id !== fileId) : [...prev, fileId]
+    );
+  }, []);
+
+  const handleApplyPreset = useCallback((preset: PolicyPreset) => {
+    setActivePresetId(preset.id);
+    setPolicyA({ ...preset.branch_a });
+    setPolicyB({ ...preset.branch_b });
+  }, []);
+
+  const handleUploadFile = useCallback(
+    async (file: File) => {
+      if (!selectedFolderId) return;
+      setUploading(true);
+      try {
+        const uploaded = await uploadBoxFile(selectedFolderId, file);
+        setFolders((prev) =>
+          prev.map((folder) => {
+            if (folder.id !== selectedFolderId) return folder;
+            const nextFile = {
+              id: uploaded.box_file_id,
+              name: uploaded.name,
+              size_bytes: uploaded.size_bytes,
+              sha256: uploaded.sha256,
+              kind: uploaded.kind,
+              threat_tag: 'clean',
+            };
+            return {
+              ...folder,
+              files: [...folder.files, nextFile],
+            };
+          })
+        );
+        setSelectedFileIds((prev) => [...prev, uploaded.box_file_id]);
+        setBanner({
+          tone: 'success',
+          message: `Uploaded ${uploaded.name} to ${uploaded.folder_path} (${uploaded.box_file_id}).`,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'File upload failed.';
+        setBanner({ tone: 'error', message: msg });
+      } finally {
+        setUploading(false);
+      }
+    },
+    [selectedFolderId]
+  );
+
+  const handleStartRun = useCallback(
+    async (overrideMode?: RunMode) => {
+      const targetMode = overrideMode ?? mode;
+      const folderId = selectedFolderId || folders[0]?.id;
+      if (!folderId) {
+        setBanner({ tone: 'error', message: 'Select a Box folder before forking a sandbox.' });
+        return;
+      }
+
+      const fileIds =
+        selectedFileIds.length > 0
+          ? selectedFileIds
+          : (currentFolder?.files.map((f) => f.id) ?? []);
+
+      setIsRunning(true);
+      setCommitReceipt(null);
+      setBanner(null);
+
+      try {
+        const created = await createRun({
+          mode: targetMode,
+          box_folder_id: folderId,
+          file_ids: fileIds,
+          instruction,
+          policy_a: policyA,
+          policy_b: targetMode === 'single' ? null : policyB,
+          use_connectors: {
+            gemini: true,
+            pinecone: false,
+            deepgram: false,
+            github: false,
+          },
+        });
+        pendingRunIdRef.current = created.run_id;
+        runStream.startStream(created.stream_url);
+      } catch (err) {
+        setIsRunning(false);
+        const message =
+          err instanceof ApiError && err.status === 429
+            ? 'Another air-gapped fork holds the lease. Wait a few seconds and retry.'
+            : err instanceof Error
+              ? err.message
+              : 'Failed to launch sandbox fork.';
+        setBanner({ tone: 'error', message });
+      }
+    },
+    [mode, selectedFolderId, folders, selectedFileIds, currentFolder, instruction, policyA, policyB, runStream]
+  );
+
+  const handleCommitBranch = useCallback(
+    async (branch: 'a' | 'b') => {
+      const runId = activeRun?.id ?? activeRun?.run_id;
+      if (!runId) return;
+      setCommitting(true);
+      setBanner(null);
+      try {
+        const receipt = await commitRun(runId, {
+          branch,
+          target_folder_id: selectedFolderId || undefined,
+        });
+        setCommitReceipt(receipt);
+        setBanner({
+          tone: 'success',
+          message: `Committed Branch ${branch.toUpperCase()} (${receipt.box_files.length} files, HTTP 201; DELETE ${receipt.non_destructive_delete_check.gateway_status} blocked).`,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Box commit failed.';
+        setBanner({ tone: 'error', message: msg });
+      } finally {
+        setCommitting(false);
+      }
+    },
+    [activeRun, selectedFolderId]
+  );
+
+  const handleConfirmRewind = useCallback(
+    async (checkpointId: string) => {
+      setRewindingCheckpointId(checkpointId);
+      setBanner({
+        tone: 'reconnect',
+        message: `Restoring checkpoint ${checkpointId}, awaiting 1 to 3 second reconnect.`,
+      });
+      try {
+        const res = await rewindCheckpoint(checkpointId);
+        setCheckpoints(res.checkpoints);
+        setBootstrap((prev) =>
+          prev
+            ? {
+                ...prev,
+                runtime: {
+                  ...prev.runtime,
+                  current_checkpoint_id: res.rewinding_to,
+                },
+              }
+            : prev
+        );
+        if (res.restored_run_id) {
+          const restoredRun = await getRun(res.restored_run_id);
+          setActiveRun(restoredRun);
+          setCommitReceipt(restoredRun.box_commit ?? null);
+        }
+        setBanner({
+          tone: 'success',
+          message: `Restored workspace to checkpoint ${res.rewinding_to} (previous ${res.previous_checkpoint}).`,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Checkpoint rewind failed.';
+        setBanner({ tone: 'error', message: msg });
+      } finally {
+        setRewindingCheckpointId(null);
+      }
+    },
+    []
+  );
+
+  // Strict Single Primary CTA Invariant:
+  // In Single / A/B Diff with a ready run, bottom "Commit Branch X to Box" holds the single primary #5e6ad2 CTA.
+  // In Exfil Probe, while running, or before a run exists, TopNav holds the single primary #5e6ad2 CTA.
+  const hasCommittableDiff =
+    mode !== 'exfil_probe' && activeRun !== null && !isRunning;
+  const topActionIsPrimary = !hasCommittableDiff;
+  const commitIsPrimary = hasCommittableDiff;
+
+  const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const priorCheckpoint = checkpoints.find((cp) => !cp.active);
+    const items: PaletteCommand[] = [
+      {
+        id: 'run-fork',
+        label: mode === 'exfil_probe' ? 'Re-run 4-point Exfil Probe' : 'Fork & Run air-gapped chamber',
+        category: 'Execution',
+        shortcut: 'Run',
+        run: () => {
+          void handleStartRun();
+        },
+      },
+      {
+        id: 'mode-ab',
+        label: 'Switch to A/B Diff view',
+        category: 'View',
+        run: () => setMode('ab_diff'),
+      },
+      {
+        id: 'mode-single',
+        label: 'Switch to Single policy view',
+        category: 'View',
+        run: () => setMode('single'),
+      },
+      {
+        id: 'mode-exfil',
+        label: 'Switch to Exfil Probe security proof',
+        category: 'Security',
+        run: () => setMode('exfil_probe'),
+      },
+      {
+        id: 'toggle-policy',
+        label: policyOpen ? 'Collapse inline Policy Rules' : 'Edit Branch A / B Policy Rules',
+        category: 'Policy',
+        run: () => setPolicyOpen((prev) => !prev),
+      },
+      {
+        id: 'open-proof',
+        label: 'Open Security Proof JSON Inspector',
+        category: 'Security',
+        run: () => setActiveOverlay('proof'),
+      },
+    ];
+
+    if (activeRun) {
+      items.push({
+        id: 'commit-branch',
+        label: `Commit Branch ${selectedBranch.toUpperCase()} to Box`,
+        category: 'Box',
+        run: () => {
+          void handleCommitBranch(selectedBranch);
+        },
+      });
+    }
+
+    if (priorCheckpoint) {
+      items.push({
+        id: 'rewind-prior',
+        label: `Rewind workspace to checkpoint ${priorCheckpoint.id}`,
+        category: 'Checkpoint',
+        run: () => {
+          void handleConfirmRewind(priorCheckpoint.id);
+        },
+      });
+    }
+
+    for (const preset of presets) {
+      items.push({
+        id: `preset-${preset.id}`,
+        label: `Apply preset: ${preset.name}`,
+        category: 'Policy',
+        run: () => handleApplyPreset(preset),
+      });
+    }
+
+    return items;
+  }, [
+    checkpoints,
+    mode,
+    policyOpen,
+    activeRun,
+    selectedBranch,
+    presets,
+    handleStartRun,
+    handleCommitBranch,
+    handleConfirmRewind,
+    handleApplyPreset,
+  ]);
+
+  const vmSecretsTotal =
+    (securityProof?.vm_env_secrets_found ?? activeRun?.preflight.vm_secrets_found ?? 0) +
+    (securityProof?.fs_secrets_found ?? 0);
+
+  return (
+    <div
+      className="app-root"
+      data-overlay-open={activeOverlay !== 'none' ? 'true' : 'false'}
+    >
+      <a href="#main-console" className="skip-link visually-hidden">
+        Skip to console
+      </a>
+
+      <div id="app-shell">
+        <TopNav
+          runtime={bootstrap?.runtime ?? null}
+          vmSecretsCount={vmSecretsTotal}
+          mode={mode}
+          isRunning={isRunning}
+          topActionIsPrimary={topActionIsPrimary}
+          onRunAction={() => {
+            void handleStartRun();
+          }}
+          onOpenPalette={() => setActiveOverlay('palette')}
+          onResetToConsole={() => setMode('ab_diff')}
+        />
+
+        <main className="page-main">
+          <div className="hero-header">
+            <h1 id="main-console" tabIndex={-1} className="hero-title">
+              Fork sandboxes. Diff untrusted files. Commit to Box.
+            </h1>
+          </div>
+
+          <RecoveryBanner notice={banner} onDismiss={() => setBanner(null)} />
+
+          <section
+            className="console-stage"
+            aria-label="Forkline interactive sandbox console"
+            data-testid="signature-stage"
+          >
+            <CommandStrip
+              folders={folders}
+              selectedFolderId={selectedFolderId}
+              onSelectFolder={handleSelectFolder}
+              mode={mode}
+              onSelectMode={setMode}
+              presets={presets}
+              activePresetId={activePresetId}
+              onApplyPreset={handleApplyPreset}
+              policyA={policyA}
+              policyB={policyB}
+              onChangePolicyA={setPolicyA}
+              onChangePolicyB={setPolicyB}
+              instruction={instruction}
+              onChangeInstruction={setInstruction}
+              policyOpen={policyOpen}
+              onTogglePolicyOpen={() => setPolicyOpen((prev) => !prev)}
+              uploading={uploading}
+              onUploadFile={(file) => {
+                void handleUploadFile(file);
+              }}
+            />
+
+            {mode === 'exfil_probe' ? (
+              <ExfilProbePanel
+                run={activeRun}
+                proof={securityProof}
+                onOpenFullProof={() => setActiveOverlay('proof')}
+              />
+            ) : (
+              <div className="stage-split">
+                <CheckpointSpine
+                  checkpoints={checkpoints}
+                  activeRun={activeRun}
+                  mode={mode}
+                  files={currentFolder?.files ?? []}
+                  selectedFileIds={selectedFileIds}
+                  onToggleFileSelection={handleToggleFile}
+                  rewindingCheckpointId={rewindingCheckpointId}
+                  onConfirmRewind={(cpId) => {
+                    void handleConfirmRewind(cpId);
+                  }}
+                  streamSteps={runStream.steps}
+                  isRunning={isRunning}
+                />
+
+                <DiffStage
+                  run={activeRun}
+                  mode={mode}
+                  selectedBranch={selectedBranch}
+                  onSelectBranch={setSelectedBranch}
+                  commitIsPrimary={commitIsPrimary}
+                  committing={committing}
+                  commitReceipt={commitReceipt}
+                  onCommitBranch={(branch) => {
+                    void handleCommitBranch(branch);
+                  }}
+                />
+              </div>
+            )}
+          </section>
+
+          <ProofStrip
+            runtime={bootstrap?.runtime ?? null}
+            proof={securityProof}
+            onOpenProof={() => setActiveOverlay('proof')}
+          />
+        </main>
+
+        <footer className="scope-footer">
+          <p>
+            Public sandbox writes strictly to /Forkline-Judge-Sandbox in Box with per-IP rate limits
+            (5 MB upload cap, 30 s auto-sleep). Self-hosted deployments bind your own Box and model
+            Sprites Connectors with zero credentials stored inside the Sprite.
+          </p>
+        </footer>
+      </div>
+
+      <CommandPalette
+        isOpen={activeOverlay === 'palette'}
+        commands={paletteCommands}
+        onClose={() => setActiveOverlay('none')}
+      />
+
+      <ProofInspectorDrawer
+        isOpen={activeOverlay === 'proof'}
+        proof={securityProof}
+        onClose={() => setActiveOverlay('none')}
+        onRefresh={() => {
+          void refreshProof(activeRun?.id ?? activeRun?.run_id);
+        }}
+      />
+    </div>
+  );
+}
+
+export default App;
