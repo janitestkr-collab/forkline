@@ -1951,7 +1951,19 @@ kbd {
   }
 
   .diff-stage-actions {
+    width: 100%;
+    flex-wrap: nowrap;
+    justify-content: space-between;
     gap: var(--fl-s-1);
+  }
+
+  .branch-selector {
+    flex-wrap: nowrap;
+    gap: var(--fl-s-1);
+  }
+
+  .branch-selector-label {
+    display: none;
   }
 
   .proof-strip {

@@ -694,13 +694,15 @@ describe('Forkline App v2.0 integration', () => {
       expect((view.container.querySelector('#policy-a-liability') as HTMLInputElement).value).toBe('24');
       expect((view.container.querySelector('#policy-a-regex') as HTMLInputElement).value).toBe('NDA-[0-9]{4}');
 
-      // Commit Branch A -> opens Box Commit Receipt Drawer -> Test DELETE 403
+      // Commit Branch A -> opens Box Commit Receipt Drawer -> syncs checkpoint across TopNav, Spine & Drawer -> Test DELETE 403
       clickElement(byTestId(view.container, 'commit-primary-btn'));
       await waitForAssert(() => {
         expect(byTestId(view.container, 'commit-receipt')).toBeTruthy();
       });
       expect(byTestId(view.container, 'commit-drawer-count').textContent).toBe('4 artifacts');
       expect(byTestId(view.container, 'commit-drawer-files').querySelectorAll('li').length).toBe(4);
+      expect(byTestId(view.container, 'commit-drawer-checkpoint').textContent).toBe('Checkpoint v14');
+      expect(byTestId(view.container, 'top-checkpoint-id').textContent).toBe('v14');
 
       clickElement(byTestId(view.container, 'test-delete-guard-btn'));
       await waitForAssert(() => {
@@ -915,9 +917,12 @@ describe('Forkline App v2.0 integration', () => {
         expect(byTestId(view.container, 'xray-inspector')).toBeTruthy();
       });
 
-      // Opens on Hostile-Invoice-Probe.pdf · p.1 with clamped overlay width (>= 76) and SVG clipPath
+      // Opens on Hostile-Invoice-Probe.pdf · p.1 with strict 0 redacted chip, clamped overlay width (>= 76) and SVG clipPath
       expect(byTestId(view.container, 'xray-active-file').textContent).toContain(
         'Hostile-Invoice-Probe.pdf · p.1/2'
+      );
+      expect(byTestId(view.container, 'xray-redacted-count-chip').textContent?.trim()).toBe(
+        '0 redacted'
       );
       const injBoxRect = view.container.querySelector(
         '[data-testid="xray-svg-injection-box"] rect.xray-box-injection'
@@ -938,9 +943,39 @@ describe('Forkline App v2.0 integration', () => {
       expect(byTestId(view.container, 'xray-active-file').textContent).toContain(
         'Q4-MSA-Contract.pdf · p.1/2'
       );
-      expect(view.container.querySelectorAll('[data-testid="xray-svg-redacted-box"]').length).toBe(1);
+      expect(byTestId(view.container, 'xray-redacted-count-chip').textContent?.trim()).toBe(
+        '1 redacted'
+      );
+      const redBoxRect = view.container.querySelector(
+        '[data-testid="xray-svg-redacted-box"] rect.xray-box-redacted'
+      );
+      const redBoxWidth = Number(redBoxRect?.getAttribute('width') ?? '0');
+      expect(redBoxWidth).toBeGreaterThanOrEqual(28);
+      expect(redBoxWidth).toBeLessThan(50);
+      expect(
+        view.container.querySelector('[data-testid="xray-svg-visible-block"]')?.getAttribute('class')
+      ).toContain('xray-visible-group--dim');
       expect(byTestId(view.container, 'xray-redacted-list').textContent).toContain(
         '[PII:CUSTOM:001]'
+      );
+      expect(byTestId(view.container, 'xray-redacted-list').textContent).toContain(
+        'Q4-MSA-Contract.pdf · page 1'
+      );
+
+      // Manually switching to a 0-redaction page in Redacted Output shows empty message + 1-click jump button
+      clickElement(byTestId(view.container, 'xray-page-btn-0'));
+      expect(byTestId(view.container, 'xray-redacted-count-chip').textContent?.trim()).toBe(
+        '0 redacted'
+      );
+      expect(byTestId(view.container, 'xray-no-redactions').textContent).toContain(
+        'No PII redaction boxes on this page'
+      );
+      expect(byTestId(view.container, 'xray-redacted-list').textContent).not.toContain(
+        '[PII:CUSTOM:001]'
+      );
+      clickElement(byTestId(view.container, 'xray-jump-redacted-page'));
+      expect(byTestId(view.container, 'xray-active-file').textContent).toContain(
+        'Q4-MSA-Contract.pdf · p.1/2'
       );
 
       // Clicking Injection X-Ray while on Q4-MSA-Contract.pdf (0 hidden_injection blocks) auto-jumps back to Hostile-Invoice-Probe.pdf · p.1
@@ -949,6 +984,89 @@ describe('Forkline App v2.0 integration', () => {
         'Hostile-Invoice-Probe.pdf · p.1/2'
       );
       expect(view.container.querySelectorAll('[data-testid="xray-svg-injection-box"]').length).toBe(1);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it('synchronizes post-commit checkpoint across TopNav, CheckpointSpine, and BoxCommitDrawer when commit mints a new checkpoint ID', async () => {
+    const fixture = makeBootstrapFixture();
+    let committed = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/bootstrap')) {
+        const runtimeCp = committed ? 'v15' : 'v14';
+        const cps = committed
+          ? [
+              {
+                id: 'v15',
+                created_at: '2026-12-26T09:00:00Z',
+                comment: 'Committed Branch A (Local Box Parity)',
+                run_id: 'run-8f2a',
+                fork_name: 'forkline-run-8f2a',
+                duration_ms: 9400,
+                active: true,
+              },
+              ...fixture.checkpoints.map((c) => ({ ...c, active: false })),
+            ]
+          : fixture.checkpoints;
+        return new Response(
+          JSON.stringify({
+            ...fixture,
+            runtime: { ...fixture.runtime, current_checkpoint_id: runtimeCp },
+            checkpoints: cps,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/commit') && init?.method === 'POST') {
+        committed = true;
+        return new Response(
+          JSON.stringify({
+            box_files: [
+              {
+                name: 'Forkline-Dossier-v15.md',
+                box_file_id: 'box:991001',
+                version_id: 'ver:201',
+                box_url: 'https://app.box.com/file/991001',
+                http_status: 201,
+                sha256: 'deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb',
+              },
+            ],
+            checkpoint_id: 'v15',
+            storage_mode: 'local_box_parity',
+            non_destructive_delete_check: {
+              attempted_path: '/2.0/files/box:1948203',
+              gateway_status: 403,
+              blocked: true,
+              source_intact: true,
+              header_trace: { 'x-fly-box-guard': 'delete-forbidden' },
+            },
+          }),
+          { status: 201 }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const view = mountElement(<App />);
+    try {
+      await waitForAssert(() => {
+        expect(byTestId(view.container, 'runtime-badge').textContent).toMatch(/Local Sandbox Parity/i);
+        expect(byTestId(view.container, 'top-checkpoint-id').textContent).toBe('v14');
+      });
+
+      clickElement(byTestId(view.container, 'commit-primary-btn'));
+      await waitForAssert(() => {
+        expect(byTestId(view.container, 'commit-drawer-checkpoint').textContent).toBe(
+          'Checkpoint v15'
+        );
+        expect(byTestId(view.container, 'top-checkpoint-id').textContent).toBe('v15');
+        const activeSpine = Array.from(
+          view.container.querySelectorAll('[data-testid="checkpoint-spine"] .spine-node')
+        ).find((n) => n.textContent?.includes('Active'));
+        expect(activeSpine?.textContent).toContain('v15');
+      });
     } finally {
       view.unmount();
     }
