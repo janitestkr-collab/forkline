@@ -25,12 +25,15 @@ from forkline_core.gateway_client import GatewayClient
 from forkline_core.models import (
     CommitRequest,
     RunCreateRequest,
+    compute_commit_artifact_counts,
     estimate_run_cost_usd,
     extract_and_strip_pii_entries,
     format_fork_name,
     neutralize_csv_text,
     sanitize_filename,
+    sanitize_xray_pages,
     strip_pii_plaintext,
+    synthesize_xray_pages,
 )
 from forkline_core.orchestrator import ForkOrchestrator
 from forkline_core.sse import SSEHub
@@ -653,14 +656,33 @@ class RunService:
             total_ms = max(1, int((time.perf_counter() - t0) * 1000))
             estimated_cost_usd = estimate_run_cost_usd(total_ms, mode=req.mode)
             artifacts = strip_pii_plaintext(runner_out.get("artifacts") or {})
+            input_manifest = runner_out.get("input_manifest") or staged_files
+            raw_xray_pages = runner_out.get("xray_pages")
+            if not raw_xray_pages and isinstance(runner_out.get("artifacts"), dict):
+                raw_xray_pages = runner_out["artifacts"].get("xray_pages")
+            if not raw_xray_pages and isinstance(runner_out.get("xray"), dict):
+                raw_xray_pages = runner_out["xray"].get("pages")
+            all_vault_entries = vault_a + vault_b
+            if isinstance(raw_xray_pages, list) and raw_xray_pages:
+                safe_xray_pages = sanitize_xray_pages(
+                    raw_xray_pages, vault_entries=all_vault_entries
+                )
+            elif quarantined:
+                safe_xray_pages = sanitize_xray_pages(
+                    synthesize_xray_pages(quarantined, input_manifest),
+                    vault_entries=all_vault_entries,
+                )
+            else:
+                safe_xray_pages = []
             self.db.update_run(
                 run_id,
                 status="ready_to_commit",
                 duration_ms=total_ms,
                 estimated_cost_usd=estimated_cost_usd,
                 preflight=preflight,
-                input_manifest=runner_out.get("input_manifest") or staged_files,
+                input_manifest=input_manifest,
                 quarantined_injections=quarantined,
+                xray_pages=safe_xray_pages,
                 branch_a=branch_a_scrubbed,
                 branch_b=branch_b_scrubbed,
                 diff=diff_obj,
@@ -750,6 +772,52 @@ class RunService:
             if candidate is not None:
                 resolved.append((entry, candidate))
         return resolved
+
+    def count_commit_artifacts(
+        self,
+        run_id: str,
+        *,
+        branch: str = "a",
+    ) -> int:
+        """Return exact Box commit artifact count (1 dossier + 1 CSV + N redacted PDFs) for a branch."""
+        run = self.db.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run '{run_id}' not found.")
+        branch_key = "b" if branch == "b" and run.get("branch_b") is not None else "a"
+        artifacts = run.get("artifacts") or {}
+        resolved_pdfs = self._resolve_redacted_pdf_entries(run_id, artifacts, branch_key)
+        if resolved_pdfs:
+            seen_names: set[str] = set()
+            for entry, _candidate in resolved_pdfs:
+                upload_name = sanitize_filename(
+                    entry.get("redacted_name")
+                    or f"Redacted-Source-{branch_key.upper()}.pdf"
+                )
+                seen_names.add(upload_name)
+            return 2 + len(seen_names)
+        counts = compute_commit_artifact_counts(
+            artifacts,
+            has_branch_b=run.get("branch_b") is not None,
+            status=str(run.get("status") or "ready_to_commit"),
+        )
+        return counts.get(branch_key, counts["a"])
+
+    def get_run_xray(self, run_id: str) -> dict[str, Any]:
+        """Return zero-PII X-Ray blueprint pages for `run_id`, synthesizing from quarantine if absent."""
+        run = self.db.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Run '{run_id}' not found.")
+        pages = run.get("xray_pages") or []
+        if not pages and run.get("quarantined_injections"):
+            pages = synthesize_xray_pages(
+                run.get("quarantined_injections"),
+                run.get("input_manifest") or [],
+            )
+        safe_pages = sanitize_xray_pages(pages)
+        return {
+            "run_id": run_id,
+            "pages": safe_pages,
+        }
 
     def build_export_payload(
         self,

@@ -20,7 +20,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from forkline_core.models import strip_pii_plaintext
+from forkline_core.models import (
+    compute_commit_artifact_counts,
+    sanitize_xray_pages,
+    strip_pii_plaintext,
+)
 
 
 def utc_now_iso() -> str:
@@ -132,6 +136,7 @@ class ForklineDB:
                         preflight_json TEXT,
                         input_manifest_json TEXT NOT NULL DEFAULT '[]',
                         quarantined_injections_json TEXT NOT NULL DEFAULT '[]',
+                        xray_pages_json TEXT NOT NULL DEFAULT '[]',
                         branch_a_json TEXT,
                         branch_b_json TEXT,
                         diff_json TEXT,
@@ -211,6 +216,10 @@ class ForklineDB:
                 if "estimated_cost_usd" not in cols:
                     conn.execute(
                         "ALTER TABLE runs ADD COLUMN estimated_cost_usd REAL NOT NULL DEFAULT 0.0"
+                    )
+                if "xray_pages_json" not in cols:
+                    conn.execute(
+                        "ALTER TABLE runs ADD COLUMN xray_pages_json TEXT NOT NULL DEFAULT '[]'"
                     )
             finally:
                 conn.close()
@@ -851,6 +860,7 @@ class ForklineDB:
             "preflight": ("preflight_json", True),
             "input_manifest": ("input_manifest_json", True),
             "quarantined_injections": ("quarantined_injections_json", True),
+            "xray_pages": ("xray_pages_json", True),
             "branch_a": ("branch_a_json", True),
             "branch_b": ("branch_b_json", True),
             "diff": ("diff_json", True),
@@ -873,9 +883,12 @@ class ForklineDB:
             col, is_json = column_map[key]
             assignments.append(f"{col} = ?")
             if is_json:
-                params.append(
-                    json.dumps(strip_pii_plaintext(value)) if value is not None else None
-                )
+                if value is None:
+                    params.append(None)
+                elif key == "xray_pages":
+                    params.append(json.dumps(sanitize_xray_pages(value)))
+                else:
+                    params.append(json.dumps(strip_pii_plaintext(value)))
             else:
                 params.append(value)
         if not assignments:
@@ -922,11 +935,45 @@ class ForklineDB:
             finally:
                 conn.close()
 
-    def _hydrate_run_row(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _hydrate_run_row(
+        self,
+        row: sqlite3.Row,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
         run_id = row["id"]
-        pii_tokens = self.list_pii_metadata(run_id)
+        if conn is not None:
+            pii_rows = conn.execute(
+                """
+                SELECT branch, token, pii_type, sha256, file_name, locator
+                FROM pii_vault
+                WHERE run_id = ?
+                ORDER BY branch, token
+                """,
+                (run_id,),
+            ).fetchall()
+            pii_tokens = [dict(r) for r in pii_rows]
+        else:
+            pii_tokens = self.list_pii_metadata(run_id)
         exfil_data = (
             json.loads(row["exfil_proof_json"]) if row["exfil_proof_json"] else None
+        )
+        artifacts_data = (
+            json.loads(row["artifacts_json"]) if row["artifacts_json"] else None
+        )
+        branch_b_data = (
+            json.loads(row["branch_b_json"]) if row["branch_b_json"] else None
+        )
+        raw_xray = (
+            json.loads(row["xray_pages_json"] or "[]")
+            if "xray_pages_json" in row.keys()
+            else []
+        )
+        xray_pages = sanitize_xray_pages(raw_xray)
+        artifact_counts = compute_commit_artifact_counts(
+            artifacts_data,
+            has_branch_b=branch_b_data is not None,
+            status=str(row["status"] or "ready_to_commit"),
         )
         record: dict[str, Any] = {
             "id": run_id,
@@ -953,18 +1000,17 @@ class ForklineDB:
             "quarantined_injections": json.loads(
                 row["quarantined_injections_json"] or "[]"
             ),
+            "xray_pages": xray_pages,
             "branch_a": json.loads(row["branch_a_json"])
             if row["branch_a_json"]
             else None,
-            "branch_b": json.loads(row["branch_b_json"])
-            if row["branch_b_json"]
-            else None,
+            "branch_b": branch_b_data,
             "diff": json.loads(row["diff_json"]) if row["diff_json"] else None,
             "exfil_probe": exfil_data,
             "exfil_proof": exfil_data,
-            "artifacts": json.loads(row["artifacts_json"])
-            if row["artifacts_json"]
-            else None,
+            "artifacts": artifacts_data,
+            "commit_artifact_count": artifact_counts["a"],
+            "commit_artifact_counts": artifact_counts,
             "llm_summary": json.loads(row["llm_summary_json"])
             if row["llm_summary_json"]
             else None,
@@ -983,6 +1029,68 @@ class ForklineDB:
             else None,
         }
         return strip_pii_plaintext(record)
+
+    def get_bootstrap_snapshot(self) -> dict[str, Any]:
+        """Read checkpoints, active checkpoint, presets, latest run, and spend on one SQLite connection."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                cp_rows = conn.execute(
+                    """
+                    SELECT id, created_at, comment, run_id, fork_name, duration_ms, active
+                    FROM checkpoints
+                    ORDER BY seq DESC
+                    """
+                ).fetchall()
+                checkpoints = [
+                    {
+                        "id": r["id"],
+                        "created_at": r["created_at"],
+                        "comment": r["comment"],
+                        "run_id": r["run_id"],
+                        "fork_name": r["fork_name"],
+                        "duration_ms": int(r["duration_ms"]),
+                        "active": bool(r["active"]),
+                    }
+                    for r in cp_rows
+                ]
+                active_cp = next(
+                    (c for c in checkpoints if c["active"]),
+                    checkpoints[0] if checkpoints else None,
+                )
+                preset_rows = conn.execute(
+                    "SELECT id, name, branch_a_json, branch_b_json FROM policy_presets ORDER BY id"
+                ).fetchall()
+                presets = [
+                    {
+                        "id": r["id"],
+                        "name": r["name"],
+                        "branch_a": json.loads(r["branch_a_json"]),
+                        "branch_b": json.loads(r["branch_b_json"]),
+                    }
+                    for r in preset_rows
+                ]
+                latest_row = conn.execute(
+                    "SELECT * FROM runs ORDER BY created_at_ms DESC LIMIT 1"
+                ).fetchone()
+                latest_run = (
+                    self._hydrate_run_row(latest_row, conn=conn)
+                    if latest_row is not None
+                    else None
+                )
+                spend_row = conn.execute(
+                    "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) FROM runs"
+                ).fetchone()
+                spend_usd = round(float(spend_row[0] if spend_row else 0.0), 6)
+                return {
+                    "checkpoints": checkpoints,
+                    "active_checkpoint": active_cp,
+                    "presets": presets,
+                    "latest_run": latest_run,
+                    "spend_usd": spend_usd,
+                }
+            finally:
+                conn.close()
 
     def sum_estimated_spend_usd(self) -> float:
         """Return cumulative metered USD spend across all persisted runs."""
@@ -1003,7 +1111,11 @@ class ForklineDB:
                 row = conn.execute(
                     "SELECT * FROM runs WHERE id = ?", (run_id,)
                 ).fetchone()
-                return self._hydrate_run_row(row) if row is not None else None
+                return (
+                    self._hydrate_run_row(row, conn=conn)
+                    if row is not None
+                    else None
+                )
             finally:
                 conn.close()
 
@@ -1014,7 +1126,11 @@ class ForklineDB:
                 row = conn.execute(
                     "SELECT * FROM runs ORDER BY created_at_ms DESC LIMIT 1"
                 ).fetchone()
-                return self._hydrate_run_row(row) if row is not None else None
+                return (
+                    self._hydrate_run_row(row, conn=conn)
+                    if row is not None
+                    else None
+                )
             finally:
                 conn.close()
 
@@ -1025,6 +1141,6 @@ class ForklineDB:
                 rows = conn.execute(
                     "SELECT * FROM runs ORDER BY created_at_ms DESC LIMIT ?", (limit,)
                 ).fetchall()
-                return [self._hydrate_run_row(r) for r in rows]
+                return [self._hydrate_run_row(r, conn=conn) for r in rows]
             finally:
                 conn.close()

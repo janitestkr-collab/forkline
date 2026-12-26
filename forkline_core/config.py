@@ -110,7 +110,9 @@ class Settings:
     upload_max_bytes_authed: int = 50 * 1024 * 1024
     allowed_extensions: tuple[str, ...] = ALLOWED_UPLOAD_EXTENSIONS
     rate_limit_rpm: int = 60
+    rate_limit_delete_guard_rpm: int = 12
     rate_limit_runs_per_hour: int = 10
+    bootstrap_cache_ttl_sec: float = 15.0
     run_timeout_ms: int = 45_000
     lease_ttl_ms: int = 60_000
     lease_max_lifetime_ms: int = 120_000
@@ -242,8 +244,14 @@ class Settings:
                 "FORKLINE_UPLOAD_MAX_BYTES_AUTHED", 50 * 1024 * 1024, minimum=1024
             ),
             rate_limit_rpm=_env_int("FORKLINE_RATE_LIMIT_RPM", 60, minimum=1),
+            rate_limit_delete_guard_rpm=_env_int(
+                "FORKLINE_RATE_LIMIT_DELETE_GUARD_RPM", 12, minimum=1
+            ),
             rate_limit_runs_per_hour=_env_int(
                 "FORKLINE_RATE_LIMIT_RUNS_PER_HOUR", 10, minimum=1
+            ),
+            bootstrap_cache_ttl_sec=_env_float(
+                "FORKLINE_BOOTSTRAP_CACHE_TTL_SEC", 15.0, minimum=0.0
             ),
             run_timeout_ms=_env_int("FORKLINE_RUN_TIMEOUT_MS", 45_000, minimum=1000),
             lease_ttl_ms=_env_int("FORKLINE_LEASE_TTL_MS", 60_000, minimum=1000),

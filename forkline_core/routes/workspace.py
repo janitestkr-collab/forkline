@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -29,16 +30,23 @@ async def get_bootstrap(request: Request) -> dict[str, Any]:
     state = request.app.state
     settings = state.settings
     db = state.db
-    connectors = await state.gateway.discover_connectors()
-    box_folders = await state.box.list_folders()
-    checkpoints = db.list_checkpoints()
-    active_cp = db.get_active_checkpoint()
-    presets = db.list_presets()
-    latest_run = db.get_latest_run()
-    security_proof = await state.auditor.build_proof(
-        run_id=latest_run["id"] if latest_run else None
+    snapshot = db.get_bootstrap_snapshot()
+    checkpoints = snapshot["checkpoints"]
+    active_cp = snapshot["active_checkpoint"]
+    presets = snapshot["presets"]
+    latest_run = snapshot["latest_run"]
+    spend_usd = snapshot["spend_usd"]
+
+    connectors, box_folders, active_sprites = await asyncio.gather(
+        state.gateway.discover_connectors(),
+        state.box.list_folders(),
+        state.orchestrator.active_sprites_count(),
     )
-    active_sprites = await state.orchestrator.active_sprites_count()
+    security_proof = await state.auditor.build_proof(
+        run_id=latest_run["id"] if latest_run else None,
+        run_record=latest_run,
+        connectors=connectors,
+    )
 
     payload = {
         "runtime": {
@@ -49,7 +57,7 @@ async def get_bootstrap(request: Request) -> dict[str, Any]:
             "state": "running",
             "active_sprites_count": active_sprites,
             "max_sprites": settings.max_sprites,
-            "spend_usd": db.sum_estimated_spend_usd(),
+            "spend_usd": spend_usd,
             "spend_limit_usd": settings.spend_limit_usd,
             "current_checkpoint_id": active_cp["id"] if active_cp else "v14",
             "sprites_api_version": SPRITES_API_VERSION,

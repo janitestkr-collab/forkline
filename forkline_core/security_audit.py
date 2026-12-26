@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from forkline_core.config import Settings
-from forkline_core.connectors.box import BoxConnector
+from forkline_core.connectors.box import BoxConnector, BoxSandboxViolation
 from forkline_core.db import ForklineDB
 from forkline_core.gateway_client import GatewayClient
 from forkline_core.models import strip_pii_plaintext
+
+_SAFE_BOX_TARGET_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 _SECRET_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^BOX_(TOKEN|SECRET|CLIENT_SECRET|ACCESS_TOKEN|REFRESH_TOKEN)", re.IGNORECASE),
@@ -53,6 +57,8 @@ class SecurityAuditor:
         self.db = db
         self.gateway = gateway
         self.box = box
+        self._delete_guard_cache: tuple[float, dict[str, Any]] | None = None
+        self._egress_policy_cache: tuple[float, tuple[dict[str, str], str]] | None = None
 
     def scan_vm_env_secrets(self) -> int:
         """Count any provider secret env vars or token shapes present in process env."""
@@ -153,13 +159,138 @@ class SecurityAuditor:
             return {"domain": "*", "action": "deny"}, "fly_broker_enforced_egress"
         return {"domain": "*", "action": "unverified"}, "live_sprites2_unverified"
 
-    async def build_proof(self, *, run_id: str | None = None) -> dict[str, Any]:
-        """Build full `SecurityProof` payload per contracts/schema.md."""
-        run = self.db.get_run(run_id) if run_id else self.db.get_latest_run()
-        connectors = await self.gateway.discover_connectors()
+    async def _get_cached_delete_guard(
+        self, *, force_refresh: bool = False
+    ) -> dict[str, Any]:
+        ttl = self.settings.bootstrap_cache_ttl_sec
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and ttl > 0.0
+            and self._delete_guard_cache is not None
+            and (now - self._delete_guard_cache[0]) < ttl
+        ):
+            return dict(self._delete_guard_cache[1])
         delete_guard = await self.box.prove_delete_blocked()
-        host_egress_policy, policy_source = await self._resolve_host_egress_policy(
-            connectors=connectors
+        if (
+            ttl > 0.0
+            and delete_guard.get("blocked") is True
+            and delete_guard.get("source_intact") is True
+        ):
+            self._delete_guard_cache = (time.monotonic(), dict(delete_guard))
+        return delete_guard
+
+    async def _get_cached_host_egress_policy(
+        self,
+        *,
+        connectors: list[dict[str, Any]] | None = None,
+        force_refresh: bool = False,
+    ) -> tuple[dict[str, str], str]:
+        ttl = self.settings.bootstrap_cache_ttl_sec
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and ttl > 0.0
+            and self._egress_policy_cache is not None
+            and (now - self._egress_policy_cache[0]) < ttl
+        ):
+            pol, src = self._egress_policy_cache[1]
+            return dict(pol), src
+        policy, source = await self._resolve_host_egress_policy(connectors=connectors)
+        if ttl > 0.0 and source != "live_sprites2_unverified":
+            self._egress_policy_cache = (time.monotonic(), (dict(policy), source))
+        return policy, source
+
+    async def test_delete_guard(
+        self,
+        *,
+        folder_id: str | None = None,
+        file_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Live-fire non-destructive Box `DELETE 403` guardrail proof on demand."""
+        t0 = time.perf_counter()
+        clean_folder = folder_id.strip() if isinstance(folder_id, str) and folder_id.strip() else None
+        clean_file = file_id.strip() if isinstance(file_id, str) and file_id.strip() else None
+
+        if clean_folder is not None and not self.settings.is_local_parity and self.settings.public_sandbox:
+            await self.box.resolve_live_folder_id(clean_folder, purpose="input")
+
+        if clean_file is not None:
+            if not _SAFE_BOX_TARGET_RE.fullmatch(clean_file):
+                raise ValueError(f"Invalid Box file_id '{clean_file}'.")
+            if not self.settings.is_local_parity and self.settings.public_sandbox:
+                folders = await self.box.list_folders()
+                known_file_ids = {
+                    str(f.get("id") or "")
+                    for folder in folders
+                    for f in (folder.get("files") or [])
+                }
+                if clean_file not in known_file_ids:
+                    folders = await self.box.list_folders(force_refresh=True)
+                    known_file_ids = {
+                        str(f.get("id") or "")
+                        for folder in folders
+                        for f in (folder.get("files") or [])
+                    }
+                if clean_file not in known_file_ids:
+                    raise BoxSandboxViolation(
+                        f"Box file_id '{clean_file}' is outside /Forkline-Judge-Sandbox.",
+                        status_code=403,
+                    )
+
+        if clean_folder is not None and clean_file is None:
+            result = await self.box.prove_delete_blocked(folder_id=clean_folder)
+        elif clean_file is not None:
+            result = await self.box.prove_delete_blocked(clean_file)
+        else:
+            result = await self.box.prove_delete_blocked()
+
+        elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        if (
+            self.settings.bootstrap_cache_ttl_sec > 0.0
+            and result.get("blocked") is True
+            and result.get("source_intact") is True
+        ):
+            self._delete_guard_cache = (time.monotonic(), dict(result))
+
+        return strip_pii_plaintext(
+            {
+                "attempted_path": result["attempted_path"],
+                "gateway_status": int(result["gateway_status"]),
+                "blocked": bool(result["blocked"]),
+                "source_intact": bool(result["source_intact"]),
+                "header_trace": result["header_trace"],
+                "storage_mode": self.settings.storage_mode,
+                "verified_at": _utc_iso(),
+                "elapsed_ms": elapsed_ms,
+            }
+        )
+
+    async def build_proof(
+        self,
+        *,
+        run_id: str | None = None,
+        run_record: dict[str, Any] | None = None,
+        connectors: list[dict[str, Any]] | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Build full `SecurityProof` payload per contracts/schema.md."""
+        run = (
+            run_record
+            if run_record is not None
+            else (self.db.get_run(run_id) if run_id else self.db.get_latest_run())
+        )
+        resolved_connectors = (
+            connectors
+            if connectors is not None
+            else await self.gateway.discover_connectors()
+        )
+        delete_guard, (host_egress_policy, policy_source) = await asyncio.gather(
+            self._get_cached_delete_guard(force_refresh=force_refresh),
+            self._get_cached_host_egress_policy(
+                connectors=resolved_connectors,
+                force_refresh=force_refresh,
+            ),
         )
 
         egress_events: list[dict[str, Any]] = []
@@ -181,7 +312,7 @@ class SecurityAuditor:
         proof_payload: dict[str, Any] = {
             "vm_env_secrets_found": self.scan_vm_env_secrets(),
             "fs_secrets_found": self.scan_fs_secrets(),
-            "core_connectors": connectors,
+            "core_connectors": resolved_connectors,
             "chamber_preflight_connectors": chamber_connectors,
             "host_egress_policy": host_egress_policy,
             "host_egress_policy_source": policy_source,

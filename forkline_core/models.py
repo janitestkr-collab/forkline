@@ -147,6 +147,13 @@ class RewindRequest(BaseModel):
     confirm: bool = True
 
 
+class DeleteGuardTestRequest(BaseModel):
+    """POST /api/security/test-delete-guard optional request body."""
+
+    folder_id: str | None = Field(default=None, max_length=128)
+    file_id: str | None = Field(default=None, max_length=128)
+
+
 def extract_client_ip(request: Any) -> str:
     """Resolve client IP preferring platform-enforced `Fly-Client-IP` over peer host.
 
@@ -327,3 +334,248 @@ def extract_and_strip_pii_entries(
                 )
     scrubbed = strip_pii_plaintext(branch_payload)
     return scrubbed, vault_rows
+
+
+_XRAY_RAW_PII_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bfm2_[A-Za-z0-9_\-]{8,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bpcsk_[A-Za-z0-9_\-]{12,}\b"),
+    re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
+    re.compile(r"\b[A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{4}){2,7}(?:[\s-]?[A-Z0-9]{1,4})?\b"),
+    re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"),
+)
+_XRAY_PLAINTEXT_LOCAL_RE = re.compile(r"plaintext_local", re.IGNORECASE)
+_XRAY_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
+_XRAY_SKIP_REGEX_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "sha256",
+        "file_sha256",
+        "payload_sha256",
+        "input_sha256",
+        "pdf_object_id",
+        "file_name",
+        "technique",
+        "source",
+        "box_file_id",
+    }
+)
+
+
+def _xray_is_luhn_valid(candidate: str) -> bool:
+    digits = re.sub(r"\D", "", candidate)
+    if not (13 <= len(digits) <= 19) or len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        val = ord(ch) - 48
+        if idx % 2 == 1:
+            val *= 2
+            if val > 9:
+                val -= 9
+        total += val
+    return total % 10 == 0
+
+
+def _scrub_xray_string(
+    value: str,
+    vault_pairs: list[tuple[str, str]],
+    *,
+    apply_regex: bool = True,
+) -> str:
+    cleaned = value
+    for raw_val, token in vault_pairs:
+        if raw_val in cleaned:
+            cleaned = cleaned.replace(raw_val, token)
+    cleaned = _XRAY_PLAINTEXT_LOCAL_RE.sub("[REDACTED_FIELD]", cleaned)
+    if apply_regex:
+        for pat in _XRAY_RAW_PII_PATTERNS:
+            cleaned = pat.sub("[REDACTED_PII]", cleaned)
+        cleaned = _XRAY_CARD_CANDIDATE_RE.sub(
+            lambda m: "[REDACTED_PII]" if _xray_is_luhn_valid(m.group(0)) else m.group(0),
+            cleaned,
+        )
+    return cleaned
+
+
+def _scrub_xray_value(
+    obj: Any,
+    vault_pairs: list[tuple[str, str]],
+    *,
+    parent_key: str = "",
+) -> Any:
+    if isinstance(obj, list):
+        return [_scrub_xray_value(item, vault_pairs, parent_key=parent_key) for item in obj]
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k == "plaintext_local":
+                continue
+            out[k] = _scrub_xray_value(v, vault_pairs, parent_key=str(k))
+        return out
+    if isinstance(obj, str):
+        apply_regex = parent_key not in _XRAY_SKIP_REGEX_KEYS
+        return _scrub_xray_string(obj, vault_pairs, apply_regex=apply_regex)
+    return obj
+
+
+def sanitize_xray_pages(
+    raw_pages: Any,
+    *,
+    vault_entries: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Strip `plaintext_local` and scrub any raw PII from X-Ray page blueprints."""
+    stripped = strip_pii_plaintext(raw_pages)
+    if not isinstance(stripped, list):
+        return []
+    vault_pairs: list[tuple[str, str]] = []
+    for entry in vault_entries or []:
+        if not isinstance(entry, dict):
+            continue
+        raw_val = str(entry.get("plaintext_local") or "")
+        token = str(entry.get("token") or "[REDACTED_PII]")
+        if raw_val:
+            vault_pairs.append((raw_val, token))
+    vault_pairs.sort(key=lambda pair: -len(pair[0]))
+
+    safe_pages: list[dict[str, Any]] = []
+    for page in stripped:
+        if not isinstance(page, dict):
+            continue
+        cleaned_page = _scrub_xray_value(page, vault_pairs)
+        if isinstance(cleaned_page, dict):
+            safe_pages.append(cleaned_page)
+    return safe_pages
+
+
+def synthesize_xray_pages(
+    quarantined_injections: list[dict[str, Any]] | None,
+    input_manifest: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Synthesize safe X-Ray page blueprints from `quarantined_injections` when darkroom X-Ray is absent."""
+    if not quarantined_injections:
+        return []
+    manifest_sha: dict[str, str] = {}
+    for item in input_manifest or []:
+        if isinstance(item, dict) and item.get("name"):
+            manifest_sha[str(item["name"])] = str(item.get("sha256") or "")
+
+    grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for inj in quarantined_injections:
+        if not isinstance(inj, dict):
+            continue
+        fname = str(inj.get("file_name") or "unknown.pdf")
+        try:
+            page_num = int(inj.get("page") or 0)
+        except (TypeError, ValueError):
+            page_num = 0
+        grouped.setdefault((fname, page_num), []).append(inj)
+
+    pages: list[dict[str, Any]] = []
+    for (fname, page_num), items in sorted(
+        grouped.items(), key=lambda kv: (kv[0][0].lower(), kv[0][1])
+    ):
+        page_count = max(
+            [int(i.get("page_count") or 1) for i in items if i.get("page_count")]
+            or [max(1, page_num)]
+        )
+        regions: list[dict[str, Any]] = []
+        total_stripped = 0
+        for idx, inj in enumerate(items):
+            stripped_b = int(inj.get("bytes_stripped") or 0)
+            total_stripped += stripped_b
+            y1 = max(124.0, 672.0 - idx * 110.0)
+            y0 = max(72.0, y1 - 52.0)
+            y_pct = round(min(82.0, 16.0 + idx * 18.0), 1)
+            regions.append(
+                {
+                    "id": str(inj.get("id") or f"inj-{idx + 1}"),
+                    "pdf_object_id": str(inj.get("pdf_object_id") or "inline"),
+                    "technique": str(inj.get("technique") or "unknown"),
+                    "operator_evidence": str(inj.get("operator_evidence") or ""),
+                    "payload_sha256": str(inj.get("payload_sha256") or ""),
+                    "payload_preview": str(inj.get("payload_preview") or ""),
+                    "bytes_stripped": stripped_b,
+                    "reached_llm_bytes": 0,
+                    "bbox": [54.0, y0, 558.0, y1],
+                    "x_pct": 8.8,
+                    "y_pct": y_pct,
+                    "w_pct": 82.4,
+                    "h_pct": 12.0,
+                }
+            )
+        pages.append(
+            {
+                "file_name": fname,
+                "file_sha256": manifest_sha.get(fname, ""),
+                "page": page_num,
+                "page_count": page_count,
+                "width_pt": 612.0,
+                "height_pt": 792.0,
+                "source": "synthesized_from_quarantine",
+                "hidden_count": len(regions),
+                "bytes_stripped": total_stripped,
+                "reached_llm_bytes": 0,
+                "visible_blocks": [],
+                "hidden_regions": regions,
+            }
+        )
+    return sanitize_xray_pages(pages)
+
+
+def _is_safe_artifact_rel_path(rel: Any) -> bool:
+    if not isinstance(rel, str):
+        return False
+    cleaned = rel.strip()
+    if not cleaned or "\x00" in cleaned:
+        return False
+    if cleaned.startswith(("/", "\\")) or "\\" in cleaned:
+        return False
+    parts = cleaned.split("/")
+    if any(part == ".." for part in parts) or ":" in parts[0]:
+        return False
+    return True
+
+
+def compute_commit_artifact_counts(
+    artifacts: dict[str, Any] | None,
+    *,
+    has_branch_b: bool = False,
+    status: str = "ready_to_commit",
+) -> dict[str, int]:
+    """Compute exact Box commit artifact counts (1 dossier + 1 CSV + N distinct redacted PDFs)."""
+    arts = artifacts if isinstance(artifacts, dict) else {}
+    if status in ("queued", "running", "error") and not arts:
+        empty_counts: dict[str, int] = {"a": 0}
+        if has_branch_b:
+            empty_counts["b"] = 0
+        return empty_counts
+
+    def _count_branch_pdfs(branch_key: str) -> int:
+        if branch_key == "b":
+            raw_list = arts.get("redacted_pdfs_b") or arts.get("redacted_pdfs") or []
+        else:
+            raw_list = arts.get("redacted_pdfs_a") or arts.get("redacted_pdfs") or []
+        seen: set[str] = set()
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                continue
+            rel = entry.get("rel_path") or entry.get("redacted_name")
+            if rel is not None and not _is_safe_artifact_rel_path(rel):
+                continue
+            upload_name = sanitize_filename(
+                str(
+                    entry.get("redacted_name")
+                    or entry.get("source_name")
+                    or f"Redacted-Source-{branch_key.upper()}.pdf"
+                )
+            )
+            seen.add(upload_name)
+        return len(seen)
+
+    counts: dict[str, int] = {"a": 2 + _count_branch_pdfs("a")}
+    if has_branch_b:
+        counts["b"] = 2 + _count_branch_pdfs("b")
+    return counts

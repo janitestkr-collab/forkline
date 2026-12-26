@@ -53,6 +53,19 @@ async def get_run(run_id: str, request: Request) -> dict[str, Any]:
     return strip_pii_plaintext(run)
 
 
+@router.get("/runs/{run_id}/xray")
+async def get_run_xray(
+    run_id: str,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return strip_pii_plaintext(request.app.state.run_service.get_run_xray(run_id))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.get("/runs/{run_id}/events")
 async def stream_run_events(run_id: str, request: Request) -> StreamingResponse:
     state = request.app.state
