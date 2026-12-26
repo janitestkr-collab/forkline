@@ -1,0 +1,50 @@
+# Forkline Air-Gapped Darkroom — Offline Ubuntu 24.04 / Python 3.12 Parity Image
+# Mirrors Fly.io Sprites 2 `darkroom-base@v1` toolchain with zero embedded credentials.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    LC_ALL=C.UTF-8 \
+    LANG=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.12 \
+    python3.12-venv \
+    python3-pip \
+    qpdf \
+    poppler-utils \
+    jq \
+    sqlite3 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Provision isolated non-root runtime user matching Sprites 2 filesystem conventions
+RUN useradd -m -s /bin/bash sprite && \
+    python3.12 -m venv /opt/forkline-venv
+
+ENV PATH="/opt/forkline-venv/bin:${PATH}"
+
+WORKDIR /home/sprite/app
+
+# Install deterministic darkroom Python dependencies only (zero external API keys)
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir \
+      "duckdb>=1.1.0" \
+      "pypdf>=5.1.0" \
+      "pdfplumber>=0.11.4" \
+      "reportlab>=4.2.0" \
+      "pydantic>=2.9.0" \
+      "httpx>=0.27.0" \
+      "pytest>=8.3.0"
+
+COPY darkroom/ /home/sprite/app/darkroom/
+COPY fixtures/ /home/sprite/app/fixtures/
+
+RUN chown -R sprite:sprite /home/sprite/app && \
+    chmod -R a-w /home/sprite/app/fixtures/q4-vendor-pack
+
+USER sprite
+
+ENTRYPOINT ["python", "-m", "darkroom.runner"]
+CMD ["--help"]

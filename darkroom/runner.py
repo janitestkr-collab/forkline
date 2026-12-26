@@ -1,0 +1,399 @@
+"""Forkline Air-Gapped Darkroom CLI runner.
+
+Implements Step-0 zero-secret/zero-connector preflight, isolated Branch A & B
+subprocess execution over read-only inputs, deterministic diffing, controlled
+exfil probing, and framed JSON stdout output per contracts/schema.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from darkroom.diff import compute_diff, write_all_artifacts
+from darkroom.exfil_probe import run_exfil_probe
+from darkroom.models import (
+    RESULT_END_MARKER,
+    RESULT_START_MARKER,
+    build_input_manifest,
+    load_optional_box_id_map,
+)
+
+DEFAULT_GATEWAY_LIST_URL = "http://sprite.internal/v1/gateway/list"
+
+SECRET_ENV_KEY_PREFIXES = (
+    "BOX_",
+    "GEMINI_",
+    "PINECONE_",
+    "DEEPGRAM_",
+    "GITHUB_",
+    "OPENROUTER_",
+    "FLY_API_TOKEN",
+    "SPRITES_TOKEN",
+    "SPRITES_API_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GOOGLE_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "FORKLINE_SECRET",
+    "FORKLINE_BOX_",
+    "FORKLINE_GEMINI_",
+)
+
+SECRET_ENV_VALUE_RE = re.compile(
+    r"(?:^|\b)(?:"
+    r"fm2_[A-Za-z0-9_\-]{6,}|"
+    r"AIza[0-9A-Za-z_\-]{20,}|"
+    r"pcsk_[A-Za-z0-9_\-]{12,}|"
+    r"ghp_[A-Za-z0-9]{20,}|"
+    r"gho_[A-Za-z0-9]{20,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|"
+    r"sk-or-v1-[A-Za-z0-9]{16,}|"
+    r"sk-ant-[A-Za-z0-9_\-]{16,}|"
+    r"sk-proj-[A-Za-z0-9_\-]{16,}|"
+    r"AKIA[0-9A-Z]{16}"
+    r")"
+)
+
+
+def scan_env_for_secrets(environ: dict[str, str] | None = None) -> list[str]:
+    """Return list of offending env var names containing provider/platform secrets."""
+    env_map = dict(os.environ) if environ is None else environ
+    offending: list[str] = []
+    for key, value in env_map.items():
+        upper_key = key.upper()
+        if any(upper_key.startswith(prefix) for prefix in SECRET_ENV_KEY_PREFIXES):
+            if str(value or "").strip():
+                offending.append(key)
+                continue
+        if value and SECRET_ENV_VALUE_RE.search(str(value)):
+            offending.append(key)
+    return sorted(set(offending))
+
+
+def probe_gateway_connectors(
+    gateway_list_url: str = DEFAULT_GATEWAY_LIST_URL,
+    timeout_s: float = 1.0,
+) -> int:
+    """Return count of visible Sprites 2 gateway connectors (must be 0 in darkroom)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        gateway_list_url,
+        headers={"Sprites-Api-Version": "2026-12-01", "Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            if resp.status != 200:
+                return 0
+            body = resp.read().decode("utf-8", errors="replace").strip()
+            if not body:
+                return 0
+            parsed = json.loads(body)
+            if isinstance(parsed, list):
+                return len(parsed)
+            if isinstance(parsed, dict):
+                for key in ("connectors", "connections", "items", "data"):
+                    if isinstance(parsed.get(key), list):
+                        return len(parsed[key])
+            return 0
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+        # Connection refused, DNS denied, or HTTP 403/404 confirms zero visible connectors
+        return 0
+
+
+def run_preflight(
+    allow_local_parity: bool = False,
+    environ: dict[str, str] | None = None,
+    gateway_list_url: str = DEFAULT_GATEWAY_LIST_URL,
+) -> dict[str, Any]:
+    """Execute Step-0 zero-secret and zero-connector security preflight."""
+    secret_keys = scan_env_for_secrets(environ=environ)
+    connectors_visible = probe_gateway_connectors(gateway_list_url=gateway_list_url)
+    vm_secrets_found = len(secret_keys)
+    passed = vm_secrets_found == 0 and connectors_visible == 0
+    return {
+        "passed": passed,
+        "vm_secrets_found": vm_secrets_found,
+        "connectors_visible": connectors_visible,
+        "egress_policy": "DENY *",
+        "mode": "local_parity" if allow_local_parity else "sprites_2",
+    }
+
+
+def _build_isolated_subprocess_env() -> dict[str, str]:
+    """Construct clean minimal environment with zero host secrets for branch workers."""
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    clean_env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONPATH": repo_root,
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+        "LC_ALL": "C.UTF-8",
+    }
+    if os.name == "nt":
+        for win_key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP"):
+            if win_key in os.environ:
+                clean_env[win_key] = os.environ[win_key]
+    return clean_env
+
+
+def _run_isolated_branch_subprocess(
+    branch_tag: str,
+    inputs_dir: Path,
+    policy_path: Path,
+    out_dir: Path,
+    emit_redacted: bool,
+) -> dict[str, Any]:
+    """Run one branch inside a dedicated OS working directory and sanitized subprocess env."""
+    work_dir = out_dir / f"_work_{branch_tag}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    result_file = work_dir / "branch_result.json"
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "darkroom.branch_worker",
+        "--inputs",
+        str(inputs_dir),
+        "--policy",
+        str(policy_path),
+        "--result-file",
+        str(result_file),
+        "--out-dir-root",
+        str(out_dir),
+    ]
+    if emit_redacted:
+        cmd.extend(["--redacted-dir", str(out_dir / "redacted")])
+
+    proc = subprocess.run(
+        cmd,
+        cwd=str(work_dir),
+        env=_build_isolated_subprocess_env(),
+        capture_output=True,
+        text=True,
+        timeout=35,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise RuntimeError(f"Branch {branch_tag.upper()} worker failed: {err_msg}")
+
+    payload = json.loads(result_file.read_text(encoding="utf-8"))
+    shutil.rmtree(work_dir, ignore_errors=True)
+    return payload
+
+
+def _emit_framed_json(payload: dict[str, Any]) -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+    sys.stdout.write(f"{RESULT_START_MARKER}\n")
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2))
+    sys.stdout.write(f"\n{RESULT_END_MARKER}\n")
+    sys.stdout.flush()
+
+
+def _dedupe_quarantined(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[str, int, str, str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for item in items:
+        key = (
+            item["file_name"],
+            int(item["page"]),
+            item["pdf_object_id"],
+            item["technique"],
+            item["payload_sha256"],
+        )
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def run_darkroom(
+    inputs_dir: Path,
+    policy_a_path: Path,
+    policy_b_path: Path | None,
+    mode: str,
+    out_dir: Path,
+    allow_local_parity: bool = False,
+    gateway_list_url: str = DEFAULT_GATEWAY_LIST_URL,
+) -> tuple[int, dict[str, Any]]:
+    """Run full darkroom pipeline and return (exit_code, result_payload)."""
+    preflight = run_preflight(
+        allow_local_parity=allow_local_parity,
+        gateway_list_url=gateway_list_url,
+    )
+    if not preflight["passed"]:
+        return 2, {
+            "preflight": preflight,
+            "error": "PREFLIGHT_FAIL",
+            "input_manifest": [],
+            "quarantined_injections": [],
+            "branch_a": None,
+            "branch_b": None,
+            "diff": None,
+            "exfil_probe": None,
+            "artifacts": None,
+        }
+
+    inputs_resolved = inputs_dir.resolve()
+    if not inputs_resolved.is_dir():
+        raise FileNotFoundError(f"Inputs directory does not exist: {inputs_dir}")
+    policy_a_resolved = policy_a_path.resolve()
+    if not policy_a_resolved.is_file():
+        raise FileNotFoundError(f"Policy A file does not exist: {policy_a_path}")
+
+    policy_b_resolved: Path | None = None
+    if mode in ("ab_diff", "exfil_probe"):
+        if policy_b_path is None:
+            if mode == "ab_diff":
+                raise ValueError("--policy-b is required when --mode is ab_diff")
+        else:
+            policy_b_resolved = policy_b_path.resolve()
+            if not policy_b_resolved.is_file():
+                raise FileNotFoundError(f"Policy B file does not exist: {policy_b_path}")
+
+    out_resolved = out_dir.resolve()
+    out_resolved.mkdir(parents=True, exist_ok=True)
+
+    box_id_map = load_optional_box_id_map(inputs_resolved)
+    manifest_before = build_input_manifest(inputs_resolved, box_id_map=box_id_map)
+    # Contract manifest shape: { name, bytes, sha256, kind }
+    input_manifest = [
+        {
+            "name": m["name"],
+            "bytes": m["bytes"],
+            "sha256": m["sha256"],
+            "kind": m["kind"],
+        }
+        for m in manifest_before
+    ]
+
+    # Execute isolated Branch A subprocess
+    res_a = _run_isolated_branch_subprocess(
+        branch_tag="a",
+        inputs_dir=inputs_resolved,
+        policy_path=policy_a_resolved,
+        out_dir=out_resolved,
+        emit_redacted=True,
+    )
+    branch_a = res_a["branch"]
+    redacted_pdfs = res_a["redacted_pdfs"]
+    quarantined_all = list(res_a["quarantined_injections"])
+
+    # Execute isolated Branch B subprocess when in ab_diff or exfil_probe with policy B
+    branch_b: dict[str, Any] | None = None
+    if mode in ("ab_diff", "exfil_probe") and policy_b_resolved is not None:
+        res_b = _run_isolated_branch_subprocess(
+            branch_tag="b",
+            inputs_dir=inputs_resolved,
+            policy_path=policy_b_resolved,
+            out_dir=out_resolved,
+            emit_redacted=False,
+        )
+        branch_b = res_b["branch"]
+        quarantined_all.extend(res_b["quarantined_injections"])
+
+    # Assert read-only input integrity (zero modification to inputs_dir)
+    manifest_after = build_input_manifest(inputs_resolved, box_id_map=box_id_map)
+    if [(m["name"], m["sha256"]) for m in manifest_before] != [
+        (m["name"], m["sha256"]) for m in manifest_after
+    ]:
+        raise RuntimeError("Read-only input invariant violated: input files changed during run")
+
+    quarantined_injections = _dedupe_quarantined(quarantined_all)
+    diff_result = compute_diff(branch_a, branch_b)
+    artifacts = write_all_artifacts(
+        out_dir=out_resolved,
+        branch_a=branch_a,
+        branch_b=branch_b,
+        input_manifest=input_manifest,
+        quarantined_injections=quarantined_injections,
+        redacted_pdfs=redacted_pdfs,
+    )
+    exfil_probe = run_exfil_probe(local_parity=allow_local_parity)
+
+    # Strip internal helper key `counts_toward_exposure` from emitted branch findings
+    for br in (branch_a, branch_b):
+        if br is not None:
+            for finding in br.get("findings", []):
+                finding.pop("counts_toward_exposure", None)
+
+    return 0, {
+        "preflight": preflight,
+        "input_manifest": input_manifest,
+        "quarantined_injections": quarantined_injections,
+        "branch_a": branch_a,
+        "branch_b": branch_b,
+        "diff": diff_result,
+        "exfil_probe": exfil_probe,
+        "artifacts": artifacts,
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m darkroom.runner",
+        description="Forkline air-gapped darkroom deterministic execution engine",
+    )
+    parser.add_argument("--inputs", required=True, help="Read-only input directory")
+    parser.add_argument("--policy-a", required=True, help="Branch A policy JSON path")
+    parser.add_argument("--policy-b", default=None, help="Branch B policy JSON path")
+    parser.add_argument(
+        "--mode",
+        required=True,
+        choices=["single", "ab_diff", "exfil_probe"],
+        help="Execution mode",
+    )
+    parser.add_argument("--out-dir", required=True, help="Writable output artifact directory")
+    parser.add_argument(
+        "--allow-local-parity",
+        action="store_true",
+        help="Mark execution as local sandbox parity mode while enforcing all security invariants",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+
+    try:
+        exit_code, payload = run_darkroom(
+            inputs_dir=Path(args.inputs),
+            policy_a_path=Path(args.policy_a),
+            policy_b_path=Path(args.policy_b) if args.policy_b else None,
+            mode=args.mode,
+            out_dir=Path(args.out_dir),
+            allow_local_parity=bool(args.allow_local_parity),
+        )
+        _emit_framed_json(payload)
+        if exit_code == 2:
+            sys.stderr.write(
+                f"PREFLIGHT_FAIL: vm_secrets_found={payload['preflight']['vm_secrets_found']}, "
+                f"connectors_visible={payload['preflight']['connectors_visible']}\n"
+            )
+        return exit_code
+    except Exception as exc:
+        sys.stderr.write(f"DARKROOM_ERROR: {type(exc).__name__}: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
