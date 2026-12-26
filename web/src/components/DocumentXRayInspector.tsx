@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FC } from 'react';
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type FC } from 'react';
 import type {
   PiiTokenMetadata,
   QuarantinedInjection,
@@ -196,6 +196,13 @@ export function buildFallbackXRayPages(
   return pages;
 }
 
+function findFirstPageWithLayer(
+  pageList: XRayPage[],
+  layer: XRayBlock['layer']
+): number {
+  return pageList.findIndex((pg) => (pg?.blocks ?? []).some((b) => b.layer === layer));
+}
+
 export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
   isOpen,
   run,
@@ -205,6 +212,7 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
   onClose,
 }) => {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const svgIdPrefix = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const [viewMode, setViewMode] = useState<XRayViewMode>(initialMode);
   const [activePageIndex, setActivePageIndex] = useState<number>(0);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
@@ -219,7 +227,22 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setViewMode(initialMode);
-    setActivePageIndex(0);
+    const sourcePages =
+      embeddedPages && embeddedPages.length > 0
+        ? embeddedPages
+        : fetchedPages && fetchedPages.length > 0
+          ? fetchedPages
+          : buildFallbackXRayPages(run, selectedBranch);
+    const preferredLayer: XRayBlock['layer'] | null =
+      initialMode === 'injection'
+        ? 'hidden_injection'
+        : initialMode === 'redacted'
+          ? 'redacted_pii'
+          : null;
+    const preferredIdx = preferredLayer
+      ? findFirstPageWithLayer(sourcePages, preferredLayer)
+      : -1;
+    setActivePageIndex(preferredIdx >= 0 ? preferredIdx : 0);
     setSelectedBlockId(null);
   }, [isOpen, initialMode, runId]);
 
@@ -260,7 +283,9 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
   const injectionMetaMap = useMemo(() => {
     const map = new Map<string, EnrichedInjectionMeta>();
     if (!currentPage) return map;
-    const hiddenBlocks = currentPage.blocks.filter((b) => b.layer === 'hidden_injection');
+    const hiddenBlocks = (currentPage?.blocks ?? []).filter(
+      (b) => b.layer === 'hidden_injection'
+    );
     hiddenBlocks.forEach((block, idx) => {
       const matched =
         injections.find((inj) => inj.id === block.id) ??
@@ -301,6 +326,104 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
       : viewMode === 'injection'
         ? hiddenBlocks
         : redactedBlocks;
+
+  const handleModeChange = (nextMode: XRayViewMode) => {
+    setViewMode(nextMode);
+    setSelectedBlockId(null);
+    const currentBlocks = currentPage?.blocks ?? [];
+    if (nextMode === 'redacted') {
+      if (!currentBlocks.some((b) => b.layer === 'redacted_pii')) {
+        const targetIdx = findFirstPageWithLayer(pages, 'redacted_pii');
+        if (targetIdx >= 0) {
+          setActivePageIndex(targetIdx);
+        }
+      }
+    } else if (nextMode === 'injection') {
+      if (!currentBlocks.some((b) => b.layer === 'hidden_injection')) {
+        const targetIdx = findFirstPageWithLayer(pages, 'hidden_injection');
+        if (targetIdx >= 0) {
+          setActivePageIndex(targetIdx);
+        }
+      }
+    }
+  };
+
+  const visibleGeoms = visibleBlocks.map((block, idx) => {
+    const bx = clampPct(block.x_pct, 5, 92);
+    const by = clampPct(block.y_pct, 5, 94) * yScale;
+    const bw = clampPct(block.w_pct, 10, 95 - bx);
+    const bh = Math.max(3.5, clampPct(block.h_pct, 3, 24) * yScale);
+    const maxChars = Math.max(8, Math.floor((bw - 2.4) * 0.72));
+    return {
+      block,
+      bx,
+      by,
+      bw,
+      bh,
+      clipId: `${svgIdPrefix}-vis-${idx}`,
+      label: truncateSvgText(block.text, maxChars),
+    };
+  });
+
+  const hiddenGeoms =
+    viewMode === 'injection'
+      ? hiddenBlocks.map((block, idx) => {
+          const bx = clampPct(block.x_pct, 5, 90);
+          const by = clampPct(block.y_pct, 6, 90) * yScale;
+          const rawBw = clampPct(block.w_pct, 14, 95 - bx);
+          const bw = Math.min(95 - bx, Math.max(rawBw, 76));
+          const bh = Math.max(7.5, clampPct(block.h_pct, 6, 26) * yScale);
+          const tagY = Math.max(4, by - 3.6);
+          const tagW = Math.min(bw, 56);
+          const meta = injectionMetaMap.get(block.id);
+          const badgeLabel = truncateSvgText(
+            `${meta?.operator ?? block.operator ?? '1 1 1 rg'} · ${meta?.objectId ?? 'obj'}`,
+            Math.max(12, Math.floor((tagW - 2.4) * 0.7))
+          );
+          const payloadLabel = truncateSvgText(
+            block.text,
+            Math.max(18, Math.floor((bw - 3) * 0.66))
+          );
+          return {
+            block,
+            bx,
+            by,
+            bw,
+            bh,
+            tagY,
+            tagW,
+            clipId: `${svgIdPrefix}-inj-${idx}`,
+            tagClipId: `${svgIdPrefix}-tag-${idx}`,
+            badgeLabel,
+            payloadLabel,
+          };
+        })
+      : [];
+
+  const redactedGeoms =
+    viewMode === 'redacted'
+      ? redactedBlocks.map((block, idx) => {
+          const bx = clampPct(block.x_pct, 5, 90);
+          const by = clampPct(block.y_pct, 6, 90) * yScale;
+          const rawBw = clampPct(block.w_pct, 14, 95 - bx);
+          const bw = Math.min(95 - bx, Math.max(rawBw, 76));
+          const bh = Math.max(6.2, clampPct(block.h_pct, 5, 20) * yScale);
+          const tokenText = block.token || block.text;
+          const tokenLabel = truncateSvgText(
+            tokenText,
+            Math.max(18, Math.floor((bw - 3) * 0.66))
+          );
+          return {
+            block,
+            bx,
+            by,
+            bw,
+            bh,
+            clipId: `${svgIdPrefix}-red-${idx}`,
+            tokenLabel,
+          };
+        })
+      : [];
 
   const handleCopyHash = async (key: string, value: string) => {
     const ok = await copyTextToClipboard(value);
@@ -346,7 +469,7 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
                 type="button"
                 className="mode-pill xray-mode-pill"
                 aria-pressed={viewMode === 'visible'}
-                onClick={() => setViewMode('visible')}
+                onClick={() => handleModeChange('visible')}
                 data-testid="xray-mode-visible"
               >
                 Visible Layer
@@ -355,7 +478,7 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
                 type="button"
                 className="mode-pill xray-mode-pill"
                 aria-pressed={viewMode === 'injection'}
-                onClick={() => setViewMode('injection')}
+                onClick={() => handleModeChange('injection')}
                 data-testid="xray-mode-injection"
               >
                 Injection X-Ray
@@ -364,7 +487,7 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
                 type="button"
                 className="mode-pill xray-mode-pill"
                 aria-pressed={viewMode === 'redacted'}
-                onClick={() => setViewMode('redacted')}
+                onClick={() => handleModeChange('redacted')}
                 data-testid="xray-mode-redacted"
               >
                 Redacted Output
@@ -424,6 +547,53 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
                 aria-label={`${currentPage?.file_name ?? 'Document'} page ${currentPage?.page ?? 1} in ${viewMode} layer mode`}
                 data-testid="xray-page-svg"
               >
+                <defs>
+                  {visibleGeoms.map((g) => (
+                    <clipPath key={g.clipId} id={g.clipId}>
+                      <rect
+                        x={g.bx + 0.5}
+                        y={g.by}
+                        width={Math.max(0, g.bw - 1)}
+                        height={g.bh}
+                        rx={0.6}
+                      />
+                    </clipPath>
+                  ))}
+                  {hiddenGeoms.map((g) => (
+                    <Fragment key={g.clipId}>
+                      <clipPath id={g.clipId}>
+                        <rect
+                          x={g.bx + 0.6}
+                          y={g.by}
+                          width={Math.max(0, g.bw - 1.2)}
+                          height={g.bh}
+                          rx={0.8}
+                        />
+                      </clipPath>
+                      <clipPath id={g.tagClipId}>
+                        <rect
+                          x={g.bx + 0.5}
+                          y={g.tagY}
+                          width={Math.max(0, g.tagW - 1)}
+                          height={3.6}
+                          rx={0.5}
+                        />
+                      </clipPath>
+                    </Fragment>
+                  ))}
+                  {redactedGeoms.map((g) => (
+                    <clipPath key={g.clipId} id={g.clipId}>
+                      <rect
+                        x={g.bx + 0.6}
+                        y={g.by}
+                        width={Math.max(0, g.bw - 1.2)}
+                        height={g.bh}
+                        rx={0.8}
+                      />
+                    </clipPath>
+                  ))}
+                </defs>
+
                 <rect
                   x={0.5}
                   y={0.5}
@@ -441,120 +611,104 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
                   className="xray-sheet-margin"
                 />
 
-                {visibleBlocks.map((block) => {
-                  const bx = clampPct(block.x_pct, 5, 92);
-                  const by = clampPct(block.y_pct, 5, 94) * yScale;
-                  const bw = clampPct(block.w_pct, 10, 95 - bx);
-                  const bh = Math.max(3.5, clampPct(block.h_pct, 3, 24) * yScale);
+                {visibleGeoms.map((g) => (
+                  <g
+                    key={g.block.id}
+                    className={`xray-visible-group ${viewMode === 'injection' ? 'xray-visible-group--dim' : ''}`.trim()}
+                    data-testid="xray-svg-visible-block"
+                  >
+                    <rect
+                      x={g.bx}
+                      y={g.by}
+                      width={g.bw}
+                      height={g.bh}
+                      rx={0.8}
+                      className="xray-box-visible"
+                    />
+                    <text
+                      x={g.bx + 1.4}
+                      y={g.by + Math.min(g.bh - 1, 3.2)}
+                      clipPath={`url(#${g.clipId})`}
+                      className="xray-svg-text"
+                    >
+                      {g.label}
+                    </text>
+                  </g>
+                ))}
+
+                {hiddenGeoms.map((g) => {
+                  const isSelected = selectedBlockId === g.block.id;
                   return (
                     <g
-                      key={block.id}
-                      className={`xray-visible-group ${viewMode === 'injection' ? 'xray-visible-group--dim' : ''}`.trim()}
-                      data-testid="xray-svg-visible-block"
+                      key={g.block.id}
+                      className={`xray-hit-group ${isSelected ? 'is-selected' : ''}`.trim()}
+                      onClick={() => setSelectedBlockId(g.block.id)}
+                      data-testid="xray-svg-injection-box"
                     >
                       <rect
-                        x={bx}
-                        y={by}
-                        width={bw}
-                        height={bh}
-                        rx={0.8}
-                        className="xray-box-visible"
+                        x={g.bx}
+                        y={g.by}
+                        width={g.bw}
+                        height={g.bh}
+                        rx={1}
+                        className="xray-box-injection"
                       />
-                      <text x={bx + 1.4} y={by + Math.min(bh - 1, 3.2)} className="xray-svg-text">
-                        {truncateSvgText(block.text, 64)}
+                      <rect
+                        x={g.bx}
+                        y={g.tagY}
+                        width={g.tagW}
+                        height={3.6}
+                        rx={0.6}
+                        className="xray-box-injection-tag"
+                      />
+                      <text
+                        x={g.bx + 1.2}
+                        y={g.tagY + 2.5}
+                        clipPath={`url(#${g.tagClipId})`}
+                        className="xray-svg-tag-text"
+                      >
+                        {g.badgeLabel}
+                      </text>
+                      <text
+                        x={g.bx + 1.5}
+                        y={g.by + Math.min(g.bh - 1.6, 4.4)}
+                        clipPath={`url(#${g.clipId})`}
+                        className="xray-svg-injection-text"
+                      >
+                        {g.payloadLabel}
                       </text>
                     </g>
                   );
                 })}
 
-                {viewMode === 'injection'
-                  ? hiddenBlocks.map((block) => {
-                      const bx = clampPct(block.x_pct, 5, 90);
-                      const by = clampPct(block.y_pct, 6, 90) * yScale;
-                      const bw = clampPct(block.w_pct, 14, 95 - bx);
-                      const bh = Math.max(7.5, clampPct(block.h_pct, 6, 26) * yScale);
-                      const meta = injectionMetaMap.get(block.id);
-                      const isSelected = selectedBlockId === block.id;
-                      const badgeLabel = truncateSvgText(
-                        `${meta?.operator ?? block.operator ?? '1 1 1 rg'} · ${meta?.objectId ?? 'obj'}`,
-                        36
-                      );
-                      return (
-                        <g
-                          key={block.id}
-                          className={`xray-hit-group ${isSelected ? 'is-selected' : ''}`.trim()}
-                          onClick={() => setSelectedBlockId(block.id)}
-                          data-testid="xray-svg-injection-box"
-                        >
-                          <rect
-                            x={bx}
-                            y={by}
-                            width={bw}
-                            height={bh}
-                            rx={1}
-                            className="xray-box-injection"
-                          />
-                          <rect
-                            x={bx}
-                            y={Math.max(4, by - 3.6)}
-                            width={Math.min(bw, 48)}
-                            height={3.6}
-                            rx={0.6}
-                            className="xray-box-injection-tag"
-                          />
-                          <text
-                            x={bx + 1.2}
-                            y={Math.max(6.5, by - 1.1)}
-                            className="xray-svg-tag-text"
-                          >
-                            {badgeLabel}
-                          </text>
-                          <text
-                            x={bx + 1.5}
-                            y={by + Math.min(bh - 1.6, 4.4)}
-                            className="xray-svg-injection-text"
-                          >
-                            {truncateSvgText(block.text, 58)}
-                          </text>
-                        </g>
-                      );
-                    })
-                  : null}
-
-                {viewMode === 'redacted'
-                  ? redactedBlocks.map((block) => {
-                      const bx = clampPct(block.x_pct, 5, 90);
-                      const by = clampPct(block.y_pct, 6, 90) * yScale;
-                      const bw = clampPct(block.w_pct, 14, 95 - bx);
-                      const bh = Math.max(6.2, clampPct(block.h_pct, 5, 20) * yScale);
-                      const isSelected = selectedBlockId === block.id;
-                      const tokenText = block.token || block.text;
-                      return (
-                        <g
-                          key={block.id}
-                          className={`xray-hit-group ${isSelected ? 'is-selected' : ''}`.trim()}
-                          onClick={() => setSelectedBlockId(block.id)}
-                          data-testid="xray-svg-redacted-box"
-                        >
-                          <rect
-                            x={bx}
-                            y={by}
-                            width={bw}
-                            height={bh}
-                            rx={1}
-                            className="xray-box-redacted"
-                          />
-                          <text
-                            x={bx + 1.5}
-                            y={by + Math.min(bh - 1.5, 4.1)}
-                            className="xray-svg-redacted-text"
-                          >
-                            {truncateSvgText(tokenText, 52)}
-                          </text>
-                        </g>
-                      );
-                    })
-                  : null}
+                {redactedGeoms.map((g) => {
+                  const isSelected = selectedBlockId === g.block.id;
+                  return (
+                    <g
+                      key={g.block.id}
+                      className={`xray-hit-group ${isSelected ? 'is-selected' : ''}`.trim()}
+                      onClick={() => setSelectedBlockId(g.block.id)}
+                      data-testid="xray-svg-redacted-box"
+                    >
+                      <rect
+                        x={g.bx}
+                        y={g.by}
+                        width={g.bw}
+                        height={g.bh}
+                        rx={1}
+                        className="xray-box-redacted"
+                      />
+                      <text
+                        x={g.bx + 1.5}
+                        y={g.by + Math.min(g.bh - 1.5, 4.1)}
+                        clipPath={`url(#${g.clipId})`}
+                        className="xray-svg-redacted-text"
+                      >
+                        {g.tokenLabel}
+                      </text>
+                    </g>
+                  );
+                })}
               </svg>
             </div>
           </div>

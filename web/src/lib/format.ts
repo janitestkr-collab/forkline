@@ -206,10 +206,12 @@ export function formatTechniqueLabel(technique: string | undefined): string {
   if (!technique) return 'Hidden stream';
   const map: Record<string, string> = {
     white_on_white_tr3: 'White-on-white / 3 Tr',
+    white_on_white: 'White-on-white',
     white_text: 'White-on-white',
     invisible_tr3: 'Invisible 3 Tr',
     micro_font: 'Micro-font <1pt',
     off_page: 'Off-page coord',
+    off_page_text: 'Off-page coord',
     annotation: 'Hidden /Annot',
     xmp_metadata: 'XMP /Metadata',
     clipped_margin: 'Clipped margin',

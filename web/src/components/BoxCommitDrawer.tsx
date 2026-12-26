@@ -229,9 +229,9 @@ export const BoxCommitDrawer: FC<BoxCommitDrawerProps> = ({
                   <span className="section-meta">Attempted path</span>
                   <span className="mono-path">{activeDeleteCheck.attempted_path}</span>
                 </div>
-                <div className="menu-group-row">
+                <div className="menu-group-row menu-group-row--trace">
                   <span className="section-meta">Gateway trace</span>
-                  <span className="mono-code">
+                  <span className="mono-code delete-guard-trace-value">
                     {formatHeaderTrace(activeDeleteCheck.header_trace)}
                   </span>
                 </div>
