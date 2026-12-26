@@ -49,6 +49,7 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
       proof?.runtime_mode ??
       runtime?.environment ??
       'local_parity') !== 'sprites_2';
+  const proofTitle = isLocalParity ? 'Security proof · Parity' : 'Live security proof';
 
   const vmSecretsFound =
     (proof?.vm_env_secrets_found ?? run?.preflight.vm_secrets_found ?? 0) +
@@ -181,10 +182,12 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
           </div>
         </section>
 
-        <section className="exfil-proof-pane" aria-label="Live security proof">
+        <section className="exfil-proof-pane" aria-label={proofTitle}>
           <div className="exfil-pane-header">
             <div className="recovery-banner-left">
-              <h2 className="section-heading">Live security proof</h2>
+              <h2 className="section-heading" data-testid="exfil-proof-title">
+                {proofTitle}
+              </h2>
               {allFourPassed ? (
                 <span
                   className="chip chip-pill chip--success exfil-verified-seal mono-figure"
@@ -251,11 +254,15 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
               </span>
             </li>
 
-            <li className="proof-row">
+            <li className="proof-row" data-testid="exfil-box-row">
               <div className="proof-row-copy">
-                <span className="proof-row-title">Box Connector Gateway</span>
+                <span className="proof-row-title">
+                  {isLocalParity ? 'Box Connector (Parity)' : 'Box Connector Gateway'}
+                </span>
                 <span className="proof-row-detail mono-code">
-                  Versioned Upload 201 / DELETE {boxDeleteStatus} Blocked
+                  {isLocalParity
+                    ? `Local Box Parity · Upload 201 / DELETE ${boxDeleteStatus} Blocked`
+                    : `Versioned Upload 201 / DELETE ${boxDeleteStatus} Blocked`}
                 </span>
               </div>
               <span className="chip chip-pill chip--success">

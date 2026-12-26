@@ -115,6 +115,7 @@ export interface BranchTotals {
 }
 
 export interface PiiTokenMetadata {
+  branch?: 'a' | 'b' | string;
   token: string;
   pii_type: string;
   sha256: string;
