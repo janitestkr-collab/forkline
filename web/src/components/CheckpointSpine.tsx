@@ -27,16 +27,21 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [mobileOpen, setMobileOpen] = useState<boolean>(false);
   const [showAllCheckpoints, setShowAllCheckpoints] = useState<boolean>(false);
+  const [streamOpen, setStreamOpen] = useState<boolean>(false);
   const [unreadCount, setUnreadCount] = useState<number>(0);
 
   const streamListRef = useRef<HTMLOListElement | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
   const prevStepCountRef = useRef<number>(streamSteps.length);
+  const prevFirstStepIdRef = useRef<string | null>(streamSteps[0]?.id ?? null);
 
   useEffect(() => {
     const prevCount = prevStepCountRef.current;
+    const prevFirstId = prevFirstStepIdRef.current;
     const nextCount = streamSteps.length;
+    const nextFirstId = streamSteps[0]?.id ?? null;
     prevStepCountRef.current = nextCount;
+    prevFirstStepIdRef.current = nextFirstId;
 
     if (nextCount === 0) {
       setUnreadCount(0);
@@ -46,13 +51,18 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
 
     if (nextCount > prevCount) {
       const el = streamListRef.current;
-      if (el && isNearBottomRef.current) {
+      const wasPrepended = prevCount > 0 && nextFirstId !== prevFirstId;
+      if (wasPrepended) {
+        if (el) el.scrollTop = 0;
+        return;
+      }
+      if (streamOpen && el && isNearBottomRef.current) {
         el.scrollTop = el.scrollHeight;
-      } else if (el && !isNearBottomRef.current) {
+      } else if (streamOpen && el && !isNearBottomRef.current) {
         setUnreadCount((prev) => prev + (nextCount - prevCount));
       }
     }
-  }, [streamSteps.length]);
+  }, [streamSteps, streamOpen]);
 
   const handleStreamScroll = () => {
     const el = streamListRef.current;
@@ -105,11 +115,16 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
         <span className="spine-mobile-left">
           <IconStatusNode className="runtime-glyph" size={10} />
           <span className="mono-id">Checkpoint {activeCp?.id ?? 'v14'}</span>
-          <span className="runtime-dot" aria-hidden="true" />
-          <span className="section-meta">Rewind</span>
+          <span className="spine-mobile-rewind">
+            <IconRewind size={11} />
+            <span>Rewind</span>
+          </span>
         </span>
         <span className="spine-mobile-right">
-          <span className="mono-figure">{checkpoints.length}</span>
+          <span className="spine-mobile-count">
+            <span className="mono-figure">{checkpoints.length}</span>{' '}
+            {checkpoints.length === 1 ? 'checkpoint' : 'checkpoints'}
+          </span>
           <IconChevron
             className={`chevron-caret ${mobileOpen ? 'is-open' : ''}`}
             size={12}
@@ -171,16 +186,20 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
                     <ul className="spine-branches" aria-label="Ephemeral fork branches">
                       <li className="spine-branch-item">
                         <span className="spine-branch-name mono-id">fork-a</span>
-                        <span className="spine-branch-policy">{policyAName}</span>
-                        <span className="chip chip--success mono-code">
+                        <span className="spine-branch-policy" title={policyAName}>
+                          {policyAName}
+                        </span>
+                        <span className="chip chip--success spine-branch-pill mono-code">
                           {egressLabel}, labels:{connectorsVisible === 0 ? '[]' : `[${connectorsVisible}]`}
                         </span>
                       </li>
                       {mode !== 'single' ? (
-                        <li className="spine-branch-item">
+                        <li className="spine-branch-item" data-testid="spine-branch-b">
                           <span className="spine-branch-name mono-id">fork-b</span>
-                          <span className="spine-branch-policy">{policyBName}</span>
-                          <span className="chip">isolated · Branch B</span>
+                          <span className="spine-branch-policy" title={policyBName}>
+                            {policyBName}
+                          </span>
+                          <span className="chip spine-branch-pill">isolated · Branch B</span>
                         </li>
                       ) : null}
                     </ul>
@@ -239,12 +258,28 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
 
         {streamSteps.length > 0 ? (
           <div className="rail-section">
-            <div className="section-heading-row">
-              <h2 className="section-heading">Fork stream</h2>
-              <span className="section-meta mono-figure">{streamSteps.length} events</span>
-            </div>
+            <h2 className="stream-heading">
+              <button
+                type="button"
+                className="stream-toggle"
+                aria-expanded={streamOpen}
+                onClick={() => setStreamOpen((prev) => !prev)}
+                data-testid="stream-toggle"
+              >
+                <span className="stream-toggle-label">
+                  <span className="section-heading">Fork stream</span>
+                  <span className="section-meta mono-figure">
+                    · {streamSteps.length} {streamSteps.length === 1 ? 'event' : 'events'}
+                  </span>
+                </span>
+                <IconChevron
+                  className={`chevron-caret ${streamOpen ? 'is-open' : ''}`}
+                  size={12}
+                />
+              </button>
+            </h2>
 
-            <div className="stream-log-wrap">
+            <div className="stream-log-wrap" hidden={!streamOpen}>
               <ol
                 ref={streamListRef}
                 className="stream-log"

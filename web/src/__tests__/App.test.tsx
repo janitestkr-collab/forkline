@@ -430,15 +430,23 @@ describe('Forkline App integration', () => {
       clickElement(byTestId(view.container, 'export-menu-trigger'));
       expect(byTestId(view.container, 'export-menu-panel').querySelectorAll('a').length).toBe(4);
 
-      // Strictly 1 primary CTA in A/B Diff state & concise Box commit destination hint
+      // Strictly 1 primary CTA in A/B Diff state, truthful parity ProofStrip pill & Box commit destination hint
       expect(view.container.querySelectorAll('.btn-primary').length).toBe(1);
       expect(byTestId(view.container, 'commit-primary-btn').className).toContain('btn-primary');
+      expect(byTestId(view.container, 'branch-selector-label').textContent).toBe('Commit target');
       expect(byTestId(view.container, 'commit-dest-hint').textContent).toContain(
-        '/Outputs · Dossier, CSV, Redacted PDF'
+        '/Forkline-Judge-Sandbox/Outputs · 3 artifacts'
       );
+      expect(byTestId(view.container, 'proof-pill-sprites').textContent).toContain(
+        'Parity · Est. $0.0004 / $0.80'
+      );
+      expect(byTestId(view.container, 'mobile-trust-line').textContent).toContain(
+        '0 VM secrets · Parity'
+      );
+      expect(byTestId(view.container, 'spine-mobile-toggle').textContent).toContain('2 checkpoints');
       expect(byTestId(view.container, 'top-run-cta').className).not.toContain('btn-primary');
 
-      // Switch to Exfil Probe: TopNav becomes single primary CTA, shows all layers, real Page X/Y, 4/4 seal, parity labels & non-null exfil_probe
+      // Switch to Exfil Probe: TopNav becomes single primary CTA, shows all layers, real Page X/Y, 4/4 Parity seal, green proven vs calm parity chips & non-null exfil_probe
       clickElement(byTestId(view.container, 'mode-pill-exfil_probe'));
       expect(byTestId(view.container, 'exfil-probe-panel')).toBeTruthy();
       expect(byTestId(view.container, 'exfil-proof-title').textContent).toBe(
@@ -449,7 +457,17 @@ describe('Forkline App integration', () => {
       );
       expect(byTestId(view.container, 'exfil-page-count').textContent).toBe('Page 1 / 2');
       expect(byTestId(view.container, 'quarantine-callout').querySelectorAll('li').length).toBe(2);
-      expect(byTestId(view.container, 'exfil-4of4-seal').textContent).toContain('4/4 Verified');
+      expect(byTestId(view.container, 'exfil-4of4-seal').textContent).toContain('4/4 Parity');
+      expect(byTestId(view.container, 'exfil-4of4-seal').className).toContain('chip--secure');
+      expect(
+        byTestId(view.container, 'exfil-secrets-row').querySelector('.chip')?.className
+      ).toContain('chip--success');
+      expect(
+        byTestId(view.container, 'exfil-egress-row').querySelector('.chip')?.className
+      ).toContain('chip--secure');
+      expect(
+        byTestId(view.container, 'exfil-box-row').querySelector('.chip')?.className
+      ).toContain('chip--secure');
       expect(byTestId(view.container, 'exfil-fork-summary').textContent).toContain('forkline-run-8f2a');
       expect(byTestId(view.container, 'exfil-fork-summary').textContent).not.toContain('run-run-');
 
@@ -503,6 +521,16 @@ describe('Forkline App integration', () => {
           /Restored workspace to checkpoint v13/i
         );
       });
+
+      // Rewind prepends a collapsed Fork stream item ("Rewound to v13")
+      const streamToggle = byTestId(view.container, 'stream-toggle');
+      expect(streamToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(streamToggle.textContent).toContain('1 event');
+      clickElement(streamToggle);
+      expect(streamToggle.getAttribute('aria-expanded')).toBe('true');
+      expect(
+        byTestId(view.container, 'stream-log').querySelector('.stream-step-title')?.textContent
+      ).toBe('Rewound to v13');
 
       clickElement(byTestId(view.container, 'commit-primary-btn'));
       await waitForAssert(() => {
@@ -730,6 +758,50 @@ describe('Forkline App integration', () => {
         writable: true,
         value: originalMatchMedia,
       });
+      view.unmount();
+    }
+  });
+
+  it('renders live Sprites 2 telemetry (2/3 Sprites and 4/4 Verified) when runtime.environment is live', async () => {
+    const fixture = makeBootstrapFixture();
+    fixture.runtime.environment = 'sprites_2';
+    fixture.runtime.badge_label = 'Sprites 2 Live · Zero-Secret Gateway';
+    fixture.latest_run!.preflight.mode = 'sprites_2';
+    fixture.latest_run!.runtime_mode = 'sprites_2';
+    fixture.security_proof!.runtime_mode = 'sprites_2';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/bootstrap')) {
+        return new Response(JSON.stringify(fixture), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const view = mountElement(<App />);
+    try {
+      await waitForAssert(() => {
+        expect(byTestId(view.container, 'runtime-badge').textContent).toBe('Sprites 2 Live');
+      });
+
+      expect(byTestId(view.container, 'proof-pill-sprites').textContent).toContain('2/3 Sprites');
+      expect(byTestId(view.container, 'mobile-trust-line').textContent).toContain(
+        '0 VM secrets · Live'
+      );
+
+      clickElement(byTestId(view.container, 'mode-pill-exfil_probe'));
+      expect(byTestId(view.container, 'exfil-proof-title').textContent).toBe(
+        'Live security proof'
+      );
+      expect(byTestId(view.container, 'exfil-4of4-seal').textContent).toContain('4/4 Verified');
+      expect(byTestId(view.container, 'exfil-4of4-seal').className).toContain('chip--success');
+      expect(
+        byTestId(view.container, 'exfil-egress-row').querySelector('.chip')?.className
+      ).toContain('chip--blocked');
+      expect(
+        byTestId(view.container, 'exfil-box-row').querySelector('.chip')?.className
+      ).toContain('chip--success');
+    } finally {
       view.unmount();
     }
   });

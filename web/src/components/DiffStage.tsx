@@ -193,6 +193,9 @@ export const DiffStage: FC<DiffStageProps> = ({
 
         {!isSingle ? (
           <div className="branch-selector" role="group" aria-label="Target commit branch">
+            <span className="branch-selector-label" data-testid="branch-selector-label">
+              Commit target
+            </span>
             <button
               type="button"
               className="branch-choice-btn"
@@ -585,10 +588,10 @@ export const DiffStage: FC<DiffStageProps> = ({
 
         <span
           className="commit-dest-hint"
-          title="/Outputs · Dossier, CSV, Redacted PDF"
+          title="/Forkline-Judge-Sandbox/Outputs · 3 artifacts (Audit Dossier, Ledger CSV, Redacted PDF)"
           data-testid="commit-dest-hint"
         >
-          <span className="mono-path">/Outputs</span> · Dossier, CSV, Redacted PDF
+          <span className="mono-path">/Forkline-Judge-Sandbox/Outputs</span> · 3 artifacts
         </span>
 
         <div className={isSingle ? 'paired-cta-group--single' : 'paired-cta-group'}>
@@ -597,7 +600,7 @@ export const DiffStage: FC<DiffStageProps> = ({
               type="button"
               className="btn btn-secondary"
               disabled={!activeRunId || committing}
-              title="/Outputs · Dossier, CSV, Redacted PDF"
+              title="/Forkline-Judge-Sandbox/Outputs · 3 artifacts (Audit Dossier, Ledger CSV, Redacted PDF)"
               onClick={() => onCommitBranch(effectiveBranch === 'a' ? 'b' : 'a')}
               data-testid="commit-alt-btn"
             >
@@ -609,7 +612,7 @@ export const DiffStage: FC<DiffStageProps> = ({
             type="button"
             className={`btn ${commitIsPrimary ? 'btn-primary' : 'btn-secondary'}`}
             disabled={!activeRunId || committing}
-            title="/Outputs · Dossier, CSV, Redacted PDF"
+            title="/Forkline-Judge-Sandbox/Outputs · 3 artifacts (Audit Dossier, Ledger CSV, Redacted PDF)"
             onClick={() => onCommitBranch(effectiveBranch)}
             data-testid="commit-primary-btn"
           >

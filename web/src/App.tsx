@@ -499,6 +499,18 @@ export function App() {
           if (restoredRun.policy_a) setPolicyA(sanitizePolicy(restoredRun.policy_a));
           if (restoredRun.policy_b) setPolicyB(sanitizePolicy(restoredRun.policy_b));
         }
+        runStream.prependStep({
+          id: `rewind-${res.rewinding_to}-${Date.now()}`,
+          type: 'checkpoint_rewound',
+          label: `Rewound to ${res.rewinding_to}`,
+          detail: `Restored POSIX disk & SQLite WAL from ${res.previous_checkpoint}`,
+          timestamp: new Date().toISOString(),
+          status: 'ok',
+          payload: {
+            checkpoint_id: res.rewinding_to,
+            previous_checkpoint: res.previous_checkpoint,
+          },
+        });
         setBanner({
           tone: 'success',
           message: `Restored workspace to checkpoint ${res.rewinding_to} (previous ${res.previous_checkpoint}).`,
@@ -510,7 +522,7 @@ export function App() {
         setRewindingCheckpointId(null);
       }
     },
-    []
+    [runStream]
   );
 
   // Strict Single Primary CTA Invariant:

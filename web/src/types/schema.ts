@@ -377,6 +377,7 @@ export interface RewindResponse {
 
 export type StreamEventType =
   | 'checkpoint_created'
+  | 'checkpoint_rewound'
   | 'box_pulled'
   | 'fork_spawned'
   | 'chamber_preflight'

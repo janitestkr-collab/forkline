@@ -18,6 +18,7 @@ export interface RunStreamState {
   startStream: (streamUrl: string) => void;
   stopStream: () => void;
   resetSteps: () => void;
+  prependStep: (entry: StreamStepEntry) => void;
 }
 
 const KNOWN_EVENTS = new Set<StreamEventType>([
@@ -42,6 +43,12 @@ function summarizeStreamEvent(
       return {
         label: 'Checkpoint created',
         detail: `${String(payload.checkpoint_id ?? 'v--')} (${String(payload.elapsed_ms ?? 0)} ms)`,
+        status: 'ok',
+      };
+    case 'checkpoint_rewound':
+      return {
+        label: `Rewound to ${String(payload.checkpoint_id ?? 'v--')}`,
+        detail: `Restored workspace from ${String(payload.previous_checkpoint ?? 'prior')}`,
         status: 'ok',
       };
     case 'box_pulled': {
@@ -180,6 +187,10 @@ export function useRunStream(callbacks: RunStreamCallbacks = {}): RunStreamState
     seenKeysRef.current.clear();
     setSteps([]);
     setErrorMessage(null);
+  }, []);
+
+  const prependStep = useCallback((entry: StreamStepEntry) => {
+    setSteps((prev) => [entry, ...prev]);
   }, []);
 
   const startStream = useCallback(
@@ -340,5 +351,6 @@ export function useRunStream(callbacks: RunStreamCallbacks = {}): RunStreamState
     startStream,
     stopStream,
     resetSteps,
+    prependStep,
   };
 }
