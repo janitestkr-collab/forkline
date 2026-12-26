@@ -9,14 +9,16 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from typing import Any
 
 from forkline_core.config import Settings
 from forkline_core.gateway_client import GatewayClient
 
 _READ_ONLY_ALLOWLIST_RE = re.compile(
-    r"^repos/[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+/(pulls|issues|commits)(?:/.*|\?.*)?$"
+    r"^repos/[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,100}/(pulls|issues|commits)(?:/[A-Za-z0-9_.-]+)*(?:\?[A-Za-z0-9_=&.%+-]*)?$"
 )
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
 
 
 class GitHubReadOnlyViolation(PermissionError):
@@ -37,6 +39,26 @@ class GitHubConnector:
             raise GitHubReadOnlyViolation(
                 f"GitHub connector is strictly read-only; method {clean_method} blocked (403)."
             )
+        if (
+            "#" in clean_path
+            or "\\" in clean_path
+            or "\x00" in clean_path
+            or _ENCODED_TRAVERSAL_RE.search(clean_path)
+        ):
+            raise GitHubReadOnlyViolation(
+                f"GitHub path '/{clean_path}' contains forbidden traversal or control characters."
+            )
+        path_part, _, _query = clean_path.partition("?")
+        decoded_path = urllib.parse.unquote(path_part)
+        for variant in (path_part, decoded_path):
+            if ".." in variant or "//" in variant or "\\" in variant:
+                raise GitHubReadOnlyViolation(
+                    f"GitHub path '/{clean_path}' contains forbidden path traversal segments."
+                )
+            if any(seg in ("", ".", "..") for seg in variant.split("/")):
+                raise GitHubReadOnlyViolation(
+                    f"GitHub path '/{clean_path}' contains forbidden dot or empty path segments."
+                )
         if not _READ_ONLY_ALLOWLIST_RE.match(clean_path):
             raise GitHubReadOnlyViolation(
                 f"GitHub path '/{clean_path}' is outside read-only allowlist (/pulls, /issues, /commits)."

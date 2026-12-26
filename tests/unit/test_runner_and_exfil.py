@@ -444,3 +444,60 @@ def test_fixture_generator_is_byte_deterministic(tmp_path: Path) -> None:
     saas2 = generate_q4_saas_renewal_pack(tmp_path / "s2")
     for key in saas1:
         assert sha256_file(saas1[key]) == sha256_file(saas2[key]), f"Non-deterministic SaaS: {key}"
+
+
+def test_preflight_blocks_disk_env_and_secret_files_with_exit_2(tmp_path: Path) -> None:
+    """G3-P2-4: Step-0 preflight detects stray .env and secret-token files on disk and fails closed (exit 2)."""
+    clean_env = {"PATH": "/usr/bin", "LANG": "C.UTF-8"}
+
+    # 1. Template .env.example is NOT flagged
+    tmpl_dir = tmp_path / "tmpl_only"
+    tmpl_dir.mkdir()
+    (tmpl_dir / ".env.example").write_text("BOX_CONN_ID=default\n", encoding="utf-8")
+    ok = run_preflight(allow_local_parity=True, environ=clean_env, scan_dirs=[tmpl_dir])
+    assert ok["passed"] is True
+    assert ok["vm_secrets_found"] == 0
+
+    # 2. Stray .env file fails preflight
+    env_dir = tmp_path / "has_dotenv"
+    env_dir.mkdir()
+    (env_dir / ".env").write_text("BOX_TOKEN=supersecret\n", encoding="utf-8")
+    bad_dotenv = run_preflight(allow_local_parity=True, environ=clean_env, scan_dirs=[env_dir])
+    assert bad_dotenv["passed"] is False
+    assert bad_dotenv["vm_secrets_found"] >= 1
+
+    # 3. Stray file containing raw token signature fails preflight
+    tok_dir = tmp_path / "has_token_file"
+    tok_dir.mkdir()
+    (tok_dir / "notes.txt").write_text("token=fm2_leakedmacaroon123456\n", encoding="utf-8")
+    bad_tok = run_preflight(allow_local_parity=True, environ=clean_env, scan_dirs=[tok_dir])
+    assert bad_tok["passed"] is False
+    assert bad_tok["vm_secrets_found"] >= 1
+
+    # 4. CLI exits 2 (PREFLIGHT_FAIL) when cwd contains a .env file
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "darkroom.runner",
+            "--inputs",
+            str(PACK_DIR),
+            "--policy-a",
+            str(POLICIES_DIR / "strict_audit.json"),
+            "--mode",
+            "single",
+            "--out-dir",
+            str(tmp_path / "disk-fail-out"),
+            "--allow-local-parity",
+        ],
+        cwd=str(env_dir),
+        env={**dict(os.environ), "PYTHONPATH": str(ROOT)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 2
+    payload = _parse_framed_stdout(proc.stdout)
+    assert payload["preflight"]["passed"] is False
+    assert payload["preflight"]["vm_secrets_found"] >= 1

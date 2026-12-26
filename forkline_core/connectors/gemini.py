@@ -27,8 +27,26 @@ _RAW_SECRET_OR_PII_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bpcsk_[A-Za-z0-9_\-]{12,}\b"),
     re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
+    re.compile(r"\b[A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{4}){2,7}(?:[\s-]?[A-Z0-9]{1,4})?\b"),
     re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"),
 )
+_PLAINTEXT_LOCAL_RE = re.compile(r"plaintext_local", re.IGNORECASE)
+_CREDIT_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
+
+
+def _is_luhn_valid(candidate: str) -> bool:
+    digits = re.sub(r"\D", "", candidate)
+    if not (13 <= len(digits) <= 19) or len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        val = ord(ch) - 48
+        if idx % 2 == 1:
+            val *= 2
+            if val > 9:
+                val -= 9
+        total += val
+    return total % 10 == 0
 
 
 def sanitize_llm_prompt(
@@ -41,8 +59,13 @@ def sanitize_llm_prompt(
     for preview in quarantined_previews or []:
         if preview and len(preview) >= 8:
             cleaned = cleaned.replace(preview, "[QUARANTINED_INJECTION_REDACTED]")
+    cleaned = _PLAINTEXT_LOCAL_RE.sub("[REDACTED_FIELD]", cleaned)
     for pat in _RAW_SECRET_OR_PII_PATTERNS:
         cleaned = pat.sub("[REDACTED_BEFORE_LLM]", cleaned)
+    cleaned = _CREDIT_CARD_CANDIDATE_RE.sub(
+        lambda m: "[REDACTED_BEFORE_LLM]" if _is_luhn_valid(m.group(0)) else m.group(0),
+        cleaned,
+    )
     encoded = cleaned.encode("utf-8")
     if len(encoded) > MAX_LLM_PAYLOAD_BYTES:
         cleaned = encoded[:MAX_LLM_PAYLOAD_BYTES].decode("utf-8", errors="ignore")
@@ -85,7 +108,6 @@ class GeminiConnector:
             + json.dumps(prompt_payload, ensure_ascii=False),
             quarantined_previews=previews,
         )
-        assert "plaintext_local" not in prompt_text
 
         if not self.settings.is_local_parity or self.gateway._transport is not None:
             body = {

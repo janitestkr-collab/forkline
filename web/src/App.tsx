@@ -454,7 +454,6 @@ export function App() {
       try {
         const receipt = await commitRun(runId, {
           branch,
-          target_folder_id: selectedFolderId || undefined,
         });
         setCommitReceipt(receipt);
         setBanner({
@@ -468,7 +467,7 @@ export function App() {
         setCommitting(false);
       }
     },
-    [activeRun, selectedFolderId]
+    [activeRun]
   );
 
   const handleConfirmRewind = useCallback(

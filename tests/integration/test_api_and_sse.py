@@ -522,3 +522,50 @@ async def test_second_box_pack_and_deepgram_stage_transcript(
         m["name"].endswith(".transcript.md") for m in dg_run["input_manifest"]
     )
     assert "Deepgram STT Transcript" in dg_run["branch_a"]["scrubbed_excerpt"]
+
+
+@pytest.mark.asyncio
+async def test_policy_custom_regex_rejects_redos_nested_quantifiers(
+    client: httpx.AsyncClient,
+) -> None:
+    """G3-P2-6 / SEC-P2-3: PolicyConfig.custom_regex rejects nested-quantifier ReDoS and invalid patterns."""
+    from pydantic import ValidationError
+    from forkline_core.models import PolicyConfig
+
+    # Legitimate patterns succeed
+    for safe_pat in (
+        "",
+        "ACME-[0-9]{6}",
+        r"INV-\d{4}-[A-Z0-9]{2,8}",
+        r"(?:SKU|PO)-\d{4,10}",
+        r"[\+\*]+",
+    ):
+        cfg = PolicyConfig(custom_regex=safe_pat)
+        assert cfg.custom_regex == safe_pat
+
+    # Nested-quantifier ReDoS, overlapping alternation repeat, backreferences, and invalid syntax rejected
+    for bad_pat in (
+        "(a+)+$",
+        "([a-z]+)*",
+        "(a*)+",
+        "(?:[0-9]+){2,}",
+        "(a|aa)+",
+        r"(a)\1+",
+        "[unclosed",
+    ):
+        with pytest.raises(ValidationError):
+            PolicyConfig(custom_regex=bad_pat)
+
+    # HTTP POST /api/runs rejects ReDoS custom_regex with 422 before acquiring lease
+    resp = await client.post(
+        "/api/runs",
+        json={
+            "mode": "single",
+            "box_folder_id": "folder-q4-vendor",
+            "policy_a": {
+                "name": "ReDoS Probe",
+                "custom_regex": "(a+)+$",
+            },
+        },
+    )
+    assert resp.status_code == 422
