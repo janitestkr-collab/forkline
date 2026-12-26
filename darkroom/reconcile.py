@@ -457,6 +457,8 @@ def execute_branch(
     # Pass 2: parse CSV ledgers with contract tax rate / rate card context & scrub PII
     contract_tax_rate = clauses["tax_rate"].value if "tax_rate" in clauses else 0.0
     rate_card: dict[str, float] = clauses.get("rate_card", {})
+    csv_formula_hits: list[tuple[str, str, str, int, str, str, str]] = []
+    _num_re = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 
     for csv_path in csv_files:
         fsha = sha256_file(csv_path)
@@ -492,6 +494,15 @@ def execute_branch(
                         str(col_val or ""), file_name=csv_path.name, locator=loc
                     )
                     scrubbed_row[col_name] = s_val
+                    stripped_cell = s_val.lstrip()
+                    if (
+                        stripped_cell
+                        and stripped_cell[0] in ("=", "+", "-", "@")
+                        and not _num_re.match(stripped_cell)
+                    ):
+                        csv_formula_hits.append(
+                            (csv_path.name, fsha, box_id, row_num, col_name.strip(), stripped_cell[:160], loc)
+                        )
 
                 inv_id = (scrubbed_row.get(c_inv_id, "") if c_inv_id else "").strip() or f"ROW-{row_num}"
                 inv_date = (scrubbed_row.get(c_inv_date, "") if c_inv_date else "").strip()
@@ -982,6 +993,29 @@ def execute_branch(
                 ),
                 computed_value=float(inj["bytes_stripped"]),
                 input_sha256=pdf_sha,
+            )
+        )
+
+    # 3h. CSV spreadsheet formula-injection detections (CWE-1236)
+    for idx_hit, (c_fname, c_sha, c_box_id, c_row, c_col, c_expr, _c_loc) in enumerate(
+        csv_formula_hits, start=1
+    ):
+        findings.append(
+            _make_finding(
+                finding_id=f"csv-formula-{c_row}-{_safe_id(c_col)}-{idx_hit}",
+                category="csv_formula_injection",
+                label=f"Neutralized spreadsheet formula in {c_fname} ({c_col}, row {c_row})",
+                status="blocked",
+                value=float(len(c_expr)),
+                exposure_usd=0.0,
+                severity="high",
+                rule_applied="csv_formula_neutralization (CWE-1236)",
+                box_file_id=c_box_id,
+                file_name=c_fname,
+                locator=f"row {c_row} ({c_col})",
+                formula=c_expr,
+                computed_value=float(len(c_expr)),
+                input_sha256=c_sha,
             )
         )
 
