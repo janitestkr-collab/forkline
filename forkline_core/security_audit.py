@@ -67,40 +67,84 @@ class SecurityAuditor:
         return matches
 
     def scan_fs_secrets(self) -> int:
-        """Scan runtime data directory for stray `.env` or secret token files (excluding SQLite DB)."""
-        data_dir: Path = self.settings.data_dir
-        if not data_dir.exists():
-            return 0
+        """Scan runtime data directory and sprite home for stray `.env` or secret token files."""
+        scan_roots: list[Path] = [self.settings.data_dir]
+        sprite_home = Path("/home/sprite")
+        if sprite_home.exists() and sprite_home.is_dir():
+            scan_roots.append(sprite_home)
+
         matches = 0
-        for candidate in data_dir.glob("*"):
-            if not candidate.is_file():
+        seen: set[Path] = set()
+        for root in scan_roots:
+            if not root.exists():
                 continue
-            if candidate.suffix in (".db", ".db-wal", ".db-shm", ".pdf", ".wav", ".m4a"):
-                continue
-            if candidate.name == ".env" or candidate.name.startswith(".env."):
-                matches += 1
-                continue
-            if candidate.stat().st_size <= 256 * 1024:
-                try:
-                    text = candidate.read_text(encoding="utf-8", errors="ignore")
-                except OSError:
+            for candidate in root.glob("*"):
+                if candidate in seen or not candidate.is_file():
                     continue
-                if any(pat.search(text) for pat in _SECRET_VALUE_PATTERNS):
+                seen.add(candidate)
+                if candidate.suffix in (".db", ".db-wal", ".db-shm", ".pdf", ".wav", ".m4a"):
+                    continue
+                if candidate.name == ".env" or candidate.name.startswith(".env."):
                     matches += 1
+                    continue
+                if root == self.settings.data_dir and candidate.stat().st_size <= 256 * 1024:
+                    try:
+                        text = candidate.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    if any(pat.search(text) for pat in _SECRET_VALUE_PATTERNS):
+                        matches += 1
         return matches
+
+    async def _resolve_host_egress_policy(self) -> tuple[dict[str, str], str]:
+        """Query live `/policy/network` on Sprites 2 when not parity; return honest policy + source."""
+        if self.settings.is_local_parity:
+            return {"domain": "*", "action": "deny"}, "local_parity_policy"
+
+        for target_sprite in (self.settings.darkroom_template, self.settings.sprite_name):
+            try:
+                resp = await self.gateway.sprites_control_request(
+                    "GET",
+                    f"v1/sprites/{target_sprite}/policy/network",
+                    timeout_s=10.0,
+                )
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    rules = payload.get("rules") if isinstance(payload, dict) else payload
+                    if isinstance(rules, list) and rules:
+                        for rule in rules:
+                            if (
+                                isinstance(rule, dict)
+                                and str(rule.get("domain", "")) == "*"
+                                and str(rule.get("action", "")).lower() == "deny"
+                            ):
+                                return {"domain": "*", "action": "deny"}, "live_sprites2_api"
+                        first = rules[0]
+                        if isinstance(first, dict):
+                            return (
+                                {
+                                    "domain": str(first.get("domain", "*")),
+                                    "action": str(first.get("action", "unknown")),
+                                },
+                                "live_sprites2_api",
+                            )
+            except Exception:
+                continue
+        return {"domain": "*", "action": "unverified"}, "live_sprites2_unverified"
 
     async def build_proof(self, *, run_id: str | None = None) -> dict[str, Any]:
         """Build full `SecurityProof` payload per contracts/schema.md."""
         run = self.db.get_run(run_id) if run_id else self.db.get_latest_run()
         connectors = await self.gateway.discover_connectors()
         delete_guard = await self.box.prove_delete_blocked()
+        host_egress_policy, policy_source = await self._resolve_host_egress_policy()
 
         egress_events: list[dict[str, Any]] = []
         hidden_quarantine: list[dict[str, Any]] = []
         chamber_connectors: list[dict[str, Any]] = []
 
         if run:
-            exfil = run.get("exfil_proof") or {}
+            exfil = run.get("exfil_probe") or run.get("exfil_proof") or {}
             if isinstance(exfil.get("egress_audit_events"), list):
                 egress_events = list(exfil["egress_audit_events"])
             elif isinstance(exfil.get("egress_audit_event"), dict):
@@ -117,7 +161,8 @@ class SecurityAuditor:
                 "fs_secrets_found": self.scan_fs_secrets(),
                 "core_connectors": connectors,
                 "chamber_preflight_connectors": chamber_connectors,
-                "host_egress_policy": {"domain": "*", "action": "deny"},
+                "host_egress_policy": host_egress_policy,
+                "host_egress_policy_source": policy_source,
                 "egress_audit_events": egress_events,
                 "box_delete_guard": delete_guard,
                 "hidden_pdf_quarantine": hidden_quarantine,

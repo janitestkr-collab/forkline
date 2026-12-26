@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import shutil
 import subprocess
 import time
@@ -18,6 +20,7 @@ from typing import Any
 from forkline_core.config import Settings
 from forkline_core.db import ForklineDB
 from forkline_core.gateway_client import GatewayClient
+from forkline_core.orchestrator import build_broker_signed_headers
 
 
 class CheckpointConflictError(RuntimeError):
@@ -41,28 +44,33 @@ class CheckpointManager:
         self.db = db
         self.gateway = gateway
 
-    def ensure_seed_checkpoints(self, baseline_run_id: str | None = None) -> None:
-        """Seed realistic baseline checkpoint spine (v12 -> v13 -> v14) if empty."""
+    def ensure_seed_checkpoints(
+        self,
+        baseline_run_id: str | None = None,
+        prev_run_id: str | None = None,
+    ) -> None:
+        """Seed realistic baseline checkpoint spine (v12 -> v13 -> v14) with distinct v13/v14 states."""
         if self.db.list_checkpoints():
             return
+        prior_id = prev_run_id or baseline_run_id
         self.db.create_checkpoint(
             checkpoint_id="v12",
             seq=12,
             comment="Baseline workspace initialized (/Forkline-Judge-Sandbox)",
-            run_id=None,
+            run_id=prior_id,
             fork_name="forkline-run-seed12",
             duration_ms=790,
-            snapshot={"restored_run_id": baseline_run_id},
+            snapshot={"restored_run_id": prior_id},
             set_active=False,
         )
         self.db.create_checkpoint(
             checkpoint_id="v13",
             seq=13,
-            comment="Pre-run snapshot: Q4-Vendor-Pack policy calibration",
-            run_id=baseline_run_id,
-            fork_name="forkline-run-seed13",
+            comment="Pre-run snapshot · Zero-Trust vs Fast-Track calibration",
+            run_id=prior_id,
+            fork_name="forkline-run-basev13",
             duration_ms=815,
-            snapshot={"restored_run_id": baseline_run_id},
+            snapshot={"restored_run_id": prior_id},
             set_active=False,
         )
         self.db.create_checkpoint(
@@ -70,10 +78,34 @@ class CheckpointManager:
             seq=14,
             comment="Verified A/B reconciliation baseline (0 VM secrets · DENY *)",
             run_id=baseline_run_id,
-            fork_name="forkline-run-seed14",
+            fork_name="forkline-run-baseq4",
             duration_ms=840,
             snapshot={"restored_run_id": baseline_run_id},
             set_active=True,
+        )
+
+    async def _broker_checkpoint_request(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        timeout_s: float = 20.0,
+    ) -> Any:
+        body_bytes = json.dumps(
+            payload, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        headers = build_broker_signed_headers(
+            os.environ.get("BROKER_HMAC_SECRET", ""), body_bytes
+        )
+        headers["Content-Type"] = "application/json"
+        return await self.gateway.sprites_control_request(
+            "POST",
+            path,
+            connection_id=self.settings.broker_conn_id,
+            base_url_override=self.settings.broker_base_url or None,
+            headers=headers,
+            content=body_bytes,
+            timeout_s=timeout_s,
         )
 
     async def create_checkpoint(
@@ -104,6 +136,16 @@ class CheckpointManager:
                         if token.startswith("v") and token[1:].isdigit():
                             remote_id = token
                             break
+            elif self.settings.orchestrator_mode == "fly_broker":
+                resp = await self._broker_checkpoint_request(
+                    "checkpoint-create",
+                    {"sprite_name": self.settings.sprite_name, "comment": comment},
+                    timeout_s=15.0,
+                )
+                if resp.status_code in (200, 201):
+                    data = resp.json()
+                    if isinstance(data, dict) and data.get("id"):
+                        remote_id = str(data["id"])
             else:
                 resp = await self.gateway.sprites_control_request(
                     "POST",
@@ -163,11 +205,21 @@ class CheckpointManager:
             previous_id = previous["id"] if previous else checkpoint_id
 
             if not self.settings.is_local_parity:
-                resp = await self.gateway.sprites_control_request(
-                    "POST",
-                    f"v1/sprites/{self.settings.sprite_name}/checkpoints/{checkpoint_id}/restore",
-                    timeout_s=20.0,
-                )
+                if self.settings.orchestrator_mode == "fly_broker":
+                    resp = await self._broker_checkpoint_request(
+                        "checkpoint-restore",
+                        {
+                            "sprite_name": self.settings.sprite_name,
+                            "checkpoint_id": checkpoint_id,
+                        },
+                        timeout_s=20.0,
+                    )
+                else:
+                    resp = await self.gateway.sprites_control_request(
+                        "POST",
+                        f"v1/sprites/{self.settings.sprite_name}/checkpoints/{checkpoint_id}/restore",
+                        timeout_s=20.0,
+                    )
                 if resp.status_code not in (200, 202):
                     raise RuntimeError(
                         f"Sprites 2 checkpoint restore failed ({resp.status_code}): {resp.text[:250]}"
@@ -175,7 +227,11 @@ class CheckpointManager:
 
             self.db.set_active_checkpoint(checkpoint_id)
             snapshot = target.get("snapshot") or {}
-            restored_run_id = target.get("run_id") or snapshot.get("restored_run_id")
+            restored_run_id = (
+                snapshot.get("prev_run_id")
+                or snapshot.get("restored_run_id")
+                or target.get("run_id")
+            )
             if restored_run_id is None:
                 latest = self.db.get_latest_run()
                 restored_run_id = latest["id"] if latest else None

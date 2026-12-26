@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
+import tarfile
 import time
 from pathlib import Path
 
@@ -10,24 +13,41 @@ import httpx
 import pytest
 
 from broker.app import create_broker_app, sign_broker_request
+from forkline_core.checkpoints import CheckpointManager
 from forkline_core.config import SPRITES_API_VERSION, Settings
 from forkline_core.connectors.box import BoxConnector
 from forkline_core.connectors.deepgram import DeepgramConnector
 from forkline_core.connectors.github import GitHubConnector, GitHubReadOnlyViolation
 from forkline_core.connectors.pinecone import PINECONE_API_VERSION, PineconeConnector
+from forkline_core.db import ForklineDB
 from forkline_core.gateway_client import GatewayClient, Sprites1RemovedEndpointError
 from forkline_core.orchestrator import (
+    ARTIFACTS_B64_END,
+    ARTIFACTS_B64_START,
     RESULT_END,
     RESULT_START,
     CustomApiOrchestrator,
     FlyBrokerOrchestrator,
     LocalParityOrchestrator,
     StaticRestoreOrchestrator,
+    extract_framed_artifacts_b64,
 )
 from tests.integration.conftest import asgi_client
 
 
-def _sample_runner_stdout() -> str:
+def _build_framed_artifacts_block(files: dict[str, bytes]) -> str:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel_name, data in files.items():
+            info = tarfile.TarInfo(name=rel_name)
+            info.size = len(data)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(data))
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"{ARTIFACTS_B64_START}\n{encoded}\n{ARTIFACTS_B64_END}\n"
+
+
+def _sample_runner_stdout(*, with_artifacts: bool = False) -> str:
     payload = {
         "preflight": {
             "passed": True,
@@ -78,7 +98,16 @@ def _sample_runner_stdout() -> str:
             "ledger_b_csv": None,
         },
     }
-    return f"chamber logs\n{RESULT_START}\n{json.dumps(payload)}\n{RESULT_END}\n"
+    base = f"chamber logs\n{RESULT_START}\n{json.dumps(payload)}\n{RESULT_END}\n"
+    if with_artifacts:
+        base += _build_framed_artifacts_block(
+            {
+                "artifacts/Forkline-Dossier-A.md": b"# Pulled Dossier A\n",
+                "artifacts/Reconciliation-Ledger-A.csv": b"finding_id,status\nf1,blocked\n",
+                "redacted/Redacted-Q4-MSA-Contract.pdf": b"%PDF-1.4\n%REDACTED\n%%EOF\n",
+            }
+        )
+    return base
 
 
 @pytest.mark.asyncio
@@ -190,21 +219,33 @@ async def test_custom_api_orchestrator_sprites2_headers_audit_and_finally_delete
     tmp_path: Path,
 ) -> None:
     log: list[tuple[str, str, str]] = []
+    exec_cmds: list[str] = []
     audit_calls = 0
 
     def handler(req: httpx.Request) -> httpx.Response:
         nonlocal audit_calls
         assert req.headers.get("sprites-api-version") == SPRITES_API_VERSION
-        log.append((req.method, str(req.url), req.headers.get("sprites-api-version", "")))
         url = str(req.url)
+        if url.endswith("/v1/gateway/list"):
+            return httpx.Response(
+                200,
+                json={"connections": [{"provider": "custom_api", "id": "sprites-control"}]},
+            )
+        log.append((req.method, url, req.headers.get("sprites-api-version", "")))
         if url.endswith("/fork"):
             return httpx.Response(201, json={"name": "forkline-run-test1234"})
         if "/fs/write" in url:
             return httpx.Response(200, json={"written": True})
         if url.endswith("/exec"):
+            body = json.loads(req.content.decode("utf-8"))
+            exec_cmds.append(" ".join(body.get("cmd", [])))
             return httpx.Response(
                 200,
-                json={"exit_code": 0, "stdout": _sample_runner_stdout(), "stderr": ""},
+                json={
+                    "exit_code": 0,
+                    "stdout": _sample_runner_stdout(with_artifacts=True),
+                    "stderr": "",
+                },
             )
         if url.endswith("/policy/network/audit"):
             audit_calls += 1
@@ -233,18 +274,27 @@ async def test_custom_api_orchestrator_sprites2_headers_audit_and_finally_delete
     inputs_dir = tmp_path / "in"
     inputs_dir.mkdir()
     (inputs_dir / "doc.md").write_text("hello", encoding="utf-8")
+    out_dir = tmp_path / "out"
 
     res = await orch.execute_chamber(
-        run_id="test1234abcd",
+        run_id="run-test1234abcd",
         inputs_dir=inputs_dir,
         policy_a={"name": "Strict"},
         policy_b=None,
         mode="single",
-        out_dir=tmp_path / "out",
+        out_dir=out_dir,
     )
     assert res.deleted is True
+    assert res.fork_name == "forkline-run-test1234"
     assert len(res.egress_audit_events) == 1
     assert audit_calls == 2
+    # Verify venv python3, PYTHONPATH, cd /home/sprite/app, and --emit-artifacts-b64
+    assert len(exec_cmds) == 1
+    assert "cd /home/sprite/app && PYTHONPATH=/home/sprite/app /home/sprite/venv/bin/python3 -m darkroom.runner" in exec_cmds[0]
+    assert "--emit-artifacts-b64" in exec_cmds[0]
+    # Verify artifacts were unpacked into out_dir BEFORE fork deletion
+    assert (out_dir / "artifacts" / "Forkline-Dossier-A.md").read_bytes() == b"# Pulled Dossier A\n"
+    assert (out_dir / "redacted" / "Redacted-Q4-MSA-Contract.pdf").read_bytes().startswith(b"%PDF-1.4")
     # Verify DELETE happened AFTER audit poll
     methods = [m for m, _, _ in log]
     assert methods == ["POST", "PUT", "POST", "GET", "GET", "DELETE"]
@@ -457,3 +507,385 @@ async def test_broker_hmac_prefix_guard_and_sprites2_version_header() -> None:
         # Replayed nonce rejected 401
         r_replay = await tc.delete("/fork/forkline-run-abc", headers=signed_headers("nonce-2"))
         assert r_replay.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_extract_framed_artifacts_b64_rejects_traversal_and_symlinks(
+    tmp_path: Path,
+) -> None:
+    def make_tar_stdout(builder) -> str:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            builder(tf)
+        enc = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"{ARTIFACTS_B64_START}\n{enc}\n{ARTIFACTS_B64_END}\n"
+
+    # 1. Path traversal `../escape.txt` rejected
+    def add_traversal(tf: tarfile.TarFile) -> None:
+        info = tarfile.TarInfo(name="../escape.txt")
+        data = b"pwned"
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+
+    with pytest.raises(ValueError, match="traversal|Unsafe"):
+        extract_framed_artifacts_b64(make_tar_stdout(add_traversal), tmp_path / "out1")
+    assert not (tmp_path / "escape.txt").exists()
+
+    # 2. Absolute path `/etc/passwd` rejected
+    def add_abs(tf: tarfile.TarFile) -> None:
+        info = tarfile.TarInfo(name="/etc/passwd")
+        data = b"root:x"
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+
+    with pytest.raises(ValueError, match="Absolute"):
+        extract_framed_artifacts_b64(make_tar_stdout(add_abs), tmp_path / "out2")
+
+    # 3. Symlink member rejected
+    def add_symlink(tf: tarfile.TarFile) -> None:
+        info = tarfile.TarInfo(name="artifacts/link.md")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        tf.addfile(info)
+
+    with pytest.raises(ValueError, match="Symlink"):
+        extract_framed_artifacts_b64(make_tar_stdout(add_symlink), tmp_path / "out3")
+
+
+@pytest.mark.asyncio
+async def test_static_restore_tar_stdin_fallback_and_artifact_unpack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import forkline_core.orchestrator as orch_mod
+
+    monkeypatch.setattr(orch_mod, "FS_WRITE_MAX_BYTES", 16)  # Force >16 MiB stdin fallback path
+    exec_payloads: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/v1/gateway/list"):
+            return httpx.Response(200, json={"connections": []})
+        if url.endswith("/exec"):
+            body = json.loads(req.content.decode("utf-8"))
+            exec_payloads.append(body)
+            if "base64 -d" in " ".join(body.get("cmd", [])):
+                return httpx.Response(200, json={"exit_code": 0, "stdout": "", "stderr": ""})
+            return httpx.Response(
+                200,
+                json={
+                    "exit_code": 0,
+                    "stdout": _sample_runner_stdout(with_artifacts=True),
+                    "stderr": "",
+                },
+            )
+        if url.endswith("/policy/network/audit"):
+            return httpx.Response(200, json={"events": [{"domain": "exfil.invalid", "action": "deny"}]})
+        if url.endswith("/restore") or url.endswith("/stop"):
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    cfg = Settings(orchestrator_mode="static_restore", data_dir=tmp_path / "st")
+    gw = GatewayClient(cfg, transport=httpx.MockTransport(handler))
+    orch = StaticRestoreOrchestrator(cfg, gw, audit_poll_delays=(0.01,))
+
+    inputs_dir = tmp_path / "in"
+    inputs_dir.mkdir()
+    (inputs_dir / "large.md").write_text("x" * 200, encoding="utf-8")
+    out_dir = tmp_path / "out_st"
+
+    assert await orch.active_sprites_count() == 1
+    res = await orch.execute_chamber(
+        run_id="run-stat9999",
+        inputs_dir=inputs_dir,
+        policy_a={"name": "Strict"},
+        policy_b=None,
+        mode="single",
+        out_dir=out_dir,
+    )
+    assert res.restored_clean is True
+    assert await orch.active_sprites_count() == 1
+    assert len(exec_payloads) == 2  # 1 tar-stdin push + 1 darkroom.runner exec
+    assert "stdin" in exec_payloads[0]
+    assert "--emit-artifacts-b64" in " ".join(exec_payloads[1]["cmd"])
+    assert (out_dir / "artifacts" / "Forkline-Dossier-A.md").is_file()
+
+
+@pytest.mark.asyncio
+async def test_live_box_subfolder_walk_409_version_update_and_connector_discovery(
+    tmp_path: Path,
+) -> None:
+    box_calls: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/v1/gateway/list"):
+            return httpx.Response(
+                200,
+                json={"connections": [{"provider": "box", "id": "box-oauth-77"}]},
+            )
+        assert "/box/box-oauth-77/" in url
+        box_calls.append((req.method, url))
+        if url.endswith("2.0/folders/0/items") or "2.0/folders/0/items?" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "entries": [
+                        {"type": "folder", "id": "900", "name": "Forkline-Judge-Sandbox"}
+                    ]
+                },
+            )
+        if "2.0/folders/900/items" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "entries": [
+                        {"type": "folder", "id": "1001", "name": "Q4-Vendor-Pack"},
+                        {"type": "folder", "id": "1002", "name": "Outputs"},
+                    ]
+                },
+            )
+        if "2.0/folders/1001/items" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "entries": [
+                        {
+                            "type": "file",
+                            "id": "5001",
+                            "name": "Q4-MSA-Contract.pdf",
+                            "size": 1200,
+                            "sha1": "abc123",
+                        }
+                    ]
+                },
+            )
+        if "2.0/folders/1002/items" in url:
+            return httpx.Response(200, json={"entries": []})
+        if url.endswith("upload/2.0/files/content"):
+            # Simulate Box 409 item_name_in_use conflict
+            assert '"id": "1002"' in req.content.decode("utf-8", errors="ignore")
+            return httpx.Response(
+                409,
+                json={
+                    "code": "item_name_in_use",
+                    "context_info": {"conflicts": {"id": "5555", "name": "Forkline-Dossier-A.md"}},
+                },
+            )
+        if url.endswith("upload/2.0/files/5555/content"):
+            return httpx.Response(
+                201,
+                json={
+                    "entries": [
+                        {
+                            "id": "5555",
+                            "name": "Forkline-Dossier-A.md",
+                            "file_version": {"id": "ver-2"},
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = Settings(orchestrator_mode="custom_api", data_dir=tmp_path / "live_box")
+    gw = GatewayClient(cfg, transport=httpx.MockTransport(handler))
+    box = BoxConnector(cfg, gw)
+
+    folders = await box.list_folders()
+    assert len(folders) == 2
+    assert folders[0]["id"] == "1001"
+    assert folders[0]["path"] == "/Forkline-Judge-Sandbox/Q4-Vendor-Pack"
+    assert folders[0]["files"][0]["id"] == "5001"
+    assert folders[1]["id"] == "1002"
+    assert folders[1]["path"] == "/Forkline-Judge-Sandbox/Outputs"
+
+    # Numeric folder resolution + HTTP 409 -> version upload to /upload/2.0/files/5555/content
+    assert await box.resolve_live_folder_id("folder-outputs", purpose="outputs") == "1002"
+    up = await box.upload_file("folder-outputs", "Forkline-Dossier-A.md", b"# Dossier v2\n")
+    assert up["box_file_id"] == "5555"
+    assert up["version_id"] == "ver-2"
+    assert up["storage_mode"] == "live_box_gateway"
+    assert any(u.endswith("upload/2.0/files/5555/content") for _, u in box_calls)
+
+
+@pytest.mark.asyncio
+async def test_pinecone_2026_10_integrated_records_upsert_and_search(
+    tmp_path: Path,
+) -> None:
+    seen_reqs: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if str(req.url).endswith("/v1/gateway/list"):
+            return httpx.Response(
+                200,
+                json={"connections": [{"provider": "pinecone", "id": "pc-prod-1"}]},
+            )
+        seen_reqs.append(req)
+        if str(req.url).endswith("/records/namespaces/default/upsert"):
+            return httpx.Response(201, json={})
+        if str(req.url).endswith("/records/namespaces/default/search"):
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "hits": [
+                            {
+                                "_id": "run-prev",
+                                "_score": 0.92,
+                                "fields": {"run_id": "prev", "mode": "ab_diff"},
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = Settings(orchestrator_mode="custom_api", data_dir=tmp_path / "pc")
+    gw = GatewayClient(cfg, transport=httpx.MockTransport(handler))
+    pc = PineconeConnector(cfg, gw)
+
+    up = await pc.upsert_run_memory(
+        run_id="r2", scrubbed_text="MSA-2026-Q4 variance", metadata={"mode": "ab_diff"}
+    )
+    assert up == {"upserted": 1, "source": "live_pinecone_gateway"}
+
+    hits = await pc.query_prior_runs(run_id="r2", scrubbed_text="MSA-2026-Q4 variance")
+    assert len(hits) == 1
+    assert hits[0]["id"] == "run-prev"
+    assert hits[0]["score"] == 0.92
+    assert len(seen_reqs) == 2
+    assert all(
+        r.headers.get("x-pinecone-api-version") == PINECONE_API_VERSION
+        and "/pinecone/pc-prod-1/" in str(r.url)
+        for r in seen_reqs
+    )
+    assert seen_reqs[0].headers.get("content-type") == "application/x-ndjson"
+
+
+@pytest.mark.asyncio
+async def test_broker_fail_closed_503_signed_client_finally_delete_and_checkpoint_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Fail-closed 503 when BROKER_HMAC_SECRET is unset
+    monkeypatch.delenv("BROKER_HMAC_SECRET", raising=False)
+    unconfigured_broker = create_broker_app(sprites_token="fm2_test", hmac_secret="")
+    async with asgi_client(unconfigured_broker) as tc_closed:
+        resp_closed = await tc_closed.delete("/fork/forkline-run-abc")
+        assert resp_closed.status_code == 503
+
+    # 2. Signed FlyBrokerOrchestrator -> real broker_app end-to-end + finally DELETE on exec error + checkpoint-restore
+    sprites_calls: list[tuple[str, str]] = []
+    fail_exec = False
+
+    def sprites_backend(req: httpx.Request) -> httpx.Response:
+        assert req.headers.get("sprites-api-version") == SPRITES_API_VERSION
+        url = str(req.url)
+        sprites_calls.append((req.method, url))
+        if url.endswith("/fork"):
+            return httpx.Response(201, json={"name": "forkline-run-e2e12345"})
+        if "/fs/write" in url:
+            return httpx.Response(200, json={"written": True})
+        if url.endswith("/exec"):
+            if fail_exec:
+                return httpx.Response(500, text="exec boom")
+            body = json.loads(req.content.decode("utf-8"))
+            cmd_str = " ".join(body.get("cmd", []))
+            assert "PYTHONPATH=/home/sprite/app /home/sprite/venv/bin/python3 -m darkroom.runner" in cmd_str
+            assert "--emit-artifacts-b64" in cmd_str
+            return httpx.Response(
+                200,
+                json={
+                    "exit_code": 0,
+                    "stdout": _sample_runner_stdout(with_artifacts=True),
+                    "stderr": "",
+                },
+            )
+        if url.endswith("/policy/network/audit"):
+            return httpx.Response(
+                200, json={"events": [{"domain": "exfil.invalid", "action": "deny"}]}
+            )
+        if "/checkpoints/" in url and url.endswith("/restore"):
+            return httpx.Response(202, json={"restoring": True})
+        if req.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    secret = "prod-hmac-secret-xyz"
+    broker_app = create_broker_app(
+        sprites_token="fm2_attenuated",
+        hmac_secret=secret,
+        allowed_core_sprite="forkline-core",
+        transport=httpx.MockTransport(sprites_backend),
+    )
+
+    # Wire FlyBrokerOrchestrator directly to broker_app via ASGITransport!
+    cfg = Settings(
+        orchestrator_mode="fly_broker",
+        broker_base_url="http://broker.internal",
+        data_dir=tmp_path / "brk_e2e",
+    )
+    gw = GatewayClient(cfg, transport=httpx.ASGITransport(app=broker_app))
+    orch = FlyBrokerOrchestrator(cfg, gw, hmac_secret=secret, audit_poll_delays=(0.01,))
+
+    inputs_dir = tmp_path / "in"
+    inputs_dir.mkdir()
+    (inputs_dir / "doc.md").write_text("hi", encoding="utf-8")
+    out_dir = tmp_path / "out_brk"
+
+    res = await orch.execute_chamber(
+        run_id="run-e2e12345abcd",
+        inputs_dir=inputs_dir,
+        policy_a={"name": "Strict"},
+        policy_b=None,
+        mode="ab_diff",
+        out_dir=out_dir,
+    )
+    assert res.fork_name == "forkline-run-e2e12345"
+    assert (out_dir / "artifacts" / "Forkline-Dossier-A.md").is_file()
+    assert any(m == "DELETE" and "forkline-run-e2e12345" in u for m, u in sprites_calls)
+
+    # Shell injection attempt in `mode` rejected 422 by Literal schema
+    async with asgi_client(broker_app) as tc_brk:
+        bad_body = json.dumps(
+            {
+                "fork_name": "forkline-run-inj1",
+                "mode": "ab_diff; id",
+                "inputs_tar_gz_b64": base64.b64encode(b"x").decode("ascii"),
+            }
+        ).encode("utf-8")
+        ts = str(int(time.time()))
+        r_inj = await tc_brk.post(
+            "/fork-exec",
+            content=bad_body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Forkline-Timestamp": ts,
+                "X-Forkline-Nonce": "inj-nonce-1",
+                "X-Forkline-Signature": sign_broker_request(secret, ts, "inj-nonce-1", bad_body),
+            },
+        )
+        assert r_inj.status_code == 422
+
+    # When exec fails (502), broker's try/finally STILL deletes the fork
+    sprites_calls.clear()
+    fail_exec = True
+    with pytest.raises(RuntimeError, match="502"):
+        await orch.execute_chamber(
+            run_id="run-leaktest1",
+            inputs_dir=inputs_dir,
+            policy_a={"name": "Strict"},
+            policy_b=None,
+            mode="single",
+            out_dir=tmp_path / "out_fail",
+        )
+    assert any(m == "DELETE" and "forkline-run-leaktest" in u for m, u in sprites_calls)
+
+    # CheckpointManager.rewind in fly_broker mode routes signed POST /checkpoint-restore
+    monkeypatch.setenv("BROKER_HMAC_SECRET", secret)
+    db = ForklineDB(cfg.db_path)
+    cp_mgr = CheckpointManager(cfg, db, gw)
+    cp_mgr.ensure_seed_checkpoints(baseline_run_id="run-baseline-q4", prev_run_id="run-baseline-v13")
+    rewind_res = await cp_mgr.rewind("v13", confirm=True)
+    assert rewind_res["rewinding_to"] == "v13"
+    assert any(u.endswith("/sprites/forkline-core/checkpoints/v13/restore") for _, u in sprites_calls)

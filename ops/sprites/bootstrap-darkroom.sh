@@ -24,7 +24,7 @@ echo "[2/7] Installing deterministic darkroom OS & Python packages (before egres
 fly sprites exec -o "${FLY_ORG}" -s "${DARKROOM_SPRITE}" --timeout 5m -- bash -lc '
   set -euo pipefail
   sudo apt-get update -qq
-  sudo apt-get install -y -qq poppler-utils qpdf jq pandoc sqlite3 python3-venv python3-pip
+  sudo apt-get install -y -qq sqlite3 python3-venv python3-pip
   mkdir -p /home/sprite/app /tmp/run
   python3 -m venv /home/sprite/venv
   /home/sprite/venv/bin/pip install --no-cache-dir -q duckdb pypdf pdfplumber reportlab pydantic
@@ -40,8 +40,8 @@ fly sprites exec -o "${FLY_ORG}" -s "${DARKROOM_SPRITE}" --timeout 2m -- bash -l
   set -euo pipefail
   tar -xzf /tmp/forkline-darkroom.tar.gz -C /home/sprite/app
   rm -f /tmp/forkline-darkroom.tar.gz
-  chown -R sprite:sprite /home/sprite/app /home/sprite/venv
-  ln -sf /home/sprite/venv/bin/python3 /usr/local/bin/forkline-python
+  sudo chown -R sprite:sprite /home/sprite/app /home/sprite/venv
+  sudo ln -sf /home/sprite/venv/bin/python3 /usr/local/bin/forkline-python
 '
 
 echo "[4/7] Locking private URL auth & 30s idle timeout..."
@@ -56,16 +56,18 @@ curl -fsS -X POST "${SPRITES_API}/sprites/${DARKROOM_SPRITE}/policy/network" \
   -H "Content-Type: application/json" \
   -d '{"rules":[{"domain":"*","action":"deny"}]}' >/dev/null
 
-echo "[6/7] Creating golden template checkpoint v1..."
-curl -fsS -X POST "${SPRITES_API}/sprites/${DARKROOM_SPRITE}/checkpoint" \
+echo "[6/7] Creating golden template checkpoint..."
+CP_RESP="$(curl -fsS -X POST "${SPRITES_API}/sprites/${DARKROOM_SPRITE}/checkpoint" \
   -H "Authorization: Bearer ${SPRITES_TOKEN}" \
   -H "Sprites-Api-Version: ${SPRITES_API_VERSION}" \
   -H "Content-Type: application/json" \
-  -d '{"comment":"darkroom-base golden template v1 (labels:[], egress DENY *)"}' >/dev/null
+  -d '{"comment":"darkroom-base golden template v1 (labels:[], egress DENY *)"}')"
+DARKROOM_CP_ID="$(printf '%s' "${CP_RESP}" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("id") or "v1")' 2>/dev/null || echo "v1")"
+echo "  -> Captured golden checkpoint ID: ${DARKROOM_CP_ID}"
 
-echo "[7/7] Stopping '${DARKROOM_SPRITE}' so cold template burns $0.00 active compute..."
+echo "[7/7] Stopping '${DARKROOM_SPRITE}' so cold template burns \$0.00 active compute..."
 curl -fsS -X POST "${SPRITES_API}/sprites/${DARKROOM_SPRITE}/stop" \
   -H "Authorization: Bearer ${SPRITES_TOKEN}" \
   -H "Sprites-Api-Version: ${SPRITES_API_VERSION}" >/dev/null
 
-echo "DONE: ${DARKROOM_SPRITE}@v1 provisioned, egress-locked (DENY *), zero labels, and stopped."
+echo "DONE: ${DARKROOM_SPRITE}@${DARKROOM_CP_ID} provisioned, egress-locked (DENY *), zero labels, and stopped."

@@ -31,7 +31,11 @@ fly sprites exec -o "${FLY_ORG}" -s "${CORE_SPRITE}" --timeout 4m -- bash -lc '
     fastapi uvicorn httpx pydantic python-multipart pypdf reportlab
 '
 
-echo "[3/8] Pushing forkline_core/ + built static SPA bundle..."
+echo "[3/8] Verifying built static SPA bundle & pushing forkline_core/..."
+if [[ ! -f "${REPO_ROOT}/forkline_core/static/index.html" ]]; then
+  echo "ERROR: ${REPO_ROOT}/forkline_core/static/index.html not found. Build web/ SPA before packaging." >&2
+  exit 1
+fi
 TAR_ITEMS=(forkline_core contracts pyproject.toml)
 tar -czf /tmp/forkline-core.tar.gz -C "${REPO_ROOT}" "${TAR_ITEMS[@]}"
 fly sprites file push -o "${FLY_ORG}" -s "${CORE_SPRITE}" \
@@ -42,7 +46,7 @@ fly sprites exec -o "${FLY_ORG}" -s "${CORE_SPRITE}" --timeout 2m -- bash -lc '
   set -euo pipefail
   tar -xzf /tmp/forkline-core.tar.gz -C /home/sprite/app
   rm -f /tmp/forkline-core.tar.gz
-  chown -R sprite:sprite /home/sprite/app /home/sprite/data /home/sprite/venv
+  sudo chown -R sprite:sprite /home/sprite/app /home/sprite/data /home/sprite/venv
 '
 
 echo "[4/8] Registering Sprites 2 HTTP service on :8080..."
@@ -60,7 +64,7 @@ echo "[5/8] Setting public wake-on-request URL auth, 30s idle timeout, and \$${S
 fly sprites config update -o "${FLY_ORG}" "${CORE_SPRITE}" \
   --url-auth public \
   --idle-timeout 30s
-fly sprites spend-limit set "${CORE_SPRITE}" "${SPEND_LIMIT_USD}"
+fly sprites spend-limit set -o "${FLY_ORG}" "${CORE_SPRITE}" "${SPEND_LIMIT_USD}"
 
 echo "[6/8] Locking host-side egress policy DENY * (Connectors still route via sprite.internal)..."
 curl -fsS -X POST "${SPRITES_API}/sprites/${CORE_SPRITE}/policy/network" \
@@ -77,15 +81,17 @@ curl -fsS -X PUT "${SPRITES_API}/sprites/${CORE_SPRITE}/automations/nightly-box-
   -d '{
     "schedule": "0 3,15 * * *",
     "sleep_if_woken": true,
-    "command": ["curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+    "command": ["curl", "-fsS", "-X", "POST", "http://127.0.0.1:8080/api/automations/sweep"]
   }' >/dev/null
 
 echo "[8/8] Creating baseline checkpoint & fetching public URL..."
-curl -fsS -X POST "${SPRITES_API}/sprites/${CORE_SPRITE}/checkpoint" \
+CORE_CP_RESP="$(curl -fsS -X POST "${SPRITES_API}/sprites/${CORE_SPRITE}/checkpoint" \
   -H "Authorization: Bearer ${SPRITES_TOKEN}" \
   -H "Sprites-Api-Version: ${SPRITES_API_VERSION}" \
   -H "Content-Type: application/json" \
-  -d '{"comment":"forkline-core initial production baseline"}' >/dev/null
+  -d '{"comment":"forkline-core initial production baseline"}')"
+CORE_CP_ID="$(printf '%s' "${CORE_CP_RESP}" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("id") or "v1")' 2>/dev/null || echo "v1")"
+echo "  -> Captured core baseline checkpoint ID: ${CORE_CP_ID}"
 
 LIVE_URL="$(fly sprites url -o "${FLY_ORG}" "${CORE_SPRITE}")"
-echo "DONE: Forkline Core live at ${LIVE_URL} (0 VM secrets, spend-limit \$${SPEND_LIMIT_USD}, 30s idle auto-sleep)."
+echo "DONE: Forkline Core live at ${LIVE_URL} (checkpoint ${CORE_CP_ID}, 0 VM secrets, spend-limit \$${SPEND_LIMIT_USD}, 30s idle auto-sleep)."

@@ -60,19 +60,35 @@ async def test_bootstrap_contract_and_honest_parity_labels(client: httpx.AsyncCl
     assert runtime["badge_label"] == LOCAL_PARITY_BADGE
     assert runtime["sprites_api_version"] == "2026-12-01"
     assert runtime["max_sprites"] == 3
+    assert runtime["spend_usd"] > 0.0
     assert runtime["spend_limit_usd"] == 0.8
     assert runtime["current_checkpoint_id"] == "v14"
 
     assert any(c["provider"] == "box" and c["required"] is True for c in data["connectors"])
-    assert len(data["box_folders"]) >= 2
+    assert len(data["box_folders"]) >= 3
     q4_folder = next(f for f in data["box_folders"] if f["id"] == "folder-q4-vendor")
     assert q4_folder["path"] == "/Forkline-Judge-Sandbox/Q4-Vendor-Pack"
+    assert len(q4_folder["files"]) == 5
     assert any(f["threat_tag"] == "hostile_probe" for f in q4_folder["files"])
+    saas_folder = next(
+        f for f in data["box_folders"] if f["id"] == "folder-q4-saas-renewal"
+    )
+    assert saas_folder["path"] == "/Forkline-Judge-Sandbox/Q4-SaaS-Renewal-Pack"
+    assert len(saas_folder["files"]) >= 3
 
     assert len(data["checkpoints"]) >= 3
     assert len(data["presets"]) >= 2
-    assert data["latest_run"] is not None
-    assert data["latest_run"]["status"] == "ready_to_commit"
+    assert data["presets"][0]["branch_b"]["custom_regex"] == ""
+    assert data["presets"][1]["branch_b"]["redact_pii_mode"] == "off"
+
+    latest = data["latest_run"]
+    assert latest is not None
+    assert latest["status"] == "ready_to_commit"
+    assert latest["exfil_probe"] is not None
+    assert latest["fork_name"] == "forkline-run-baseq4"
+    assert latest["estimated_cost_usd"] > 0.0
+    assert len(latest["quarantined_injections"]) == 4
+    assert latest["diff"]["summary"]["pii_delta"] == 3
     assert data["security_proof"]["vm_env_secrets_found"] == 0
 
 
@@ -257,3 +273,148 @@ async def test_spa_fallback_and_api_404_isolation(client: httpx.AsyncClient) -> 
     missing_api = await client.get("/api/does-not-exist")
     assert missing_api.status_code == 404
     assert re.search(r"not found", missing_api.text, re.IGNORECASE)
+
+
+@pytest.mark.asyncio
+async def test_redact_pii_mode_off_and_branch_b_redacted_pdf_selection(
+    client: httpx.AsyncClient,
+) -> None:
+    preset = (await client.get("/api/bootstrap")).json()["presets"][0]
+    policy_b = dict(preset["branch_b"], redact_pii_mode="off", custom_regex="")
+    resp = await client.post(
+        "/api/runs",
+        json={
+            "mode": "ab_diff",
+            "box_folder_id": "folder-q4-vendor",
+            "policy_a": preset["branch_a"],
+            "policy_b": policy_b,
+        },
+    )
+    assert resp.status_code == 202
+    run_id = resp.json()["run_id"]
+    sse = await client.get(f"/api/runs/{run_id}/events")
+    assert sse.status_code == 200
+    run = (await client.get(f"/api/runs/{run_id}")).json()
+    assert run["status"] == "ready_to_commit"
+    assert run["exfil_probe"] is not None
+    assert "run-run-" not in run["fork_name"]
+    assert run["branch_a"]["totals"]["pii_tokens_scrubbed"] >= 8
+    assert run["branch_b"]["totals"]["pii_tokens_scrubbed"] == 0
+
+    # Verify Branch B redacted PDF selection uses `redacted_pdfs_b` when emitted
+    run_svc = client.app.state.run_service  # type: ignore[attr-defined]
+    db = client.app.state.db  # type: ignore[attr-defined]
+    art_dir = client.app.state.settings.artifacts_dir / run_id  # type: ignore[attr-defined]
+    (art_dir / "redacted_b").mkdir(parents=True, exist_ok=True)
+    b_pdf = b"%PDF-1.4\n%BRANCH_B_REDACTED_MARKER\n%%EOF\n"
+    (art_dir / "redacted_b" / "Redacted-BranchB.pdf").write_bytes(b_pdf)
+    arts = dict(run["artifacts"] or {})
+    arts["redacted_pdfs_b"] = [
+        {
+            "source_name": "Q4-MSA-Contract.pdf",
+            "redacted_name": "Redacted-BranchB.pdf",
+            "rel_path": "redacted_b/Redacted-BranchB.pdf",
+            "tokens_replaced": 0,
+            "sha256": "0" * 64,
+        }
+    ]
+    db.update_run(run_id, artifacts=arts)
+    pdf_bytes, media_type, fname = run_svc.build_export_payload(
+        run_id, fmt="redacted_pdf", branch="b"
+    )
+    assert media_type == "application/pdf"
+    assert fname == "Redacted-BranchB.pdf"
+    assert b"BRANCH_B_REDACTED_MARKER" in pdf_bytes
+
+
+@pytest.mark.asyncio
+async def test_loopback_only_automation_sweep_endpoint(
+    client: httpx.AsyncClient,
+) -> None:
+    # Non-loopback headers must be rejected 403
+    denied_fly = await client.post(
+        "/api/automations/sweep", headers={"Fly-Client-IP": "203.0.113.42"}
+    )
+    assert denied_fly.status_code == 403
+    denied_xff = await client.post(
+        "/api/automations/sweep", headers={"X-Forwarded-For": "198.51.100.7"}
+    )
+    assert denied_xff.status_code == 403
+
+    # Unchanged inbox returns noop_unchanged without wasting compute
+    noop = await client.post("/api/automations/sweep")
+    assert noop.status_code == 200
+    assert noop.json()["status"] == "noop_unchanged"
+    assert noop.json()["changed"] is False
+
+    # Upload a new note -> loopback sweep detects delta and runs darkroom synchronously
+    up = await client.post(
+        "/api/box/upload",
+        data={"folder_id": "folder-q4-vendor"},
+        files={"file": ("sweep_addendum.md", b"# Addendum\nNew note.\n", "text/markdown")},
+    )
+    assert up.status_code == 200
+    swept = await client.post("/api/automations/sweep")
+    assert swept.status_code == 200
+    body = swept.json()
+    assert body["status"] == "swept"
+    assert body["changed"] is True
+    assert body["run_status"] == "ready_to_commit"
+
+    # Active fork_lease returns 409 Conflict
+    db = client.app.state.db  # type: ignore[attr-defined]
+    assert db.acquire_lease("fork_lease", "busy-sweep-test", ttl_ms=30_000) is True
+    try:
+        conflict = await client.post("/api/automations/sweep?force=true")
+        assert conflict.status_code == 409
+    finally:
+        db.release_lease("fork_lease", "busy-sweep-test")
+
+
+@pytest.mark.asyncio
+async def test_second_box_pack_and_deepgram_stage_transcript(
+    client: httpx.AsyncClient,
+) -> None:
+    preset = (await client.get("/api/bootstrap")).json()["presets"][0]
+    # 1. Run 2nd Box pack (Q4-SaaS-Renewal-Pack) and verify distinct totals
+    r_saas = await client.post(
+        "/api/runs",
+        json={
+            "mode": "ab_diff",
+            "box_folder_id": "folder-q4-saas-renewal",
+            "policy_a": preset["branch_a"],
+            "policy_b": preset["branch_b"],
+        },
+    )
+    assert r_saas.status_code == 202
+    saas_id = r_saas.json()["run_id"]
+    await client.get(f"/api/runs/{saas_id}/events")
+    saas_run = (await client.get(f"/api/runs/{saas_id}")).json()
+    assert saas_run["status"] == "ready_to_commit"
+    assert saas_run["branch_a"]["totals"]["contract_total_usd"] == 84000.0
+    assert saas_run["branch_a"]["totals"]["invoiced_total_usd"] == 86630.0
+
+    # 2. Verify Deepgram STT writes transcript into stage_dir so darkroom ingests it
+    r_dg = await client.post(
+        "/api/runs",
+        json={
+            "mode": "single",
+            "box_folder_id": "folder-q4-vendor",
+            "policy_a": preset["branch_a"],
+            "use_connectors": {
+                "gemini": False,
+                "pinecone": False,
+                "deepgram": True,
+                "github": False,
+            },
+        },
+    )
+    assert r_dg.status_code == 202
+    dg_id = r_dg.json()["run_id"]
+    await client.get(f"/api/runs/{dg_id}/events")
+    dg_run = (await client.get(f"/api/runs/{dg_id}")).json()
+    assert len(dg_run["deepgram_transcripts"]) >= 1
+    assert any(
+        m["name"].endswith(".transcript.md") for m in dg_run["input_manifest"]
+    )
+    assert "Deepgram STT Transcript" in dg_run["branch_a"]["scrubbed_excerpt"]

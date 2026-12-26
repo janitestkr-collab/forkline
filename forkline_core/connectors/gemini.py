@@ -92,11 +92,14 @@ class GeminiConnector:
                 "contents": [{"parts": [{"text": prompt_text}]}],
                 "generationConfig": {"temperature": 0.1, "maxOutputTokens": 512},
             }
+            gemini_conn = await self.gateway.resolve_connection_id(
+                "gemini", self.settings.gemini_conn_id
+            )
             try:
                 resp = await self.gateway.gateway_request(
                     "POST",
                     "gemini",
-                    self.settings.gemini_conn_id,
+                    gemini_conn,
                     "v1beta/models/gemini-2.5-flash:generateContent",
                     json_body=body,
                     timeout_s=20.0,
@@ -120,10 +123,13 @@ class GeminiConnector:
             except Exception:
                 # Fall back to OpenRouter `:free` if live Gemini fails
                 try:
+                    or_conn = await self.gateway.resolve_connection_id(
+                        "openrouter", self.settings.openrouter_conn_id
+                    )
                     or_resp = await self.gateway.gateway_request(
                         "POST",
                         "openrouter",
-                        self.settings.openrouter_conn_id,
+                        or_conn,
                         "api/v1/chat/completions",
                         json_body={
                             "model": "google/gemini-2.0-flash-exp:free",

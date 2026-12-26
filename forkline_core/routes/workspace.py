@@ -5,10 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 
 from forkline_core.config import SPRITES_API_VERSION
-from forkline_core.models import sanitize_filename, strip_pii_plaintext
+from forkline_core.models import is_loopback_request, sanitize_filename, strip_pii_plaintext
+from forkline_core.run_service import LeaseBusyError
 
 router = APIRouter(prefix="/api", tags=["workspace"])
 
@@ -48,7 +49,7 @@ async def get_bootstrap(request: Request) -> dict[str, Any]:
             "state": "running",
             "active_sprites_count": active_sprites,
             "max_sprites": settings.max_sprites,
-            "spend_usd": 0.0,
+            "spend_usd": db.sum_estimated_spend_usd(),
             "spend_limit_usd": settings.spend_limit_usd,
             "current_checkpoint_id": active_cp["id"] if active_cp else "v14",
             "sprites_api_version": SPRITES_API_VERSION,
@@ -119,4 +120,25 @@ async def upload_box_file(
         "version_id": res["version_id"],
         "folder_path": res["folder_path"],
         "kind": res["kind"],
+        "threat_tag": res.get("threat_tag", "clean"),
     }
+
+
+@router.post("/automations/sweep")
+async def run_nightly_box_sweep(
+    request: Request,
+    force: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Loopback-only Sprites 2 cron Automation endpoint (`nightly-box-sweep`)."""
+    if not is_loopback_request(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Automation sweep endpoint is restricted to loopback (127.0.0.1 / ::1) callers.",
+        )
+    try:
+        return await request.app.state.run_service.run_automation_sweep(force=force)
+    except LeaseBusyError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc),
+        ) from exc

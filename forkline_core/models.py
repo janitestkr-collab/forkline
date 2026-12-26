@@ -25,7 +25,7 @@ class PolicyConfig(BaseModel):
     variance_tolerance_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
     liability_cap_min_months: int = Field(default=12, ge=0, le=120)
     waive_missing_receipt_under_usd: float = Field(default=0.0, ge=0.0, le=100_000.0)
-    redact_pii_mode: Literal["strict", "standard", "minimal"] = "strict"
+    redact_pii_mode: Literal["strict", "standard", "off"] = "strict"
     custom_regex: str = Field(default="ACME-[0-9]{6}", max_length=256)
     allowlist_terms: list[str] = Field(default_factory=lambda: ["MSA-2026-Q4"])
 
@@ -63,6 +63,72 @@ class RewindRequest(BaseModel):
     """POST /api/checkpoints/{checkpoint_id}/rewind request body."""
 
     confirm: bool = True
+
+
+def extract_client_ip(request: Any) -> str:
+    """Resolve client IP preferring platform-enforced `Fly-Client-IP` over peer host.
+
+    Never trusts client-spoofable `X-Forwarded-For` headers on public Sprites.
+    """
+    headers = getattr(request, "headers", None)
+    if headers is not None:
+        fly_ip = str(headers.get("fly-client-ip") or "").strip()
+        if fly_ip:
+            return fly_ip
+    client = getattr(request, "client", None)
+    host = getattr(client, "host", None)
+    if host:
+        return str(host)
+    return "127.0.0.1"
+
+
+def is_loopback_request(request: Any) -> bool:
+    """Return True strictly for direct loopback callers with zero external proxy headers."""
+    loopback_hosts = {"127.0.0.1", "::1", "localhost"}
+    headers = getattr(request, "headers", None)
+    if headers is not None:
+        fly_ip = str(headers.get("fly-client-ip") or "").strip()
+        if fly_ip and fly_ip not in loopback_hosts:
+            return False
+        forwarded = str(headers.get("x-forwarded-for") or "").strip()
+        if forwarded:
+            first_hop = forwarded.split(",")[0].strip()
+            if first_hop not in loopback_hosts:
+                return False
+    client = getattr(request, "client", None)
+    host = str(getattr(client, "host", "") or "").strip()
+    return host in loopback_hosts
+
+
+def format_fork_name(run_id: str) -> str:
+    """Build canonical `forkline-run-<suffix>` Sprite name without double `run-` prefixes."""
+    raw = str(run_id or "").strip()
+    while raw.lower().startswith("run-"):
+        raw = raw[4:]
+    cleaned = re.sub(r"[^a-z0-9-]+", "", raw.lower())
+    if cleaned == "baseline-q4":
+        return "forkline-run-baseq4"
+    if cleaned == "baseline-v13":
+        return "forkline-run-basev13"
+    compact = cleaned.replace("-", "")
+    suffix = compact[:8] or "ephem"
+    return f"forkline-run-{suffix}"
+
+
+# Verified Sprites 2 metered rates:
+# CPU $0.0385/CPU-hr (0.50 vCPU avg) + RAM $0.021875/GiB-hr (0.50 GiB avg)
+# + ephemeral hot disk $0.000683/GiB-hr (0.50 GiB) + ~20 storage ops ($0.0001)
+_SPRITES2_FORK_USD_PER_HOUR = (0.50 * 0.0385) + (0.50 * 0.021875) + (0.50 * 0.000683)
+_SPRITES2_STORAGE_OPS_USD = 0.0001
+
+
+def estimate_run_cost_usd(duration_ms: int, mode: str = "ab_diff") -> float:
+    """Deterministically estimate metered Sprites 2 run cost in USD from duration_ms."""
+    clamped_ms = max(100, int(duration_ms or 0))
+    overhead_s = 4.0 if mode != "single" else 2.0
+    effective_hours = (clamped_ms / 3_600_000.0) + (overhead_s / 3_600.0)
+    total = (effective_hours * _SPRITES2_FORK_USD_PER_HOUR) + _SPRITES2_STORAGE_OPS_USD
+    return round(max(0.0001, total), 6)
 
 
 def sanitize_filename(raw_name: str, *, fallback: str = "artifact.bin") -> str:

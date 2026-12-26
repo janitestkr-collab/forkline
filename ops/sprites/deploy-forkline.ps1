@@ -61,16 +61,31 @@ if (-not $SkipFrontendBuild -and (Test-Path (Join-Path $WebDir "package.json")))
 }
 
 # 3. Verify flyctl >= v0.5.39 (Sprites 2 GA minimum)
+$MinFlyVersion = [version]"0.5.39"
 $FlyCmd = Get-Command fly -ErrorAction SilentlyContinue
 if (-not $FlyCmd) {
     if ($DryRun) {
         Write-Warning "[DryRun] flyctl not installed yet. Install after kickoff via: iwr https://fly.io/install.ps1 -useb | iex"
     } else {
-        throw "flyctl not found. Install >= v0.5.39 via: iwr https://fly.io/install.ps1 -useb | iex"
+        throw "flyctl not found. Install >= v$MinFlyVersion via: iwr https://fly.io/install.ps1 -useb | iex"
     }
 } else {
-    $VersionOut = & fly version 2>&1 | Out-String
-    Write-Host "[Forkline Deploy] Detected: $($VersionOut.Trim())"
+    $VersionOut = (& fly version 2>&1 | Out-String).Trim()
+    Write-Host "[Forkline Deploy] Detected: $VersionOut"
+    if ($VersionOut -match "v?(\d+\.\d+\.\d+)") {
+        $DetectedVersion = [version]$Matches[1]
+        if ($DetectedVersion -lt $MinFlyVersion) {
+            $msg = "flyctl v$DetectedVersion is below Sprites 2 GA minimum v$MinFlyVersion. Run: fly version upgrade"
+            if ($DryRun) { Write-Warning "[DryRun] $msg" } else { throw $msg }
+        }
+    } else {
+        $msg = "Unable to parse flyctl semver from output: $VersionOut"
+        if ($DryRun) { Write-Warning "[DryRun] $msg" } else { throw $msg }
+    }
+}
+
+if (-not $DryRun -and -not (Test-Path (Join-Path $StaticDir "index.html"))) {
+    throw "Missing forkline_core/static/index.html. Run without -SkipFrontendBuild to build web/ SPA first."
 }
 
 if ($DryRun) {

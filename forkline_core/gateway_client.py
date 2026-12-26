@@ -58,6 +58,7 @@ class GatewayClient:
         self.settings = settings
         self._transport = transport
         self._discovery_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._discovered_connections: list[dict[str, str]] = []
 
     def build_connector_url(
         self,
@@ -156,7 +157,9 @@ class GatewayClient:
                     content=content,
                 )
 
-        conn_id = connection_id or self.settings.custom_api_conn_id
+        conn_id = await self.resolve_connection_id(
+            "custom_api", connection_id or self.settings.custom_api_conn_id
+        )
         return await self.gateway_request(
             method,
             "custom_api",
@@ -223,6 +226,7 @@ class GatewayClient:
 
         if self.settings.is_local_parity and self._transport is None:
             connectors = self.default_parity_connectors()
+            self._discovered_connections = []
             self._discovery_cache = (now, connectors)
             return connectors
 
@@ -236,18 +240,26 @@ class GatewayClient:
                 )
             if resp.status_code == 200:
                 payload = resp.json()
-                raw_items = (
-                    payload.get("connections")
-                    if isinstance(payload, dict)
-                    else payload
-                )
+                raw_items: Any = payload
+                if isinstance(payload, dict):
+                    for key in ("connections", "connectors", "items", "data"):
+                        if isinstance(payload.get(key), list):
+                            raw_items = payload[key]
+                            break
                 discovered: list[dict[str, Any]] = []
+                discovered_index: list[dict[str, str]] = []
                 if isinstance(raw_items, list):
                     for item in raw_items:
                         if not isinstance(item, dict):
                             continue
-                        provider = str(item.get("provider") or "unknown")
-                        conn_id = str(item.get("id") or item.get("connection_id") or "default")
+                        provider = str(item.get("provider") or "unknown").strip().lower()
+                        conn_id = str(
+                            item.get("id")
+                            or item.get("connection_id")
+                            or item.get("slug")
+                            or "default"
+                        ).strip()
+                        conn_name = str(item.get("name") or item.get("slug") or "").strip()
                         discovered.append(
                             {
                                 "provider": provider,
@@ -257,7 +269,15 @@ class GatewayClient:
                                 "required": provider == "box",
                             }
                         )
+                        discovered_index.append(
+                            {
+                                "provider": provider,
+                                "id": conn_id,
+                                "name": conn_name,
+                            }
+                        )
                 if discovered:
+                    self._discovered_connections = discovered_index
                     self._discovery_cache = (now, discovered)
                     return discovered
         except httpx.HTTPError:
@@ -267,5 +287,39 @@ class GatewayClient:
         if not self.settings.is_local_parity:
             for item in fallback:
                 item["status"] = "unconfigured"
+        self._discovered_connections = []
         self._discovery_cache = (now, fallback)
+        return fallback
+
+    async def resolve_connection_id(
+        self,
+        provider: str,
+        default: str | None = None,
+    ) -> str:
+        """Resolve live Sprites 2 connection ID from `/v1/gateway/list` (cached), else `default`."""
+        fallback = (default or "default").strip() or "default"
+        target_provider = provider.strip().lower()
+        await self.discover_connectors()
+        matches = [
+            c for c in self._discovered_connections if c.get("provider") == target_provider
+        ]
+        if not matches:
+            return fallback
+
+        for entry in matches:
+            if entry["id"] == fallback or (entry["name"] and entry["name"].lower() == fallback.lower()):
+                return entry["id"]
+
+        if target_provider != "custom_api":
+            return matches[0]["id"]
+
+        if len(matches) == 1:
+            return matches[0]["id"]
+
+        # Disambiguate multiple custom_api connections by hint substring (e.g. "broker" vs "sprites")
+        hint_tokens = [tok for tok in re.split(r"[^a-z0-9]+", fallback.lower()) if tok]
+        for entry in matches:
+            haystack = f"{entry['id']} {entry['name']}".lower()
+            if any(tok in haystack for tok in hint_tokens):
+                return entry["id"]
         return fallback

