@@ -254,6 +254,10 @@ export function computeCommitArtifactCount(
   branch: 'a' | 'b',
   receipt?: CommitResponse | null
 ): number {
+  const branchCount = run?.commit_artifact_counts?.[branch];
+  if (typeof branchCount === 'number' && branchCount > 0) {
+    return Math.round(branchCount);
+  }
   if (typeof run?.commit_artifact_count === 'number' && run.commit_artifact_count > 0) {
     return Math.round(run.commit_artifact_count);
   }

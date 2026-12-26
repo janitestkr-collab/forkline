@@ -80,7 +80,9 @@ export const TopNav: FC<TopNavProps> = ({
             />
             <span className="runtime-seg mono-id">{spriteName}</span>
             <span className="runtime-dot" aria-hidden="true" />
-            <span className="runtime-seg mono-id">{checkpointId}</span>
+            <span className="runtime-seg mono-id" data-testid="top-checkpoint-id">
+              {checkpointId}
+            </span>
             <span className="runtime-dot" aria-hidden="true" />
             <span className="runtime-seg mono-figure">{vmSecretsCount} VM secrets</span>
             <span className="runtime-dot" aria-hidden="true" />

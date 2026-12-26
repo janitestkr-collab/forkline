@@ -914,60 +914,68 @@ function createContractHarnessServer() {
     if (commitMatch && req.method === 'POST') {
       const commitCpId = `v${runCounter++}`;
       const runId = decodeURIComponent(commitMatch[1]);
+      const targetRun = runsById.get(runId) || latestRun;
+      const receipt = {
+        box_files: [
+          {
+            name: 'Forkline-Dossier-v14.md',
+            box_file_id: 'box:991001',
+            version_id: 'ver:201',
+            box_url: 'https://app.box.com/file/991001',
+            http_status: 201,
+            sha256: 'deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb',
+          },
+          {
+            name: 'Forkline-Ledger-v14.csv',
+            box_file_id: 'box:991002',
+            version_id: 'ver:202',
+            box_url: 'https://app.box.com/file/991002',
+            http_status: 201,
+            sha256: 'cafebabe00112233445566778899aabbccddeeff00112233445566778899aabb',
+          },
+          {
+            name: 'Redacted-Q4-MSA-v14.pdf',
+            box_file_id: 'box:991003',
+            version_id: 'ver:203',
+            box_url: 'https://app.box.com/file/991003',
+            http_status: 201,
+            sha256: 'facefeed00112233445566778899aabbccddeeff00112233445566778899aabb',
+          },
+          {
+            name: 'Redacted-Hostile-Probe-v14.pdf',
+            box_file_id: 'box:991004',
+            version_id: 'ver:204',
+            box_url: 'https://app.box.com/file/991004',
+            http_status: 201,
+            sha256: 'beefcafe00112233445566778899aabbccddeeff00112233445566778899aabb',
+          },
+        ],
+        checkpoint_id: commitCpId,
+        storage_mode: 'local_box_parity',
+        non_destructive_delete_check: securityProof.box_delete_guard,
+      };
+      const updatedRun = {
+        ...targetRun,
+        status: 'committed',
+        checkpoint_after: commitCpId,
+        box_commit: receipt,
+      };
+      runsById.set(runId, updatedRun);
+      latestRun = updatedRun;
       checkpoints = [
         {
           id: commitCpId,
           created_at: new Date().toISOString(),
           comment: 'Committed Branch A to Box · Local Box Parity',
           run_id: runId,
-          fork_name: (runsById.get(runId) || latestRun).fork_name,
-          duration_ms: 2120,
+          fork_name: targetRun.fork_name,
+          duration_ms: targetRun.duration_ms || 2120,
           active: true,
         },
         ...checkpoints.map((c) => ({ ...c, active: false })),
       ];
       res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          box_files: [
-            {
-              name: 'Forkline-Dossier-v14.md',
-              box_file_id: 'box:991001',
-              version_id: 'ver:201',
-              box_url: 'https://app.box.com/file/991001',
-              http_status: 201,
-              sha256: 'deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb',
-            },
-            {
-              name: 'Forkline-Ledger-v14.csv',
-              box_file_id: 'box:991002',
-              version_id: 'ver:202',
-              box_url: 'https://app.box.com/file/991002',
-              http_status: 201,
-              sha256: 'cafebabe00112233445566778899aabbccddeeff00112233445566778899aabb',
-            },
-            {
-              name: 'Redacted-Q4-MSA-v14.pdf',
-              box_file_id: 'box:991003',
-              version_id: 'ver:203',
-              box_url: 'https://app.box.com/file/991003',
-              http_status: 201,
-              sha256: 'facefeed00112233445566778899aabbccddeeff00112233445566778899aabb',
-            },
-            {
-              name: 'Redacted-Hostile-Probe-v14.pdf',
-              box_file_id: 'box:991004',
-              version_id: 'ver:204',
-              box_url: 'https://app.box.com/file/991004',
-              http_status: 201,
-              sha256: 'beefcafe00112233445566778899aabbccddeeff00112233445566778899aabb',
-            },
-          ],
-          checkpoint_id: commitCpId,
-          storage_mode: 'local_box_parity',
-          non_destructive_delete_check: securityProof.box_delete_guard,
-        })
-      );
+      res.end(JSON.stringify(receipt));
       return;
     }
 
@@ -1197,7 +1205,14 @@ const SUB_44_EXPR = `(() => {
     '.spine-mobile-bar',
     '.reasoning-toggle',
     '.diff-metrics-toggle',
-    '.stream-toggle'
+    '.stream-toggle',
+    '.filter-chip-btn',
+    '.reasoning-search-input',
+    '.palette-input',
+    '.palette-item-btn',
+    '.preset-btn',
+    '.xray-mode-pill',
+    '.sha-copy-chip'
   ];
   const failing = [];
   for (const el of document.querySelectorAll(selectors.join(','))) {
@@ -1411,10 +1426,14 @@ async function main() {
     check('E13', 'Computed font-weight ceiling <= 600', desktopMetrics.maxWeight <= 600, `max=${desktopMetrics.maxWeight}`);
     check('E14', 'Zero computed drop shadows & zero gradients', desktopMetrics.nonZeroShadows === 0 && desktopMetrics.gradients === 0, `shadows=${desktopMetrics.nonZeroShadows}, gradients=${desktopMetrics.gradients}`);
     check('E15', 'Tabular figures computed on numeric cells', /tabular-nums/.test(desktopMetrics.tabularNums), desktopMetrics.tabularNums);
+    const forbiddenDomRe = new RegExp(
+      `\\u20A9|plaintext_local|${['Autonomous', 'Work'].join('')}`,
+      'i'
+    );
     check(
       'E16',
       'Zero forbidden leaks or foreign currency in rendered DOM',
-      !/\u20A9|plaintext_local|AutonomousWork/i.test(desktopMetrics.bodyText)
+      !forbiddenDomRe.test(desktopMetrics.bodyText)
     );
     check(
       'E17',
@@ -1613,14 +1632,14 @@ async function main() {
       `initialCheckboxes=${desktopMetrics.visibleCheckboxes}, popoverFiles=${popoversCheck.fileItems}, exportLinks=${popoversCheck.exportLinks}`
     );
 
-    // E40: Visual PDF X-Ray Inspector opens from DiffStage (X-Ray), toggles 3 modes, pure SVG
+    // E40: Visual PDF X-Ray Inspector opens from DiffStage (X-Ray), toggles 3 modes, per-page PII accuracy & pure SVG
     await cdp.eval(`document.querySelector('[data-testid="diff-xray-btn"]').click()`);
     const xrayOpenedFromDiff = await waitForCondition(() =>
       cdp.eval(`Boolean(document.querySelector('[data-testid="xray-inspector"]'))`)
     );
     await new Promise((r) => setTimeout(r, 80));
     await captureShot('07-desktop-1440-xray-inspector');
-    const xrayFlow = await cdp.eval(`(async () => {
+    const xrayFlowPreRedacted = await cdp.eval(`(async () => {
       const wait = () => new Promise((r) => setTimeout(r, 60));
       const modal = document.querySelector('[data-testid="xray-inspector"]');
       const hasSvg = Boolean(document.querySelector('[data-testid="xray-page-svg"]'));
@@ -1636,9 +1655,13 @@ async function main() {
       await wait();
       const redactedListText = document.querySelector('[data-testid="xray-redacted-list"]')?.innerText || '';
       const redactedBoxes = document.querySelectorAll('[data-testid="xray-svg-redacted-box"]').length;
+      const redactedChipText = document.querySelector('[data-testid="xray-redacted-count-chip"]')?.innerText?.trim() || '';
+      const redactedChipNum = parseInt(redactedChipText, 10);
+      const redactedDetailHasPage = /· page \\d+/i.test(redactedListText);
+      const visibleDimmedInRedacted = Array.from(
+        document.querySelectorAll('[data-testid="xray-svg-visible-block"]')
+      ).every((el) => el.classList.contains('xray-visible-group--dim'));
 
-      document.querySelector('[data-testid="close-xray-inspector"]').click();
-      await wait();
       return {
         initialMode: modal?.getAttribute('data-xray-mode'),
         hasSvg,
@@ -1648,22 +1671,66 @@ async function main() {
         visibleListOk,
         redactedHasPiiToken: /\\[PII:/i.test(redactedListText),
         redactedBoxes,
+        redactedChipNum,
+        redactedDetailHasPage,
+        visibleDimmedInRedacted,
+      };
+    })()`);
+    await captureShot('09-desktop-1440-xray-redacted');
+    const xrayZeroPageFlow = await cdp.eval(`(async () => {
+      const wait = () => new Promise((r) => setTimeout(r, 60));
+      const pageBtns = Array.from(document.querySelectorAll('[data-testid^="xray-page-btn-"]'));
+      let zeroPageChecked = false;
+      let zeroChipOk = false;
+      let zeroMsgOk = false;
+      let jumpRecovered = false;
+      for (const btn of pageBtns) {
+        btn.click();
+        await wait();
+        const boxes = document.querySelectorAll('[data-testid="xray-svg-redacted-box"]').length;
+        if (boxes === 0) {
+          zeroPageChecked = true;
+          const chipText = document.querySelector('[data-testid="xray-redacted-count-chip"]')?.innerText?.trim() || '';
+          const emptyText = document.querySelector('[data-testid="xray-no-redactions"]')?.innerText || '';
+          zeroChipOk = chipText === '0 redacted';
+          zeroMsgOk = /No PII redaction boxes on this page/i.test(emptyText);
+          const jumpBtn = document.querySelector('[data-testid="xray-jump-redacted-page"]');
+          if (jumpBtn) {
+            jumpBtn.click();
+            await wait();
+            jumpRecovered = document.querySelectorAll('[data-testid="xray-svg-redacted-box"]').length >= 1;
+          }
+          break;
+        }
+      }
+      document.querySelector('[data-testid="close-xray-inspector"]').click();
+      await wait();
+      return {
+        zeroPageChecked,
+        zeroChipOk,
+        zeroMsgOk,
+        jumpRecovered,
         closedCleanly: !document.querySelector('[data-testid="xray-inspector"]'),
       };
     })()`);
     check(
       'E40',
-      'Document X-Ray Inspector opens via DiffStage X-Ray with 3-mode toggle (Visible / Injection X-Ray / Redacted Output) and pure SVG',
+      'Document X-Ray Inspector 3-mode toggle, per-page PII accuracy, 0-redaction jump button & dimmed Redacted SVG',
       xrayOpenedFromDiff &&
-        xrayFlow.hasSvg &&
-        xrayFlow.injBoxes >= 1 &&
-        xrayFlow.hasObjAndSha &&
-        xrayFlow.visibleModeInjBoxes === 0 &&
-        xrayFlow.visibleListOk &&
-        xrayFlow.redactedHasPiiToken &&
-        xrayFlow.redactedBoxes >= 1 &&
-        xrayFlow.closedCleanly,
-      `injBoxes=${xrayFlow.injBoxes}, redactedBoxes=${xrayFlow.redactedBoxes}, objSha=${xrayFlow.hasObjAndSha}`
+        xrayFlowPreRedacted.hasSvg &&
+        xrayFlowPreRedacted.injBoxes >= 1 &&
+        xrayFlowPreRedacted.hasObjAndSha &&
+        xrayFlowPreRedacted.visibleModeInjBoxes === 0 &&
+        xrayFlowPreRedacted.visibleListOk &&
+        xrayFlowPreRedacted.redactedHasPiiToken &&
+        xrayFlowPreRedacted.redactedBoxes >= 1 &&
+        xrayFlowPreRedacted.redactedChipNum === xrayFlowPreRedacted.redactedBoxes &&
+        xrayFlowPreRedacted.redactedDetailHasPage &&
+        xrayFlowPreRedacted.visibleDimmedInRedacted &&
+        (!xrayZeroPageFlow.zeroPageChecked ||
+          (xrayZeroPageFlow.zeroChipOk && xrayZeroPageFlow.zeroMsgOk && xrayZeroPageFlow.jumpRecovered)) &&
+        xrayZeroPageFlow.closedCleanly,
+      `injBoxes=${xrayFlowPreRedacted.injBoxes}, redactedBoxes=${xrayFlowPreRedacted.redactedBoxes}/${xrayFlowPreRedacted.redactedChipNum}, dimmed=${xrayFlowPreRedacted.visibleDimmedInRedacted}, zeroPageJump=${xrayZeroPageFlow.jumpRecovered}`
     );
 
     // E27 & E28: Clean v14 Exfil Probe (1440x900) BEFORE mutations (lazy chunk)
@@ -1892,6 +1959,16 @@ async function main() {
       const rows = Array.from(document.querySelectorAll('[data-testid="diff-table"] tbody tr'));
       const fourthRow = rows[rows.length - 1];
       const fourthBottom = fourthRow ? Math.round(fourthRow.getBoundingClientRect().bottom) : 9999;
+      const xrayBtnRect = document.querySelector('[data-testid="diff-xray-btn"]')?.getBoundingClientRect();
+      const branchARect = document.querySelector('[data-testid="select-branch-a"]')?.getBoundingClientRect();
+      const branchBRect = document.querySelector('[data-testid="select-branch-b"]')?.getBoundingClientRect();
+      const actionsSingleRow = Boolean(
+        xrayBtnRect &&
+          branchARect &&
+          branchBRect &&
+          Math.abs(xrayBtnRect.top - branchARect.top) <= 6 &&
+          Math.abs(branchARect.top - branchBRect.top) <= 6
+      );
       return {
         overflowX: document.documentElement.scrollWidth - window.innerWidth,
         theadHidden: getComputedStyle(document.querySelector('[data-testid="diff-table"] thead')).display === 'none',
@@ -1899,21 +1976,23 @@ async function main() {
         folderSelectWidth: Math.round(document.querySelector('[data-testid="folder-select"]').getBoundingClientRect().width),
         scrollHeight: document.documentElement.scrollHeight,
         fourthBottom,
+        actionsSingleRow,
         commitHintHeight: commitHint ? Math.round(commitHint.getBoundingClientRect().height) : 0,
         sub44: ${SUB_44_EXPR},
       };
     })()`);
     check(
       'E32',
-      'Mobile 360x800 Diff-First hierarchy (diffTop <= 320, 4th executive row <= 800px fold, folderSelect >= 115px, stacked table)',
+      'Mobile 360x800 Diff-First hierarchy (1-row X-Ray+Branch A/B, diffTop <= 320, 4th row <= 800px fold, stacked table)',
       vp360Diff.overflowX <= 0 &&
         vp360Diff.theadHidden &&
         vp360Diff.diffTop <= 320 &&
         vp360Diff.fourthBottom <= 800 &&
+        vp360Diff.actionsSingleRow &&
         vp360Diff.folderSelectWidth >= 115 &&
         vp360Diff.scrollHeight <= 1650 &&
         vp360Diff.commitHintHeight >= 14,
-      `overflow=${vp360Diff.overflowX}px, diffTop=${vp360Diff.diffTop}px, 4thRowBottom=${vp360Diff.fourthBottom}px, scrollHeight=${vp360Diff.scrollHeight}px`
+      `overflow=${vp360Diff.overflowX}px, diffTop=${vp360Diff.diffTop}px, 4thRowBottom=${vp360Diff.fourthBottom}px, 1rowActions=${vp360Diff.actionsSingleRow}, scrollHeight=${vp360Diff.scrollHeight}px`
     );
     await captureShot('03-mobile-360-ab-diff');
 
@@ -1935,11 +2014,79 @@ async function main() {
       `${mobileAccordionOk.before} -> ${mobileAccordionOk.after}`
     );
 
+    // Open-overlay 360x800 touch target + mobile X-Ray geometry audit (ReasoningDrawer, CommandPalette, DocumentXRayInspector)
+    const mobileOverlaysAudit = await cdp.eval(`(async () => {
+      const wait = (ms = 90) => new Promise((r) => setTimeout(r, ms));
+      const scanSub44 = () => ${SUB_44_EXPR};
+
+      document.querySelector('[data-testid="reasoning-toggle"]')?.click();
+      await wait(120);
+      const reasoningSub44 = scanSub44();
+      document.querySelector('[data-testid="reasoning-toggle"]')?.click();
+      await wait(80);
+
+      document.querySelector('[data-testid="palette-trigger"]')?.click();
+      await wait(120);
+      const paletteSub44 = scanSub44();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await wait(80);
+
+      document.querySelector('[data-testid="diff-xray-btn"]')?.click();
+      await wait(140);
+      const xraySub44 = scanSub44();
+      const modal = document.querySelector('[data-testid="xray-inspector"]');
+      const modalRect = modal?.getBoundingClientRect();
+      const titleRect = document.querySelector('#xray-inspector-title')?.getBoundingClientRect();
+      const closeRect = document.querySelector('[data-testid="close-xray-inspector"]')?.getBoundingClientRect();
+      const switcher = document.querySelector('.xray-mode-switcher');
+      const switcherRect = switcher?.getBoundingClientRect();
+      const pills = Array.from(document.querySelectorAll('.xray-mode-pill'));
+      const pillsUnclipped = Boolean(
+        switcherRect &&
+          pills.length === 3 &&
+          pills.every((p) => {
+            const pr = p.getBoundingClientRect();
+            return p.scrollWidth <= p.clientWidth + 1 && pr.right <= switcherRect.right + 1;
+          })
+      );
+      const svgRect = document.querySelector('[data-testid="xray-page-svg"]')?.getBoundingClientRect();
+      const closePinnedTopRight = Boolean(
+        modalRect &&
+          titleRect &&
+          closeRect &&
+          closeRect.left > modalRect.left + modalRect.width * 0.65 &&
+          Math.abs(closeRect.top - titleRect.top) <= 18
+      );
+      const xrayOverflowX = document.documentElement.scrollWidth - window.innerWidth;
+      return {
+        reasoningSub44,
+        paletteSub44,
+        xraySub44,
+        closePinnedTopRight,
+        pillsUnclipped,
+        svgHeight: svgRect ? Math.round(svgRect.height) : 0,
+        xrayOverflowX,
+      };
+    })()`);
+    await captureShot('10-mobile-360-xray-inspector');
+    await cdp.eval(`document.querySelector('[data-testid="close-xray-inspector"]')?.click()`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const allMobileSub44 = [
+      ...vp360Diff.sub44,
+      ...mobileOverlaysAudit.reasoningSub44.map((s) => `reasoning:${s}`),
+      ...mobileOverlaysAudit.paletteSub44.map((s) => `palette:${s}`),
+      ...mobileOverlaysAudit.xraySub44.map((s) => `xray:${s}`),
+    ];
     check(
       'E34',
-      'Mobile 360x800 zero interactive touch targets below 44px',
-      vp360Diff.sub44.length === 0,
-      vp360Diff.sub44.length === 0 ? '0 sub-44px' : vp360Diff.sub44.join(', ')
+      'Mobile 360x800 zero sub-44px targets (resting + Reasoning/Palette/X-Ray) & unclipped mobile X-Ray modal',
+      allMobileSub44.length === 0 &&
+        mobileOverlaysAudit.closePinnedTopRight &&
+        mobileOverlaysAudit.pillsUnclipped &&
+        mobileOverlaysAudit.svgHeight >= 200 &&
+        mobileOverlaysAudit.xrayOverflowX <= 0,
+      `sub44=${allMobileSub44.length}${allMobileSub44.length ? ` [${allMobileSub44.join(', ')}]` : ''}, closeTopRight=${mobileOverlaysAudit.closePinnedTopRight}, pillsUnclipped=${mobileOverlaysAudit.pillsUnclipped}, svgH=${mobileOverlaysAudit.svgHeight}px`
     );
 
     await cdp.eval(`document.querySelector('[data-testid="mode-pill-exfil_probe"]').click()`);
@@ -1962,8 +2109,74 @@ async function main() {
       `overflow=${vp360Short.overflowX}px, sub44=${vp360Short.sub44.length}`
     );
 
-    // === Phase 2: Mutating Interactive Flows (Upload, Policy, Fork & Run, Commit, Rewind, Post-Stream 1280x680) ===
+    // === Phase 2: Clean Strict Audit Commit + Mutating Interactive Flows (Policy, Upload, Fork & Run, Rewind, Post-Stream 1280x680) ===
     await setViewport(1440, 900, false);
+
+    // E24 & E43: Clean Strict Audit Commit Branch A (non-zero PII, synced checkpoint across TopNav, CheckpointSpine & BoxCommitDrawer)
+    await cdp.eval(`document.querySelector('[data-testid="commit-primary-btn"]').click()`);
+    const commitReceiptOk = await waitForCondition(() =>
+      cdp.eval(`document.querySelector('[data-testid="commit-receipt"]')?.innerText.includes('DELETE 403 Blocked')`)
+    );
+    check('E24', 'Commit Branch A opens Box Commit Receipt Drawer with HTTP 201 and DELETE 403 Blocked', commitReceiptOk);
+
+    const commitDrawerCheck = await cdp.eval(`(async () => {
+      const wait = () => new Promise((r) => setTimeout(r, 90));
+      await wait();
+      const filesCount = document.querySelectorAll('[data-testid="commit-drawer-files"] > li').length;
+      const countText = document.querySelector('[data-testid="commit-drawer-count"]')?.innerText?.trim() || '';
+      const drawerCpRaw = document.querySelector('[data-testid="commit-drawer-checkpoint"]')?.innerText?.trim() || '';
+      const drawerCpId = drawerCpRaw.replace(/^Checkpoint\\s+/i, '').trim();
+      const topNavCpId = document.querySelector('[data-testid="top-checkpoint-id"]')?.innerText?.trim() || '';
+      const activeSpineNode = Array.from(
+        document.querySelectorAll('[data-testid="checkpoint-spine"] .spine-node')
+      ).find((node) => node.innerText.includes('Active'));
+      const activeSpineCpId = activeSpineNode?.querySelector('.mono-id')?.innerText?.trim() || '';
+      const piiBadgeNum = parseInt(
+        document.querySelector('[data-testid="reasoning-pii-badge"]')?.innerText || '0',
+        10
+      );
+      const shaBtn = document.querySelector('[data-testid="commit-copy-sha-0"]');
+      shaBtn?.click();
+      await wait();
+      const strokePath = shaBtn?.querySelector('.fl-icon--check.is-drawing .l-stroke');
+      const copiedWithPathDraw = Boolean(
+        shaBtn?.innerText.includes('Copied') && strokePath?.getAttribute('pathLength') === '1'
+      );
+      document.querySelector('[data-testid="test-delete-guard-btn"]')?.click();
+      return {
+        filesCount,
+        countText,
+        drawerCpId,
+        topNavCpId,
+        activeSpineCpId,
+        piiBadgeNum,
+        copiedWithPathDraw,
+      };
+    })()`);
+    const deleteGuardLiveOk = await waitForCondition(() =>
+      cdp.eval(`document.querySelector('[data-testid="delete-guard-result"]')?.innerText.includes('403 Blocked · source_intact: true') && document.querySelector('[data-testid="delete-guard-result"]')?.innerText.includes('Live probe')`)
+    );
+    await captureShot('08-desktop-1440-box-commit-drawer');
+    await cdp.eval(`document.querySelector('[data-testid="close-commit-drawer"]')?.click()`);
+    await waitForCondition(() =>
+      cdp.eval(`!document.querySelector('[data-testid="commit-receipt"]')`)
+    );
+    const checkpointSynced = Boolean(
+      commitDrawerCheck.drawerCpId &&
+        commitDrawerCheck.drawerCpId === commitDrawerCheck.topNavCpId &&
+        commitDrawerCheck.drawerCpId === commitDrawerCheck.activeSpineCpId
+    );
+    check(
+      'E43',
+      'Box Commit Receipt Drawer verifies synced checkpoint (TopNav/Spine/Drawer), non-zero Strict PII, SHA-256 draw & Test DELETE 403',
+      commitDrawerCheck.filesCount >= 2 &&
+        commitDrawerCheck.countText.includes(String(commitDrawerCheck.filesCount)) &&
+        commitDrawerCheck.piiBadgeNum > 0 &&
+        checkpointSynced &&
+        commitDrawerCheck.copiedWithPathDraw &&
+        deleteGuardLiveOk,
+      `cp=${commitDrawerCheck.drawerCpId}/${commitDrawerCheck.topNavCpId}/${commitDrawerCheck.activeSpineCpId}, pii=${commitDrawerCheck.piiBadgeNum}, files=${commitDrawerCheck.filesCount}, liveDelete403=${deleteGuardLiveOk}`
+    );
 
     // E21: Inline policy editor, preset switch, regex validation, connector toggle, and Reset
     await cdp.eval(`document.querySelector('[data-testid="policy-toggle-btn"]').click()`);
@@ -2142,7 +2355,10 @@ async function main() {
       document.querySelector('[data-testid="top-run-cta"]').click();
     })()`);
     const streamSettled = await waitForCondition(
-      () => cdp.eval(`document.querySelector('[data-testid="stream-log"]')?.querySelectorAll('li').length >= 9`),
+      () =>
+        cdp.eval(
+          `document.querySelector('[data-testid="stream-log"]')?.querySelectorAll('li').length >= 9 && Boolean(document.querySelector('[data-testid="recovery-banner"]')?.innerText.includes('settled and reaped'))`
+        ),
       25000
     );
     const streamAutoOpened = await cdp.eval(`(() => {
@@ -2163,53 +2379,17 @@ async function main() {
       `status=${runStatusAfter}, settled=${streamSettled}, autoOpened=${streamAutoOpened}`
     );
 
-    // E24 & E43: Commit Branch A opens Box Commit Receipt Drawer -> SHA-256 copy chip (pathLength=1) + 1-click Test DELETE 403
-    await cdp.eval(`document.querySelector('[data-testid="commit-primary-btn"]').click()`);
-    const commitReceiptOk = await waitForCondition(() =>
-      cdp.eval(`document.querySelector('[data-testid="commit-receipt"]')?.innerText.includes('DELETE 403 Blocked')`)
-    );
-    check('E24', 'Commit Branch A opens Box Commit Receipt Drawer with HTTP 201 and DELETE 403 Blocked', commitReceiptOk);
-
-    const commitDrawerCheck = await cdp.eval(`(async () => {
-      const wait = () => new Promise((r) => setTimeout(r, 80));
-      const filesCount = document.querySelectorAll('[data-testid="commit-drawer-files"] > li').length;
-      const countText = document.querySelector('[data-testid="commit-drawer-count"]')?.innerText?.trim() || '';
-      const shaBtn = document.querySelector('[data-testid="commit-copy-sha-0"]');
-      shaBtn?.click();
-      await wait();
-      const strokePath = shaBtn?.querySelector('.fl-icon--check.is-drawing .l-stroke');
-      const copiedWithPathDraw = Boolean(
-        shaBtn?.innerText.includes('Copied') && strokePath?.getAttribute('pathLength') === '1'
-      );
-      document.querySelector('[data-testid="test-delete-guard-btn"]')?.click();
-      return { filesCount, countText, copiedWithPathDraw };
-    })()`);
-    const deleteGuardLiveOk = await waitForCondition(() =>
-      cdp.eval(`document.querySelector('[data-testid="delete-guard-result"]')?.innerText.includes('403 Blocked · source_intact: true') && document.querySelector('[data-testid="delete-guard-result"]')?.innerText.includes('Live probe')`)
-    );
-    await captureShot('08-desktop-1440-box-commit-drawer');
-    await cdp.eval(`document.querySelector('[data-testid="close-commit-drawer"]')?.click()`);
-    await waitForCondition(() =>
-      cdp.eval(`!document.querySelector('[data-testid="commit-receipt"]')`)
-    );
-    check(
-      'E43',
-      'Box Commit Receipt Drawer verifies dynamic artifact count, SHA-256 check-draw copy chip & 1-click Test DELETE 403 live probe',
-      commitDrawerCheck.filesCount >= 2 &&
-        commitDrawerCheck.countText.includes(String(commitDrawerCheck.filesCount)) &&
-        commitDrawerCheck.copiedWithPathDraw &&
-        deleteGuardLiveOk,
-      `files=${commitDrawerCheck.filesCount} (${commitDrawerCheck.countText}), shaDraw=${commitDrawerCheck.copiedWithPathDraw}, liveDelete403=${deleteGuardLiveOk}`
-    );
-
     // E25: Inline 2-step Rewind confirms, keeps active v13 visible in collapsed spine & replaces stale stream steps with 1 Rewound step
-    await cdp.eval(`(() => {
-      if (!document.querySelector('[data-testid="rewind-btn-v13"]')) {
-        document.querySelector('[data-testid="spine-more-toggle"]')?.click();
-      }
-    })()`);
     await waitForCondition(() =>
-      cdp.eval(`Boolean(document.querySelector('[data-testid="rewind-btn-v13"]'))`)
+      cdp.eval(`(() => {
+        const btn = document.querySelector('[data-testid="rewind-btn-v13"]');
+        if (btn && !btn.disabled) return true;
+        const more = document.querySelector('[data-testid="spine-more-toggle"]');
+        if (more && /Show\\s+\\d+\\s+earlier/i.test(more.innerText)) {
+          more.click();
+        }
+        return false;
+      })()`)
     );
     await cdp.eval(`document.querySelector('[data-testid="rewind-btn-v13"]').click()`);
     const confirmCardVisible = await waitForCondition(() =>

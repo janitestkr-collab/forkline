@@ -324,6 +324,7 @@ export interface RunRecord {
   status: 'running' | 'completed' | 'ready_to_commit' | 'committed' | 'error' | string;
   box_folder_id: string;
   checkpoint_before?: string;
+  checkpoint_after?: string;
   checkpoint_id?: string;
   fork_name: string;
   orchestrator_tier?: string;
@@ -331,6 +332,7 @@ export interface RunRecord {
   duration_ms: number;
   estimated_cost_usd?: number;
   commit_artifact_count?: number;
+  commit_artifact_counts?: Partial<Record<'a' | 'b', number>>;
   policy_a: PolicyConfig;
   policy_b: PolicyConfig | null;
   preflight: PreflightReport;

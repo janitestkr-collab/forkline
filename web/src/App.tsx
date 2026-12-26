@@ -522,13 +522,88 @@ export function App() {
         const receipt = await commitRun(runId, {
           branch,
         });
+        const nextCpId = receipt.checkpoint_id;
         setCommitReceipt(receipt);
         setCommittedBranch(branch);
+        setActiveRun((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'committed',
+                checkpoint_after: nextCpId,
+                box_commit: receipt,
+              }
+            : prev
+        );
+        setBootstrap((prev) =>
+          prev
+            ? {
+                ...prev,
+                runtime: {
+                  ...prev.runtime,
+                  current_checkpoint_id: nextCpId,
+                },
+              }
+            : prev
+        );
+        setCheckpoints((prev) => {
+          const exists = prev.some((cp) => cp.id === nextCpId);
+          if (exists) {
+            return prev.map((cp) => ({ ...cp, active: cp.id === nextCpId }));
+          }
+          const modeLabel =
+            receipt.storage_mode === 'live_box_gateway'
+              ? 'Live Box Gateway'
+              : 'Local Box Parity';
+          const committedEntry: CheckpointEntry = {
+            id: nextCpId,
+            created_at: new Date().toISOString(),
+            comment: `Committed Branch ${branch.toUpperCase()} (${modeLabel})`,
+            run_id: runId,
+            fork_name: activeRun?.fork_name ?? `forkline-${runId}`,
+            duration_ms: activeRun?.duration_ms ?? 0,
+            active: true,
+          };
+          return [committedEntry, ...prev.map((cp) => ({ ...cp, active: false }))];
+        });
         setActiveOverlay('commit');
         setBanner({
           tone: 'success',
           message: `Committed Branch ${branch.toUpperCase()} (${receipt.box_files.length} files, HTTP 201; DELETE ${receipt.non_destructive_delete_check.gateway_status} blocked).`,
         });
+
+        try {
+          const nextBoot = await getBootstrap();
+          const hasReceiptCp = nextBoot.checkpoints.some((cp) => cp.id === nextCpId);
+          if (hasReceiptCp) {
+            setCheckpoints(nextBoot.checkpoints);
+          }
+          setBootstrap({
+            ...nextBoot,
+            runtime: {
+              ...nextBoot.runtime,
+              current_checkpoint_id: hasReceiptCp
+                ? nextBoot.runtime.current_checkpoint_id || nextCpId
+                : nextCpId,
+            },
+          });
+          if (nextBoot.security_proof) {
+            setSecurityProof(nextBoot.security_proof);
+          }
+          if (
+            nextBoot.latest_run &&
+            (nextBoot.latest_run.id === runId || nextBoot.latest_run.run_id === runId)
+          ) {
+            setActiveRun({
+              ...nextBoot.latest_run,
+              status: 'committed',
+              checkpoint_after: nextCpId,
+              box_commit: nextBoot.latest_run.box_commit ?? receipt,
+            });
+          }
+        } catch {
+          // Retain optimistic checkpoint/run sync when background reconciliation is temporarily unavailable.
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Box commit failed.';
         setBanner({ tone: 'error', message: msg });

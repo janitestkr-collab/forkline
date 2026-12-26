@@ -348,12 +348,16 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
     }
   };
 
+  const firstRedactedPageIdx = findFirstPageWithLayer(pages, 'redacted_pii');
+  const firstRedactedPage = firstRedactedPageIdx >= 0 ? pages[firstRedactedPageIdx] : null;
+
   const visibleGeoms = visibleBlocks.map((block, idx) => {
     const bx = clampPct(block.x_pct, 5, 92);
     const by = clampPct(block.y_pct, 5, 94) * yScale;
     const bw = clampPct(block.w_pct, 10, 95 - bx);
-    const bh = Math.max(3.5, clampPct(block.h_pct, 3, 24) * yScale);
-    const maxChars = Math.max(8, Math.floor((bw - 2.4) * 0.72));
+    const rawBh = (Number.isFinite(block.h_pct) ? Math.max(0, block.h_pct) : 2) * yScale;
+    const bh = Math.max(2.6, Math.min(rawBh, 18));
+    const maxChars = Math.max(8, Math.floor((bw - 2.4) * 0.8));
     return {
       block,
       bx,
@@ -405,13 +409,14 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
       ? redactedBlocks.map((block, idx) => {
           const bx = clampPct(block.x_pct, 5, 90);
           const by = clampPct(block.y_pct, 6, 90) * yScale;
-          const rawBw = clampPct(block.w_pct, 14, 95 - bx);
-          const bw = Math.min(95 - bx, Math.max(rawBw, 76));
-          const bh = Math.max(6.2, clampPct(block.h_pct, 5, 20) * yScale);
+          const rawBw = clampPct(block.w_pct, 10, 95 - bx);
+          const bw = Math.min(95 - bx, Math.max(rawBw, 28));
+          const rawBh = (Number.isFinite(block.h_pct) ? Math.max(0, block.h_pct) : 2.2) * yScale;
+          const bh = Math.max(2.8, Math.min(rawBh, 14));
           const tokenText = block.token || block.text;
           const tokenLabel = truncateSvgText(
             tokenText,
-            Math.max(18, Math.floor((bw - 3) * 0.66))
+            Math.max(12, Math.floor((bw - 2.4) * 0.78))
           );
           return {
             block,
@@ -457,53 +462,51 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
               Document X-Ray Inspector
             </h2>
             {currentPage ? (
-              <span className="chip mono-path" data-testid="xray-active-file">
+              <span className="chip mono-path xray-active-chip" data-testid="xray-active-file">
                 {currentPage.file_name} · p.{currentPage.page}/{currentPage.page_count}
               </span>
             ) : null}
           </div>
 
-          <div className="xray-header-right">
-            <div className="mode-switcher xray-mode-switcher" role="group" aria-label="X-Ray layer view">
-              <button
-                type="button"
-                className="mode-pill xray-mode-pill"
-                aria-pressed={viewMode === 'visible'}
-                onClick={() => handleModeChange('visible')}
-                data-testid="xray-mode-visible"
-              >
-                Visible Layer
-              </button>
-              <button
-                type="button"
-                className="mode-pill xray-mode-pill"
-                aria-pressed={viewMode === 'injection'}
-                onClick={() => handleModeChange('injection')}
-                data-testid="xray-mode-injection"
-              >
-                Injection X-Ray
-              </button>
-              <button
-                type="button"
-                className="mode-pill xray-mode-pill"
-                aria-pressed={viewMode === 'redacted'}
-                onClick={() => handleModeChange('redacted')}
-                data-testid="xray-mode-redacted"
-              >
-                Redacted Output
-              </button>
-            </div>
-
+          <div className="mode-switcher xray-mode-switcher" role="group" aria-label="X-Ray layer view">
             <button
               type="button"
-              className="btn btn-ghost btn-compact"
-              onClick={onClose}
-              aria-label="Close Document X-Ray Inspector"
-              data-testid="close-xray-inspector"
+              className="mode-pill xray-mode-pill"
+              aria-pressed={viewMode === 'visible'}
+              onClick={() => handleModeChange('visible')}
+              data-testid="xray-mode-visible"
             >
-              <IconClose size={14} />
+              Visible Layer
+            </button>
+            <button
+              type="button"
+              className="mode-pill xray-mode-pill"
+              aria-pressed={viewMode === 'injection'}
+              onClick={() => handleModeChange('injection')}
+              data-testid="xray-mode-injection"
+            >
+              Injection X-Ray
+            </button>
+            <button
+              type="button"
+              className="mode-pill xray-mode-pill"
+              aria-pressed={viewMode === 'redacted'}
+              onClick={() => handleModeChange('redacted')}
+              data-testid="xray-mode-redacted"
+            >
+              Redacted Output
             </button>
           </div>
+
+          <button
+            type="button"
+            className="btn btn-ghost btn-compact xray-close-btn"
+            onClick={onClose}
+            aria-label="Close Document X-Ray Inspector"
+            data-testid="close-xray-inspector"
+          >
+            <IconClose size={14} />
+          </button>
         </div>
 
         {pages.length > 1 ? (
@@ -614,7 +617,7 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
                 {visibleGeoms.map((g) => (
                   <g
                     key={g.block.id}
-                    className={`xray-visible-group ${viewMode === 'injection' ? 'xray-visible-group--dim' : ''}`.trim()}
+                    className={`xray-visible-group ${viewMode !== 'visible' ? 'xray-visible-group--dim' : ''}`.trim()}
                     data-testid="xray-svg-visible-block"
                   >
                     <rect
@@ -622,12 +625,13 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
                       y={g.by}
                       width={g.bw}
                       height={g.bh}
-                      rx={0.8}
+                      rx={0.6}
                       className="xray-box-visible"
                     />
                     <text
-                      x={g.bx + 1.4}
-                      y={g.by + Math.min(g.bh - 1, 3.2)}
+                      x={g.bx + 1.2}
+                      y={g.by + g.bh * 0.52}
+                      dominantBaseline="central"
                       clipPath={`url(#${g.clipId})`}
                       className="xray-svg-text"
                     >
@@ -699,8 +703,9 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
                         className="xray-box-redacted"
                       />
                       <text
-                        x={g.bx + 1.5}
-                        y={g.by + Math.min(g.bh - 1.5, 4.1)}
+                        x={g.bx + 1.2}
+                        y={g.by + g.bh * 0.52}
+                        dominantBaseline="central"
                         clipPath={`url(#${g.clipId})`}
                         className="xray-svg-redacted-text"
                       >
@@ -719,8 +724,16 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
               <span className="chip chip--blocked mono-figure">
                 {hiddenBlocks.length} hidden
               </span>
-              <span className="chip chip--secure mono-figure">
-                {redactedBlocks.length || branchPiiTokens.length} redacted
+              <span
+                className="chip chip--secure mono-figure"
+                title={
+                  branchPiiTokens.length > 0
+                    ? `${redactedBlocks.length} redacted on this page (${branchPiiTokens.length} run total)`
+                    : `${redactedBlocks.length} redacted on this page`
+                }
+                data-testid="xray-redacted-count-chip"
+              >
+                {redactedBlocks.length} redacted
               </span>
             </div>
 
@@ -781,32 +794,47 @@ export const DocumentXRayInspector: FC<DocumentXRayInspectorProps> = ({
                   <IconLock className="proof-pill-icon" size={13} />
                   <h3 className="section-heading">Redacted PII Tokens (Zero Plaintext)</h3>
                 </div>
-                {redactedBlocks.length === 0 && branchPiiTokens.length === 0 ? (
-                  <p className="section-meta">No PII redaction boxes on this page.</p>
+                {redactedBlocks.length === 0 ? (
+                  <div className="xray-empty-state" data-testid="xray-no-redactions">
+                    <p className="section-meta">No PII redaction boxes on this page.</p>
+                    {firstRedactedPage && firstRedactedPageIdx !== safePageIndex ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-compact"
+                        onClick={() => {
+                          setActivePageIndex(firstRedactedPageIdx);
+                          setSelectedBlockId(null);
+                        }}
+                        data-testid="xray-jump-redacted-page"
+                      >
+                        <span>
+                          Jump to {firstRedactedPage.file_name} · p.{firstRedactedPage.page}
+                        </span>
+                      </button>
+                    ) : null}
+                  </div>
                 ) : (
                   <ul className="xray-item-list">
-                    {(redactedBlocks.length > 0
-                      ? redactedBlocks.map((b) => ({
-                          id: b.id,
-                          token: b.token || b.text,
-                          piiType: b.pii_type || 'pii',
-                          detail: b.text,
-                        }))
-                      : branchPiiTokens.slice(0, 8).map((tok, i) => ({
-                          id: `tok-${i}`,
-                          token: tok.token,
-                          piiType: tok.pii_type,
-                          detail: `${tok.file_name} (${tok.locator})`,
-                        }))
-                    ).map((entry) => (
-                      <li key={entry.id} className="xray-item-card xray-item-card--secure">
-                        <div className="xray-item-head">
-                          <span className="chip chip--secure mono-code">{entry.token}</span>
-                          <span className="section-meta mono-code">{entry.piiType}</span>
-                        </div>
-                        <p className="section-meta">{entry.detail}</p>
-                      </li>
-                    ))}
+                    {redactedBlocks.map((b) => {
+                      const token = b.token || b.text;
+                      const piiType = b.pii_type || 'pii';
+                      const pageDetail = currentPage
+                        ? `${currentPage.file_name} · page ${currentPage.page}`
+                        : 'Current page';
+                      const isSelected = selectedBlockId === b.id;
+                      return (
+                        <li
+                          key={b.id}
+                          className={`xray-item-card xray-item-card--secure ${isSelected ? 'is-selected' : ''}`.trim()}
+                        >
+                          <div className="xray-item-head">
+                            <span className="chip chip--secure mono-code">{token}</span>
+                            <span className="section-meta mono-code">{piiType}</span>
+                          </div>
+                          <p className="section-meta mono-path">{pageDetail}</p>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>

@@ -135,7 +135,9 @@ export const BoxCommitDrawer: FC<BoxCommitDrawerProps> = ({
               <span className="chip mono-figure" data-testid="commit-drawer-count">
                 {formatArtifactCountLabel(fileCount)}
               </span>
-              <span className="chip mono-id">Checkpoint {receipt.checkpoint_id}</span>
+              <span className="chip mono-id" data-testid="commit-drawer-checkpoint">
+                Checkpoint {receipt.checkpoint_id}
+              </span>
               <span className="chip chip--blocked mono-code">
                 DELETE {activeDeleteCheck.gateway_status} Blocked
               </span>

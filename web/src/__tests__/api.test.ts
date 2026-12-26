@@ -95,6 +95,13 @@ describe('format helpers', () => {
     const runWithCount = { commit_artifact_count: 4 } as unknown as RunRecord;
     expect(computeCommitArtifactCount(runWithCount, 'a')).toBe(4);
 
+    const runWithPerBranchCounts = {
+      commit_artifact_count: 4,
+      commit_artifact_counts: { a: 4, b: 3 },
+    } as unknown as RunRecord;
+    expect(computeCommitArtifactCount(runWithPerBranchCounts, 'a')).toBe(4);
+    expect(computeCommitArtifactCount(runWithPerBranchCounts, 'b')).toBe(3);
+
     const runWithArtifacts = {
       artifacts: {
         redacted_pdfs: [{ source_name: 'a.pdf', redacted_name: 'a.red.pdf', rel_path: 'a.red.pdf', tokens_replaced: 2, sha256: '1' }],
