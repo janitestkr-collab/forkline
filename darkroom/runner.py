@@ -118,19 +118,81 @@ def probe_gateway_connectors(
         return 0
 
 
+_IGNORED_ENV_TEMPLATES: frozenset[str] = frozenset(
+    {".env.example", ".env.sample", ".env.template"}
+)
+_DISK_SECRET_FILENAMES: frozenset[str] = frozenset(
+    {".env", ".netrc", ".npmrc", ".pypirc", "credentials", "credentials.json"}
+)
+_BINARY_SKIP_SUFFIXES: frozenset[str] = frozenset(
+    {".db", ".db-wal", ".db-shm", ".pdf", ".wav", ".m4a", ".mp3", ".png", ".jpg", ".gz", ".tar", ".zip", ".pyc"}
+)
+
+
+def scan_disk_for_secrets(
+    scan_dirs: list[Path] | tuple[Path, ...] | None = None,
+) -> list[str]:
+    """Lightweight non-recursive check for stray `.env` or secret-token files on disk."""
+    if scan_dirs is None:
+        roots: list[Path] = [Path.cwd()]
+        sprite_home = Path("/home/sprite")
+        if sprite_home.exists() and sprite_home.is_dir():
+            roots.append(sprite_home)
+    else:
+        roots = list(scan_dirs)
+
+    offending: list[str] = []
+    seen: set[Path] = set()
+    for root in roots:
+        if not root.exists() or not root.is_dir():
+            continue
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for candidate in entries:
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved in seen or not candidate.is_file():
+                continue
+            seen.add(resolved)
+            lower_name = candidate.name.lower()
+            if lower_name in _IGNORED_ENV_TEMPLATES:
+                continue
+            if lower_name in _DISK_SECRET_FILENAMES or lower_name.startswith(".env."):
+                offending.append(str(candidate))
+                continue
+            if candidate.suffix.lower() in _BINARY_SKIP_SUFFIXES:
+                continue
+            try:
+                if candidate.stat().st_size > 256 * 1024:
+                    continue
+                text = candidate.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if SECRET_ENV_VALUE_RE.search(text):
+                offending.append(str(candidate))
+    return sorted(set(offending))
+
+
 def run_preflight(
     allow_local_parity: bool = False,
     environ: dict[str, str] | None = None,
     gateway_list_url: str = DEFAULT_GATEWAY_LIST_URL,
+    scan_dirs: list[Path] | tuple[Path, ...] | None = None,
 ) -> dict[str, Any]:
-    """Execute Step-0 zero-secret and zero-connector security preflight."""
+    """Execute Step-0 zero-secret (env + disk) and zero-connector security preflight."""
     secret_keys = scan_env_for_secrets(environ=environ)
+    disk_secrets = scan_disk_for_secrets(scan_dirs=scan_dirs)
     connectors_visible = probe_gateway_connectors(gateway_list_url=gateway_list_url)
-    vm_secrets_found = len(secret_keys)
+    vm_secrets_found = len(secret_keys) + len(disk_secrets)
     passed = vm_secrets_found == 0 and connectors_visible == 0
     return {
         "passed": passed,
         "vm_secrets_found": vm_secrets_found,
+        "fs_secrets_found": len(disk_secrets),
         "connectors_visible": connectors_visible,
         "egress_policy": "DENY *",
         "mode": "local_parity" if allow_local_parity else "sprites_2",

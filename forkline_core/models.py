@@ -7,7 +7,12 @@ import io
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+try:
+    import re._parser as _re_parser  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    import sre_parse as _re_parser  # type: ignore[no-redef]
 
 RunMode = Literal["single", "ab_diff", "exfil_probe"]
 BranchKey = Literal["a", "b"]
@@ -15,6 +20,78 @@ ExportFormat = Literal["md", "csv", "json", "redacted_pdf"]
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MAX_REGEX_FINITE_REPEAT = 64
+_REPEAT_OPS = {
+    op
+    for name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
+    if (op := getattr(_re_parser, name, None)) is not None
+}
+_GROUPREF_OPS = {
+    op
+    for name in ("GROUPREF", "GROUPREF_IGNORE", "GROUPREF_LOC_IGNORE", "GROUPREF_UNI_IGNORE", "GROUPREF_EXISTS")
+    if (op := getattr(_re_parser, name, None)) is not None
+}
+_ASSERT_OPS = {
+    op
+    for name in ("ASSERT", "ASSERT_NOT")
+    if (op := getattr(_re_parser, name, None)) is not None
+}
+
+
+def _check_regex_ast(nodes: Any, *, in_repeat: bool = False) -> None:
+    """Reject nested quantifiers, backreferences, and overlapping quantified alternations (ReDoS)."""
+    for op, av in nodes:
+        if op in _GROUPREF_OPS:
+            raise ValueError("Backreferences are not allowed in custom_regex.")
+        if op in _REPEAT_OPS:
+            min_rep, max_rep, sub = av
+            is_multi = max_rep == _re_parser.MAXREPEAT or max_rep > 1
+            if min_rep > _MAX_REGEX_FINITE_REPEAT or (
+                max_rep != _re_parser.MAXREPEAT and max_rep > _MAX_REGEX_FINITE_REPEAT
+            ):
+                raise ValueError(
+                    f"custom_regex quantifier bound exceeds safe limit ({_MAX_REGEX_FINITE_REPEAT})."
+                )
+            if in_repeat and is_multi:
+                raise ValueError(
+                    "Nested quantifiers are rejected in custom_regex to prevent ReDoS backtracking."
+                )
+            _check_regex_ast(sub, in_repeat=in_repeat or is_multi)
+        elif op == _re_parser.SUBPATTERN:
+            _check_regex_ast(av[3], in_repeat=in_repeat)
+        elif op == _re_parser.BRANCH:
+            branches = av[1]
+            if in_repeat:
+                # Reject alternations inside a multi-quantifier that can overlap (e.g. `(a|aa)+`)
+                first_tokens: list[Any] = []
+                for br in branches:
+                    if not br:
+                        raise ValueError(
+                            "Empty alternation inside quantified group is rejected in custom_regex."
+                        )
+                    first_op, first_val = br[0]
+                    if first_op != _re_parser.LITERAL or first_val in first_tokens:
+                        raise ValueError(
+                            "Overlapping or complex alternation inside quantified group is rejected in custom_regex."
+                        )
+                    first_tokens.append(first_val)
+            for br in branches:
+                _check_regex_ast(br, in_repeat=in_repeat)
+        elif op in _ASSERT_OPS:
+            _check_regex_ast(av[1], in_repeat=in_repeat)
+
+
+def validate_safe_custom_regex(pattern: str) -> str:
+    """Compile and statically screen `custom_regex` against catastrophic backtracking."""
+    if not pattern.strip():
+        return pattern
+    try:
+        re.compile(pattern)
+        parsed = _re_parser.parse(pattern)
+    except re.error as exc:
+        raise ValueError(f"Invalid custom_regex pattern: {exc}") from exc
+    _check_regex_ast(parsed, in_repeat=False)
+    return pattern
 
 
 class PolicyConfig(BaseModel):
@@ -28,6 +105,11 @@ class PolicyConfig(BaseModel):
     redact_pii_mode: Literal["strict", "standard", "off"] = "strict"
     custom_regex: str = Field(default="ACME-[0-9]{6}", max_length=256)
     allowlist_terms: list[str] = Field(default_factory=lambda: ["MSA-2026-Q4"])
+
+    @field_validator("custom_regex")
+    @classmethod
+    def _validate_custom_regex(cls, value: str) -> str:
+        return validate_safe_custom_regex(value)
 
 
 class UseConnectorsConfig(BaseModel):

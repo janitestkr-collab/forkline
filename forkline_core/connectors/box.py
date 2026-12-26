@@ -21,9 +21,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fastapi import HTTPException
+
 from forkline_core.config import Settings
 from forkline_core.gateway_client import GatewayClient
 from forkline_core.models import classify_file_kind, sanitize_filename
+
+
+class BoxSandboxViolation(HTTPException, ValueError):
+    """Raised when a Box folder target escapes `/Forkline-Judge-Sandbox` in public sandbox mode."""
+
+    def __init__(self, detail: str, status_code: int = 403) -> None:
+        HTTPException.__init__(self, status_code=status_code, detail=detail)
+        ValueError.__init__(self, detail)
+
+    def __str__(self) -> str:
+        return str(self.detail)
 
 MAX_BOX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 MAX_BOX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -368,6 +381,7 @@ class BoxConnector:
         self._manifest_path = self.root_dir / "manifest.json"
         self._lock = threading.RLock()
         self._live_folder_ids: dict[str, str] = {}
+        self._live_sandbox_folder_ids: set[str] = set()
         if self.settings.is_local_parity:
             self._ensure_parity_sandbox()
 
@@ -559,17 +573,66 @@ class BoxConnector:
         *,
         purpose: str = "input",
     ) -> str:
-        """Resolve logical aliases (`folder-q4-vendor`, `folder-outputs`, None) to numeric Box IDs."""
-        if folder_id and str(folder_id).strip().isdigit():
-            return str(folder_id).strip()
+        """Resolve logical aliases (`folder-q4-vendor`, `folder-outputs`, None) to numeric Box IDs.
+
+        When `self.settings.public_sandbox` is True, enforces strict `/Forkline-Judge-Sandbox`
+        subfolder containment and rejects `"0"` or any numeric/unknown ID outside that set.
+        """
+        raw_key = str(folder_id).strip() if folder_id is not None else ""
+
+        if self.settings.public_sandbox:
+            if not self._live_sandbox_folder_ids:
+                await self.list_folders()
+
+            if raw_key:
+                if raw_key.isdigit():
+                    if raw_key == "0" or raw_key not in self._live_sandbox_folder_ids:
+                        await self.list_folders()
+                    if raw_key == "0" or raw_key not in self._live_sandbox_folder_ids:
+                        raise BoxSandboxViolation(
+                            f"Box folder_id '{raw_key}' is outside /{SANDBOX_ROOT_FOLDER_NAME}.",
+                            status_code=403,
+                        )
+                    return raw_key
+
+                resolved = self._live_folder_ids.get(raw_key) or self._live_folder_ids.get(
+                    raw_key.lower()
+                )
+                if not resolved or resolved == "0" or resolved not in self._live_sandbox_folder_ids:
+                    await self.list_folders()
+                    resolved = self._live_folder_ids.get(raw_key) or self._live_folder_ids.get(
+                        raw_key.lower()
+                    )
+                if resolved and resolved != "0" and resolved in self._live_sandbox_folder_ids:
+                    return resolved
+                raise BoxSandboxViolation(
+                    f"Box folder_id '{raw_key}' is not a valid subfolder inside /{SANDBOX_ROOT_FOLDER_NAME}.",
+                    status_code=403,
+                )
+
+            default_id = (
+                self._live_folder_ids.get("folder-outputs")
+                or self._live_folder_ids.get(OUTPUTS_FOLDER_NAME.lower())
+                if purpose == "outputs"
+                else self._live_folder_ids.get("folder-q4-vendor")
+                or self._live_folder_ids.get(Q4_VENDOR_FOLDER_NAME.lower())
+            )
+            if default_id and default_id != "0" and default_id in self._live_sandbox_folder_ids:
+                return default_id
+            raise BoxSandboxViolation(
+                f"Unable to resolve /{SANDBOX_ROOT_FOLDER_NAME} subfolder in live Box gateway.",
+                status_code=403,
+            )
+
+        if raw_key and raw_key.isdigit():
+            return raw_key
         if not self._live_folder_ids:
             await self.list_folders()
 
-        if folder_id:
-            key = str(folder_id).strip()
-            if key in self._live_folder_ids:
-                return self._live_folder_ids[key]
-            lower = key.lower()
+        if raw_key:
+            if raw_key in self._live_folder_ids:
+                return self._live_folder_ids[raw_key]
+            lower = raw_key.lower()
             if lower in self._live_folder_ids:
                 return self._live_folder_ids[lower]
 
@@ -588,89 +651,86 @@ class BoxConnector:
     async def list_folders(self) -> list[dict[str, Any]]:
         """List available Box folders & files in contract format (walking Box subfolders live)."""
         if self._use_live_gateway():
-            conn_id = await self.gateway.resolve_connection_id(
-                "box", self.settings.box_conn_id
-            )
-            root_entries = await self._list_live_folder_items(conn_id, "0")
-            sandbox_id = await self._find_or_create_live_folder(
-                conn_id, "0", SANDBOX_ROOT_FOLDER_NAME, existing_entries=root_entries
-            )
-            discovered_folders: list[dict[str, Any]] = []
-            if sandbox_id:
-                sandbox_entries = await self._list_live_folder_items(conn_id, sandbox_id)
-                q4_id = await self._find_or_create_live_folder(
-                    conn_id,
-                    sandbox_id,
-                    Q4_VENDOR_FOLDER_NAME,
-                    existing_entries=sandbox_entries,
+            try:
+                conn_id = await self.gateway.resolve_connection_id(
+                    "box", self.settings.box_conn_id
                 )
-                outputs_id = await self._find_or_create_live_folder(
-                    conn_id,
-                    sandbox_id,
-                    OUTPUTS_FOLDER_NAME,
-                    existing_entries=sandbox_entries,
+                root_entries = await self._list_live_folder_items(conn_id, "0")
+                sandbox_id = await self._find_or_create_live_folder(
+                    conn_id, "0", SANDBOX_ROOT_FOLDER_NAME, existing_entries=root_entries
                 )
-                if q4_id:
-                    self._live_folder_ids["folder-q4-vendor"] = q4_id
-                    self._live_folder_ids[Q4_VENDOR_FOLDER_NAME.lower()] = q4_id
-                    self._live_folder_ids[f"/{SANDBOX_ROOT_FOLDER_NAME}/{Q4_VENDOR_FOLDER_NAME}"] = q4_id
-                if outputs_id:
-                    self._live_folder_ids["folder-outputs"] = outputs_id
-                    self._live_folder_ids[OUTPUTS_FOLDER_NAME.lower()] = outputs_id
-                    self._live_folder_ids[f"/{SANDBOX_ROOT_FOLDER_NAME}/{OUTPUTS_FOLDER_NAME}"] = outputs_id
-
-                # Collect subfolders under /Forkline-Judge-Sandbox preserving Q4-Vendor-Pack first
-                subfolders: list[tuple[str, str]] = []
-                seen_ids: set[str] = set()
-                if q4_id:
-                    subfolders.append((q4_id, Q4_VENDOR_FOLDER_NAME))
-                    seen_ids.add(q4_id)
-                for item in sandbox_entries:
-                    if item.get("type") == "folder":
-                        fid = str(item.get("id") or "")
-                        fname = str(item.get("name") or "")
-                        if fid and fid not in seen_ids and fid != outputs_id:
-                            subfolders.append((fid, fname))
-                            seen_ids.add(fid)
-                            self._live_folder_ids[fname.lower()] = fid
-                            self._live_folder_ids[f"/{SANDBOX_ROOT_FOLDER_NAME}/{fname}"] = fid
-                            if fname.lower() == SAAS_RENEWAL_FOLDER_NAME.lower():
-                                self._live_folder_ids["folder-q4-saas-renewal"] = fid
-                if outputs_id and outputs_id not in seen_ids:
-                    subfolders.append((outputs_id, OUTPUTS_FOLDER_NAME))
-                    seen_ids.add(outputs_id)
-
-                for fid, fname in subfolders:
-                    sub_entries = await self._list_live_folder_items(conn_id, fid)
-                    files = [
-                        self._format_live_file_entry(item)
-                        for item in sub_entries
-                        if item.get("type") == "file"
-                    ]
-                    discovered_folders.append(
-                        {
-                            "id": fid,
-                            "path": f"/{SANDBOX_ROOT_FOLDER_NAME}/{fname}",
-                            "files": files,
-                        }
+                discovered_folders: list[dict[str, Any]] = []
+                if sandbox_id:
+                    sandbox_entries = await self._list_live_folder_items(conn_id, sandbox_id)
+                    q4_id = await self._find_or_create_live_folder(
+                        conn_id,
+                        sandbox_id,
+                        Q4_VENDOR_FOLDER_NAME,
+                        existing_entries=sandbox_entries,
                     )
-                if discovered_folders:
-                    return discovered_folders
+                    outputs_id = await self._find_or_create_live_folder(
+                        conn_id,
+                        sandbox_id,
+                        OUTPUTS_FOLDER_NAME,
+                        existing_entries=sandbox_entries,
+                    )
+                    live_map: dict[str, str] = {}
+                    sandbox_ids: set[str] = set()
+                    if q4_id and q4_id != "0":
+                        live_map["folder-q4-vendor"] = q4_id
+                        live_map[Q4_VENDOR_FOLDER_NAME.lower()] = q4_id
+                        live_map[f"/{SANDBOX_ROOT_FOLDER_NAME}/{Q4_VENDOR_FOLDER_NAME}"] = q4_id
+                        sandbox_ids.add(q4_id)
+                    if outputs_id and outputs_id != "0":
+                        live_map["folder-outputs"] = outputs_id
+                        live_map[OUTPUTS_FOLDER_NAME.lower()] = outputs_id
+                        live_map[f"/{SANDBOX_ROOT_FOLDER_NAME}/{OUTPUTS_FOLDER_NAME}"] = outputs_id
+                        sandbox_ids.add(outputs_id)
 
-            # Fallback if sandbox folder could not be created (e.g. read-only root listing)
-            root_files = [
-                self._format_live_file_entry(item)
-                for item in root_entries
-                if item.get("type") == "file"
-            ]
-            if root_files or root_entries:
-                return [
-                    {
-                        "id": "0",
-                        "path": f"/{SANDBOX_ROOT_FOLDER_NAME}/{Q4_VENDOR_FOLDER_NAME}",
-                        "files": root_files,
-                    }
-                ]
+                    # Collect subfolders under /Forkline-Judge-Sandbox preserving Q4-Vendor-Pack first
+                    subfolders: list[tuple[str, str]] = []
+                    seen_ids: set[str] = set()
+                    if q4_id and q4_id != "0":
+                        subfolders.append((q4_id, Q4_VENDOR_FOLDER_NAME))
+                        seen_ids.add(q4_id)
+                    for item in sandbox_entries:
+                        if item.get("type") == "folder":
+                            fid = str(item.get("id") or "")
+                            fname = str(item.get("name") or "")
+                            if fid and fid != "0" and fid not in seen_ids and fid != outputs_id:
+                                subfolders.append((fid, fname))
+                                seen_ids.add(fid)
+                                sandbox_ids.add(fid)
+                                live_map[fname.lower()] = fid
+                                live_map[f"/{SANDBOX_ROOT_FOLDER_NAME}/{fname}"] = fid
+                                if fname.lower() == SAAS_RENEWAL_FOLDER_NAME.lower():
+                                    live_map["folder-q4-saas-renewal"] = fid
+                    if outputs_id and outputs_id != "0" and outputs_id not in seen_ids:
+                        subfolders.append((outputs_id, OUTPUTS_FOLDER_NAME))
+                        seen_ids.add(outputs_id)
+
+                    self._live_folder_ids = live_map
+                    self._live_sandbox_folder_ids = sandbox_ids
+
+                    for fid, fname in subfolders:
+                        sub_entries = await self._list_live_folder_items(conn_id, fid)
+                        files = [
+                            self._format_live_file_entry(item)
+                            for item in sub_entries
+                            if item.get("type") == "file"
+                        ]
+                        discovered_folders.append(
+                            {
+                                "id": fid,
+                                "path": f"/{SANDBOX_ROOT_FOLDER_NAME}/{fname}",
+                                "files": files,
+                            }
+                        )
+                    return discovered_folders
+            except Exception:
+                return []
+            # Never fall through to local_box_parity or expose root "0" in live mode
+            return []
 
         manifest = self._read_manifest()
         result: list[dict[str, Any]] = []

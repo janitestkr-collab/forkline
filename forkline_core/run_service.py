@@ -45,9 +45,44 @@ _STORAGE_LABELS: dict[str, str] = {
     "live_box_gateway": "Live Box Gateway",
 }
 _GITHUB_REPO_RE = re.compile(
-    r"(?:github\.com/|repo:\s*)([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)",
+    r"(?:github\.com/|repo:\s*)([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,100})",
     re.IGNORECASE,
 )
+
+
+def _resolve_safe_artifact_path(art_dir: Path, rel: Any) -> Path | None:
+    """Resolve a darkroom artifact path strictly inside `art_dir`, rejecting traversal and symlinks."""
+    if not isinstance(rel, str):
+        return None
+    cleaned = rel.strip()
+    if not cleaned or "\x00" in cleaned:
+        return None
+    if cleaned.startswith(("/", "\\")) or "\\" in cleaned:
+        return None
+    rel_path = Path(cleaned)
+    if rel_path.is_absolute() or ":" in cleaned.split("/")[0]:
+        return None
+    art_root = art_dir.resolve()
+    cur = art_root
+    for part in rel_path.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    raw_candidate = art_root / rel_path
+    if raw_candidate.is_symlink():
+        return None
+    try:
+        candidate = raw_candidate.resolve()
+        candidate.relative_to(art_root)
+    except (OSError, ValueError):
+        return None
+    if candidate.is_symlink() or not candidate.is_file():
+        return None
+    return candidate
 
 
 class LeaseBusyError(RuntimeError):
@@ -127,19 +162,41 @@ class RunService:
         self.background_tasks: set[asyncio.Task[Any]] = set()
 
     async def ensure_seeded_baseline(self) -> None:
-        """Seed distinct v13 prior run + v14 baseline run + v12..v14 checkpoints on empty DB."""
-        if self.db.get_latest_run() is not None:
-            self.checkpoints.ensure_seed_checkpoints(
-                baseline_run_id=self.db.get_latest_run()["id"]  # type: ignore[index]
-            )
+        """Seed baseline runs + checkpoints cleanly without sticking permanently on errored boots."""
+        if not self.settings.is_local_parity:
+            await self.checkpoints.sync_live_checkpoints()
+
+        existing_runs = self.db.list_runs(limit=20)
+        healthy_run = next((r for r in existing_runs if r.get("status") != "error"), None)
+        if healthy_run is not None:
+            if self.settings.is_local_parity:
+                self.checkpoints.ensure_seed_checkpoints(baseline_run_id=healthy_run["id"])
             return
+
+        seed_folder_id = "folder-q4-vendor"
+        if not self.settings.is_local_parity:
+            folders = await self.box.list_folders()
+            input_folder = next(
+                (
+                    f
+                    for f in folders
+                    if not str(f.get("path", "")).rstrip("/").lower().endswith("/outputs")
+                    and f.get("id") != "folder-outputs"
+                    and f.get("files")
+                ),
+                None,
+            )
+            if input_folder is None:
+                # Live Box connector or sandbox files not ready yet; retry cleanly on next boot
+                return
+            seed_folder_id = str(input_folder["id"])
 
         # 1. Seed visibly distinct prior run for v13 rewind verification (Preset #2)
         prior_preset = DEFAULT_PRESETS[1] if len(DEFAULT_PRESETS) > 1 else DEFAULT_PRESETS[0]
         prior_req = RunCreateRequest.model_validate(
             {
                 "mode": "ab_diff",
-                "box_folder_id": "folder-q4-vendor",
+                "box_folder_id": seed_folder_id,
                 "file_ids": [],
                 "instruction": "Prior calibration: Zero-Trust Vendor Intake vs Fast-Track Ops.",
                 "policy_a": prior_preset["branch_a"],
@@ -147,14 +204,12 @@ class RunService:
                 "use_connectors": {"gemini": False, "pinecone": False, "deepgram": False, "github": False},
             }
         )
-        prior_run_id = "run-baseline-v13"
-
         # 2. Seed primary v14 baseline run (Preset #1: Strict Audit vs Standard)
         preset = DEFAULT_PRESETS[0]
         req = RunCreateRequest.model_validate(
             {
                 "mode": "ab_diff",
-                "box_folder_id": "folder-q4-vendor",
+                "box_folder_id": seed_folder_id,
                 "file_ids": [],
                 "instruction": "Reconcile Q4 Acme Vendor Pack under Strict Audit vs Standard policy rules.",
                 "policy_a": preset["branch_a"],
@@ -162,48 +217,61 @@ class RunService:
                 "use_connectors": {"gemini": False, "pinecone": False, "deepgram": False, "github": False},
             }
         )
-        run_id = "run-baseline-q4"
 
-        self.checkpoints.ensure_seed_checkpoints(
-            baseline_run_id=run_id, prev_run_id=prior_run_id
+        latest_existing = existing_runs[0] if existing_runs else None
+        reuse_canonical_ids = (
+            self.db.get_run("run-baseline-q4") is None
+            or (latest_existing is not None and latest_existing["id"] == "run-baseline-q4")
         )
+        if reuse_canonical_ids:
+            prior_run_id = "run-baseline-v13"
+            run_id = "run-baseline-q4"
+        else:
+            suffix = uuid.uuid4().hex[:6]
+            prior_run_id = f"run-baseline-v13-{suffix}"
+            run_id = f"run-baseline-q4-{suffix}"
 
-        self.db.create_run(
-            run_id=prior_run_id,
-            mode=prior_req.mode,
-            box_folder_id=prior_req.box_folder_id,
-            file_ids=prior_req.file_ids,
-            instruction=prior_req.instruction,
-            orchestrator_tier=self.orchestrator.mode_name,
-            runtime_mode=self.settings.orchestrator_mode,
-            policy_a=prior_req.policy_a.model_dump(),
-            policy_b=prior_req.policy_b.model_dump() if prior_req.policy_b else None,
-            status="running",
-        )
+        if self.settings.is_local_parity:
+            self.checkpoints.ensure_seed_checkpoints(
+                baseline_run_id=run_id, prev_run_id=prior_run_id
+            )
+
+        def _upsert_baseline_record(target_id: str, target_req: RunCreateRequest) -> None:
+            if self.db.get_run(target_id) is None:
+                self.db.create_run(
+                    run_id=target_id,
+                    mode=target_req.mode,
+                    box_folder_id=target_req.box_folder_id,
+                    file_ids=target_req.file_ids,
+                    instruction=target_req.instruction,
+                    orchestrator_tier=self.orchestrator.mode_name,
+                    runtime_mode=self.settings.orchestrator_mode,
+                    policy_a=target_req.policy_a.model_dump(),
+                    policy_b=target_req.policy_b.model_dump() if target_req.policy_b else None,
+                    status="running",
+                )
+            else:
+                self.db.update_run(target_id, status="running", error=None)
+
+        _upsert_baseline_record(prior_run_id, prior_req)
         await self._execute_run_pipeline(
             run_id=prior_run_id,
             req=prior_req,
-            skip_checkpoint_create=True,
-            preexisting_checkpoint_id="v13",
+            skip_checkpoint_create=self.settings.is_local_parity,
+            preexisting_checkpoint_id="v13" if self.settings.is_local_parity else None,
         )
+        prior_done = self.db.get_run(prior_run_id)
+        if not self.settings.is_local_parity and (
+            prior_done is None or prior_done.get("status") == "error"
+        ):
+            return
 
-        self.db.create_run(
-            run_id=run_id,
-            mode=req.mode,
-            box_folder_id=req.box_folder_id,
-            file_ids=req.file_ids,
-            instruction=req.instruction,
-            orchestrator_tier=self.orchestrator.mode_name,
-            runtime_mode=self.settings.orchestrator_mode,
-            policy_a=req.policy_a.model_dump(),
-            policy_b=req.policy_b.model_dump() if req.policy_b else None,
-            status="running",
-        )
+        _upsert_baseline_record(run_id, req)
         await self._execute_run_pipeline(
             run_id=run_id,
             req=req,
-            skip_checkpoint_create=True,
-            preexisting_checkpoint_id="v14",
+            skip_checkpoint_create=self.settings.is_local_parity,
+            preexisting_checkpoint_id="v14" if self.settings.is_local_parity else None,
         )
 
     async def start_run(
@@ -224,6 +292,9 @@ class RunService:
                 f"Hourly run limit ({self.settings.rate_limit_runs_per_hour}/hr) exceeded.",
                 retry_after=retry_after,
             )
+
+        if not self.settings.is_local_parity and self.settings.public_sandbox:
+            await self.box.resolve_live_folder_id(req.box_folder_id, purpose="input")
 
         run_id = f"run-{uuid.uuid4().hex[:12]}"
         acquired = self.db.acquire_lease(
@@ -498,14 +569,15 @@ class RunService:
                     },
                 )
 
-            # Optional additive connectors (strictly scrubbed excerpts only!)
+            # Optional additive connectors (strictly scrubbed excerpts only; skipped when Branch A PII redaction is off!)
             diff_obj = strip_pii_plaintext(runner_out.get("diff") or {})
             scrubbed_excerpt = str(
                 (branch_a_scrubbed or {}).get("scrubbed_excerpt") or ""
             )
+            branch_a_pii_off = req.policy_a.redact_pii_mode == "off"
 
             pinecone_hits: list[dict[str, Any]] = []
-            if req.use_connectors.pinecone:
+            if req.use_connectors.pinecone and not branch_a_pii_off:
                 pinecone_hits = await self.pinecone.query_prior_runs(
                     run_id=run_id, scrubbed_text=scrubbed_excerpt
                 )
@@ -528,7 +600,7 @@ class RunService:
                 )
 
             llm_summary: dict[str, Any] | None = None
-            if req.use_connectors.gemini:
+            if req.use_connectors.gemini and not branch_a_pii_off:
                 llm_summary = await self.gemini.summarize_diff(
                     instruction=req.instruction,
                     scrubbed_excerpt=scrubbed_excerpt,
@@ -670,18 +742,12 @@ class RunService:
                 or str(entry.get("redacted_name") or "").strip().lower() == wanted
             ]
 
-        art_root = (self.settings.artifacts_dir / run_id).resolve()
+        art_dir = self.settings.artifacts_dir / run_id
         resolved: list[tuple[dict[str, Any], Path]] = []
         for entry in sorted_entries:
             rel = entry.get("rel_path") or entry.get("redacted_name")
-            if not rel:
-                continue
-            candidate = (art_root / rel).resolve()
-            try:
-                candidate.relative_to(art_root)
-            except ValueError:
-                continue
-            if candidate.is_file():
+            candidate = _resolve_safe_artifact_path(art_dir, rel)
+            if candidate is not None:
                 resolved.append((entry, candidate))
         return resolved
 
@@ -711,8 +777,9 @@ class RunService:
 
         if fmt == "md":
             rel = artifacts.get(f"dossier_{branch_key}_md")
-            if rel and (art_dir / rel).exists():
-                content = (art_dir / rel).read_bytes()
+            safe_md = _resolve_safe_artifact_path(art_dir, rel)
+            if safe_md is not None:
+                content = safe_md.read_bytes()
             else:
                 branch_data = run.get(f"branch_{branch_key}") or {}
                 lines = [
@@ -727,8 +794,9 @@ class RunService:
 
         if fmt == "csv":
             rel = artifacts.get(f"ledger_{branch_key}_csv")
-            if rel and (art_dir / rel).exists():
-                raw_csv = (art_dir / rel).read_text(encoding="utf-8")
+            safe_csv_path = _resolve_safe_artifact_path(art_dir, rel)
+            if safe_csv_path is not None:
+                raw_csv = safe_csv_path.read_text(encoding="utf-8")
             else:
                 raw_csv = "finding_id,label,status,value\n"
                 for f in (run.get(f"branch_{branch_key}") or {}).get("findings") or []:
@@ -760,9 +828,24 @@ class RunService:
         raise ValueError(f"Unsupported export format: {fmt}")
 
     @staticmethod
-    def _detect_github_repo_slug(instruction: str, stage_dir: Path) -> str:
+    def _is_safe_repo_slug(slug: str) -> bool:
+        if ".." in slug or "%" in slug or "\\" in slug:
+            return False
+        parts = slug.split("/")
+        if len(parts) != 2:
+            return False
+        owner, repo = parts
+        return (
+            bool(owner)
+            and bool(repo)
+            and owner not in (".", "..")
+            and repo not in (".", "..")
+        )
+
+    @classmethod
+    def _detect_github_repo_slug(cls, instruction: str, stage_dir: Path) -> str:
         match = _GITHUB_REPO_RE.search(instruction or "")
-        if match:
+        if match and cls._is_safe_repo_slug(match.group(1)):
             return match.group(1)
         if stage_dir.exists():
             for md_file in sorted(stage_dir.glob("*.md")):
@@ -771,7 +854,7 @@ class RunService:
                 except OSError:
                     continue
                 m = _GITHUB_REPO_RE.search(text)
-                if m:
+                if m and cls._is_safe_repo_slug(m.group(1)):
                     return m.group(1)
         return "forkline/vendor-ops"
 
@@ -895,12 +978,19 @@ class RunService:
             raise KeyError(f"Run '{run_id}' not found.")
 
         branch_key = "b" if req.branch == "b" and run.get("branch_b") is not None else "a"
-        if self.settings.is_local_parity:
-            target_folder = (
-                "folder-outputs"
-                if self.settings.public_sandbox
-                else (req.target_folder_id or "folder-outputs")
-            )
+        if self.settings.public_sandbox:
+            if self.settings.is_local_parity:
+                target_folder = "folder-outputs"
+            else:
+                if req.target_folder_id:
+                    await self.box.resolve_live_folder_id(
+                        req.target_folder_id, purpose="outputs"
+                    )
+                target_folder = await self.box.resolve_live_folder_id(
+                    "folder-outputs", purpose="outputs"
+                )
+        elif self.settings.is_local_parity:
+            target_folder = req.target_folder_id or "folder-outputs"
         else:
             target_folder = await self.box.resolve_live_folder_id(
                 req.target_folder_id, purpose="outputs"

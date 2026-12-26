@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from forkline_core.config import Settings
+from forkline_core.connectors.gemini import sanitize_llm_prompt
 from forkline_core.gateway_client import GatewayClient
 from forkline_core.models import strip_pii_plaintext
 
@@ -41,10 +42,13 @@ class PineconeConnector:
         for k, v in metadata.items():
             if k in ("_id", "text"):
                 continue
-            if isinstance(v, (str, int, float, bool)):
-                flat[str(k)] = v
+            safe_k = sanitize_llm_prompt(str(k))
+            if isinstance(v, str):
+                flat[safe_k] = sanitize_llm_prompt(v)
+            elif isinstance(v, (int, float, bool)):
+                flat[safe_k] = v
             elif v is not None:
-                flat[str(k)] = json.dumps(v, ensure_ascii=False)[:512]
+                flat[safe_k] = sanitize_llm_prompt(json.dumps(v, ensure_ascii=False))[:512]
         return flat
 
     async def query_prior_runs(
@@ -55,6 +59,7 @@ class PineconeConnector:
         top_k: int = 3,
     ) -> list[dict[str, Any]]:
         """Query prior scrubbed run fingerprints via Pinecone `2026-10` integrated records search."""
+        safe_query_text = sanitize_llm_prompt(scrubbed_text)[:2000]
         if not self.settings.is_local_parity or self.gateway._transport is not None:
             index = self.settings.pinecone_index_name
             conn_id = await self.gateway.resolve_connection_id(
@@ -72,7 +77,7 @@ class PineconeConnector:
                     },
                     json_body={
                         "query": {
-                            "inputs": {"text": scrubbed_text[:2000]},
+                            "inputs": {"text": safe_query_text},
                             "top_k": top_k,
                             "filter": {"run_id": {"$ne": run_id}},
                         }
@@ -123,7 +128,7 @@ class PineconeConnector:
             records = json.loads(self._parity_path.read_text(encoding="utf-8"))
         except Exception:
             return []
-        query_tokens = self._tokenize(scrubbed_text)
+        query_tokens = self._tokenize(safe_query_text)
         if not query_tokens:
             return []
         scored: list[dict[str, Any]] = []
@@ -154,8 +159,10 @@ class PineconeConnector:
         metadata: dict[str, Any],
     ) -> dict[str, Any]:
         """Upsert scrubbed run summary metadata (NEVER raw PII)."""
+        safe_text = sanitize_llm_prompt(scrubbed_text)[:2000]
         safe_meta = strip_pii_plaintext(metadata)
         safe_meta["run_id"] = run_id
+        flat_meta = self._flatten_metadata(safe_meta)
 
         if not self.settings.is_local_parity or self.gateway._transport is not None:
             index = self.settings.pinecone_index_name
@@ -164,8 +171,8 @@ class PineconeConnector:
             )
             record = {
                 "_id": f"run-{run_id}",
-                "text": scrubbed_text[:2000],
-                **self._flatten_metadata(safe_meta),
+                "text": safe_text,
+                **flat_meta,
             }
             ndjson_body = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
             try:
@@ -198,8 +205,8 @@ class PineconeConnector:
             {
                 "id": f"run-{run_id}",
                 "run_id": run_id,
-                "tokens": sorted(self._tokenize(scrubbed_text))[:128],
-                "metadata": safe_meta,
+                "tokens": sorted(self._tokenize(safe_text))[:128],
+                "metadata": flat_meta,
             }
         )
         records = records[-50:]

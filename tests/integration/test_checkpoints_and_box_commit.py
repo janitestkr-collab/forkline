@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 import httpx
 import pytest
@@ -164,3 +165,196 @@ async def test_checkpoint_rewind_validation_conflict_and_restore(
     )
     assert rewind_before.status_code == 202
     assert rewind_before.json()["restored_run_id"] == "run-baseline-q4"
+
+
+@pytest.mark.asyncio
+async def test_live_checkpoints_no_synthetic_seed_sync_and_clean_400_409_rewind(
+    tmp_path: Path,
+) -> None:
+    """G3-P0-2: Live mode skips synthetic v12..v14 seeds, syncs real checkpoints, and returns 400/409 on unknown/non-remote IDs."""
+    from forkline_core.checkpoints import CheckpointManager
+    from forkline_core.config import Settings
+    from forkline_core.db import ForklineDB
+    from forkline_core.gateway_client import GatewayClient
+    from forkline_core.main import create_app
+    from tests.integration.conftest import asgi_client
+
+    restore_calls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/v1/gateway/list"):
+            return httpx.Response(200, json={"connections": []})
+        if url.endswith("/sprites/forkline-core/checkpoints") and req.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "checkpoints": [
+                        {"id": "v1", "comment": "Initial live sprite"},
+                        {"id": "v2", "comment": "Post-bootstrap verified"},
+                    ]
+                },
+            )
+        if "/checkpoints/v1/restore" in url and req.method == "POST":
+            restore_calls.append(url)
+            return httpx.Response(202, json={"restoring": True})
+        if "/checkpoints/" in url and url.endswith("/restore"):
+            restore_calls.append(url)
+            return httpx.Response(404, json={"error": "checkpoint not found"})
+        if "/box/" in url:
+            return httpx.Response(503, json={"error": "not_wired_yet"})
+        if "/policy/network" in url:
+            return httpx.Response(200, json={"rules": [{"domain": "*", "action": "deny"}]})
+        return httpx.Response(200, json={})
+
+    cfg = Settings(orchestrator_mode="custom_api", data_dir=tmp_path / "live_cp")
+    transport = httpx.MockTransport(handler)
+    db = ForklineDB(cfg.db_path)
+    gw = GatewayClient(cfg, transport=transport)
+    cp_mgr = CheckpointManager(cfg, db, gw)
+
+    # 1. ensure_seed_checkpoints MUST NOT seed synthetic v12/v13/v14 in live mode
+    cp_mgr.ensure_seed_checkpoints(baseline_run_id="run-a", prev_run_id="run-b")
+    assert db.list_checkpoints() == []
+
+    # 2. sync_live_checkpoints imports real Sprites 2 checkpoints (v1, v2)
+    synced = await cp_mgr.sync_live_checkpoints()
+    synced_ids = {c["id"] for c in synced}
+    assert synced_ids == {"v1", "v2"}
+    assert "v13" not in synced_ids and "v14" not in synced_ids
+
+    # 3. Full ASGI app returns 400 (not 500) on unknown synthetic v13, 409 on non-remote local entry, 202 on real v1
+    app = create_app(settings=cfg, transport=transport)
+    async with asgi_client(app) as tc:
+        r_unknown = await tc.post("/api/checkpoints/v13/rewind", json={"confirm": True})
+        assert r_unknown.status_code in (400, 409)
+
+        # Insert a local-only non-remote checkpoint and confirm rewind returns 409 (not 500)
+        app.state.db.create_checkpoint(
+            checkpoint_id="v99",
+            seq=99,
+            comment="Local-only fallback",
+            snapshot={"remote_verified": False},
+            set_active=False,
+        )
+        r_local_only = await tc.post("/api/checkpoints/v99/rewind", json={"confirm": True})
+        assert r_local_only.status_code in (400, 409)
+
+        # Real synced remote checkpoint v1 restores cleanly with 202
+        r_ok = await tc.post("/api/checkpoints/v1/rewind", json={"confirm": True})
+        assert r_ok.status_code == 202
+        assert r_ok.json()["rewinding_to"] == "v1"
+        assert any(u.endswith("/sprites/forkline-core/checkpoints/v1/restore") for u in restore_calls)
+
+
+@pytest.mark.asyncio
+async def test_ensure_seeded_baseline_recovers_from_sticky_error_runs(
+    tmp_path: Path,
+) -> None:
+    """G3-P0-2: ensure_seeded_baseline does not stay permanently locked when all stored runs have status=='error'."""
+    from forkline_core.config import Settings
+    from forkline_core.main import create_app
+    from tests.integration.conftest import asgi_client
+
+    cfg = Settings(orchestrator_mode="local_parity", data_dir=tmp_path / "sticky_err")
+    app = create_app(settings=cfg)
+    db = app.state.db
+    # Simulate cold-boot failure where all existing runs failed with status == "error"
+    for rid in ("run-baseline-v13", "run-baseline-q4"):
+        db.create_run(
+            run_id=rid,
+            mode="ab_diff",
+            box_folder_id="folder-q4-vendor",
+            file_ids=[],
+            instruction="cold boot failed",
+            orchestrator_tier="local_parity",
+            runtime_mode="local_parity",
+            policy_a={"name": "Strict Audit"},
+            policy_b={"name": "Standard"},
+            status="error",
+        )
+    assert db.get_latest_run()["status"] == "error"
+
+    # Re-running ensure_seeded_baseline recovers cleanly once pipeline succeeds
+    await app.state.run_service.ensure_seeded_baseline()
+    latest = db.get_latest_run()
+    assert latest is not None
+    assert latest["status"] == "ready_to_commit"
+
+    # Also verify live cold-boot with unavailable Box does not lock SQLite with errored baseline runs
+    def box_down(req: httpx.Request) -> httpx.Response:
+        if str(req.url).endswith("/v1/gateway/list"):
+            return httpx.Response(200, json={"connections": []})
+        return httpx.Response(503, json={"error": "not_ready"})
+
+    live_cfg = Settings(orchestrator_mode="custom_api", data_dir=tmp_path / "live_cold")
+    live_app = create_app(settings=live_cfg, transport=httpx.MockTransport(box_down))
+    async with asgi_client(live_app):
+        assert live_app.state.db.list_runs() == []
+
+
+@pytest.mark.asyncio
+async def test_static_restore_uses_canonical_checkpoint_restore_path(
+    tmp_path: Path,
+) -> None:
+    """G3-P2-2: StaticRestoreOrchestrator restores via v1/sprites/{worker}/checkpoints/{cp}/restore."""
+    import json as _json
+    from forkline_core.config import Settings
+    from forkline_core.gateway_client import GatewayClient
+    from forkline_core.orchestrator import RESULT_END, RESULT_START, StaticRestoreOrchestrator
+
+    calls: list[tuple[str, str, bytes]] = []
+    sample_out = (
+        f"{RESULT_START}\n"
+        + _json.dumps(
+            {
+                "preflight": {"passed": True, "vm_secrets_found": 0, "connectors_visible": 0, "egress_policy": "DENY *", "mode": "sprites_2"},
+                "input_manifest": [],
+                "quarantined_injections": [],
+                "branch_a": {"policy_name": "Strict", "duration_ms": 1, "totals": {}, "findings": [], "pii_map": [], "scrubbed_excerpt": ""},
+                "branch_b": None,
+                "diff": {"summary": {}, "metrics": [], "findings": []},
+                "exfil_probe": {},
+                "artifacts": {},
+            }
+        )
+        + f"\n{RESULT_END}\n"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        calls.append((req.method, url, req.content))
+        if "/fs/write" in url:
+            return httpx.Response(200, json={})
+        if url.endswith("/exec"):
+            return httpx.Response(200, json={"exit_code": 0, "stdout": sample_out, "stderr": ""})
+        if url.endswith("/policy/network/audit"):
+            return httpx.Response(200, json={"events": [{"domain": "exfil.invalid", "action": "deny"}]})
+        if url.endswith("/restore") or url.endswith("/stop"):
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    cfg = Settings(
+        orchestrator_mode="static_restore",
+        static_worker_name="darkroom-worker",
+        darkroom_checkpoint="v1",
+        data_dir=tmp_path / "stat_cp",
+    )
+    gw = GatewayClient(cfg, transport=httpx.MockTransport(handler))
+    orch = StaticRestoreOrchestrator(cfg, gw, audit_poll_delays=(0.01,))
+
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    (in_dir / "doc.md").write_text("hi", encoding="utf-8")
+
+    await orch.execute_chamber(
+        run_id="run-statcp1",
+        inputs_dir=in_dir,
+        policy_a={"name": "Strict"},
+        policy_b=None,
+        mode="single",
+        out_dir=tmp_path / "out",
+    )
+    restore_reqs = [u for m, u, _ in calls if m == "POST" and u.endswith("/restore")]
+    assert len(restore_reqs) == 1
+    assert restore_reqs[0].endswith("/v1/sprites/darkroom-worker/checkpoints/v1/restore")

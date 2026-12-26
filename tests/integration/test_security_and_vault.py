@@ -337,3 +337,405 @@ def test_atomic_sqlite_lease_mutex_and_immutable_created_at_ms(tmp_path: Path) -
     # Old holder A cannot release B's lease
     assert db.release_lease("fork_lease", "run-a") is False
     assert db.release_lease("fork_lease", "run-b") is True
+
+
+@pytest.mark.asyncio
+async def test_live_public_sandbox_box_folder_containment_and_commit_routing(
+    tmp_path: Path,
+) -> None:
+    """G3-P0-1 / SEC-P0-1 + G3-P2-3: live public sandbox containment, /Outputs commit routing, and no parity fallback."""
+    from forkline_core.connectors.box import BoxConnector
+
+    uploaded_parents: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/v1/gateway/list"):
+            return httpx.Response(
+                200,
+                json={"connections": [{"provider": "box", "id": "box-live-1"}]},
+            )
+        if "2.0/folders/0/items" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "entries": [
+                        {"type": "file", "id": "9991", "name": "Private-Tax-Return.md", "size": 32},
+                        {"type": "folder", "id": "900", "name": "Forkline-Judge-Sandbox"},
+                        {"type": "folder", "id": "7777", "name": "Owner-Private-Folder"},
+                    ]
+                },
+            )
+        if "2.0/folders/900/items" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "entries": [
+                        {"type": "folder", "id": "1001", "name": "Q4-Vendor-Pack"},
+                        {"type": "folder", "id": "1002", "name": "Outputs"},
+                    ]
+                },
+            )
+        if "2.0/folders/1001/items" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "entries": [
+                        {"type": "file", "id": "5001", "name": "Q4-MSA-Contract.pdf", "size": 120}
+                    ]
+                },
+            )
+        if "2.0/folders/1002/items" in url:
+            return httpx.Response(200, json={"entries": []})
+        if "2.0/folders/7777/items" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "entries": [
+                        {"type": "file", "id": "7778", "name": "Secret-Payroll.csv", "size": 50}
+                    ]
+                },
+            )
+        if "2.0/files/9991/content" in url:
+            return httpx.Response(200, content=b"TOP SECRET OWNER DOC")
+        if url.endswith("upload/2.0/files/content"):
+            body_text = req.content.decode("utf-8", errors="ignore")
+            for candidate_parent in ("0", "7777", "1001", "1002"):
+                if f'"id": "{candidate_parent}"' in body_text:
+                    uploaded_parents.append(candidate_parent)
+            return httpx.Response(
+                201,
+                json={"entries": [{"id": "box-up-1", "file_version": {"id": "v1"}}]},
+            )
+        if "/box/" in url and req.method == "DELETE":
+            return httpx.Response(403, json={"error": "forbidden"})
+        if "/box/" in url and req.method == "GET":
+            return httpx.Response(200, json={"id": "5001", "name": "Q4-MSA-Contract.pdf"})
+        if "/policy/network" in url:
+            return httpx.Response(200, json={"rules": [{"domain": "*", "action": "deny"}]})
+        if url.endswith("/checkpoint"):
+            return httpx.Response(201, json={"id": "v2"})
+        if url.endswith("/checkpoints"):
+            return httpx.Response(200, json={"checkpoints": [{"id": "v1", "comment": "Init"}]})
+        return httpx.Response(200, json={})
+
+    cfg = Settings(
+        orchestrator_mode="custom_api",
+        public_sandbox=True,
+        data_dir=tmp_path / "pub_sandbox",
+        rate_limit_rpm=200,
+    )
+    transport = httpx.MockTransport(handler)
+    gw = GatewayClient(cfg, transport=transport)
+    box = BoxConnector(cfg, gw)
+
+    # 1. Direct containment checks: "0" and out-of-sandbox "7777" rejected with ValueError
+    with pytest.raises(ValueError):
+        await box.resolve_live_folder_id("0", purpose="input")
+    with pytest.raises(ValueError):
+        await box.resolve_live_folder_id("7777", purpose="input")
+    with pytest.raises(ValueError):
+        await box.stage_folder_files("0", [], tmp_path / "stage_escape")
+    with pytest.raises(ValueError):
+        await box.upload_file("0", "escape.md", b"nope")
+    # Valid discovered sandbox subfolder IDs ARE allowed
+    assert await box.resolve_live_folder_id("1001", purpose="input") == "1001"
+    assert await box.resolve_live_folder_id("1002", purpose="outputs") == "1002"
+
+    # 2. HTTP routes reject out-of-sandbox IDs with 400/403 across upload, run, and commit
+    app = create_app(settings=cfg, transport=transport)
+    async with asgi_client(app) as tc:
+        up_escape = await tc.post(
+            "/api/box/upload",
+            data={"folder_id": "0"},
+            files={"file": ("note.md", b"hello", "text/markdown")},
+        )
+        assert up_escape.status_code in (400, 403)
+
+        run_escape = await tc.post(
+            "/api/runs",
+            json={"mode": "single", "box_folder_id": "0"},
+        )
+        assert run_escape.status_code in (400, 403)
+
+        # Seed a completed run in DB to test commit routing & containment
+        db: ForklineDB = app.state.db
+        db.create_run(
+            run_id="run-live-commit-1",
+            mode="single",
+            box_folder_id="1001",
+            file_ids=[],
+            instruction="test",
+            orchestrator_tier="custom_api",
+            runtime_mode="custom_api",
+            policy_a={"name": "Strict"},
+            policy_b=None,
+            status="ready_to_commit",
+        )
+        commit_escape = await tc.post(
+            "/api/runs/run-live-commit-1/commit",
+            json={"branch": "a", "target_folder_id": "0"},
+        )
+        assert commit_escape.status_code in (400, 403)
+
+        # Even if a client sends input folder "1001" as target_folder_id, public_sandbox forces /Outputs ("1002")
+        uploaded_parents.clear()
+        commit_ok = await tc.post(
+            "/api/runs/run-live-commit-1/commit",
+            json={"branch": "a", "target_folder_id": "1001"},
+        )
+        assert commit_ok.status_code == 201
+        assert uploaded_parents and all(p == "1002" for p in uploaded_parents)
+
+    # 3. Non-public sandbox (self-hosted) still allows explicit numeric folder IDs
+    authed_cfg = Settings(
+        orchestrator_mode="custom_api",
+        public_sandbox=False,
+        data_dir=tmp_path / "authed_sandbox",
+    )
+    authed_box = BoxConnector(authed_cfg, GatewayClient(authed_cfg, transport=transport))
+    assert await authed_box.resolve_live_folder_id("7777", purpose="input") == "7777"
+
+    # 4. G3-P2-3: Live Box failure returns [] (NEVER silent local_box_parity fallback)
+    def failing_box_handler(req: httpx.Request) -> httpx.Response:
+        if str(req.url).endswith("/v1/gateway/list"):
+            return httpx.Response(200, json={"connections": [{"provider": "box", "id": "b1"}]})
+        return httpx.Response(503, json={"error": "box_down"})
+
+    down_cfg = Settings(orchestrator_mode="custom_api", data_dir=tmp_path / "down_box")
+    down_box = BoxConnector(down_cfg, GatewayClient(down_cfg, transport=httpx.MockTransport(failing_box_handler)))
+    assert await down_box.list_folders() == []
+    assert not (down_cfg.local_box_dir / "manifest.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_export_artifact_path_traversal_and_symlink_blocked(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G3-P1-1 / SEC-P1-1: Darkroom artifact paths cannot escape artifacts_dir or follow symlinks."""
+    from forkline_core.run_service import _resolve_safe_artifact_path
+
+    run_id = (await client.get("/api/bootstrap")).json()["latest_run"]["id"]
+    db: ForklineDB = client.app.state.db  # type: ignore[attr-defined]
+    run_svc = client.app.state.run_service  # type: ignore[attr-defined]
+    art_dir = client.app.state.settings.artifacts_dir / run_id  # type: ignore[attr-defined]
+
+    # Store distinctive sentinel plaintext in pii_vault
+    db.store_pii_vault_entries(
+        run_id,
+        "a",
+        [
+            {
+                "token": "[PII:SSN:999]",
+                "pii_type": "SSN",
+                "sha256": "f" * 64,
+                "plaintext_local": "987-65-4321",
+                "file_name": "sentinel.pdf",
+                "locator": "p.1",
+            }
+        ],
+    )
+
+    # Tamper artifacts with relative traversal and absolute path to forkline.db
+    db.update_run(
+        run_id,
+        artifacts={
+            "dossier_a_md": "../../forkline.db",
+            "ledger_a_csv": str(db.db_path),
+            "redacted_pdfs": [
+                {
+                    "source_name": "Q4-MSA-Contract.pdf",
+                    "redacted_name": "escape.pdf",
+                    "rel_path": "../../forkline.db",
+                    "tokens_replaced": 10,
+                    "sha256": "0" * 64,
+                }
+            ],
+            "redacted_pdfs_a": [
+                {
+                    "source_name": "Q4-MSA-Contract.pdf",
+                    "redacted_name": "escape.pdf",
+                    "rel_path": "../../forkline.db",
+                    "tokens_replaced": 10,
+                    "sha256": "0" * 64,
+                }
+            ],
+        },
+    )
+
+    md_bytes, _, _ = run_svc.build_export_payload(run_id, fmt="md", branch="a")
+    assert b"SQLite format 3" not in md_bytes
+    assert b"987-65-4321" not in md_bytes
+
+    csv_bytes, _, _ = run_svc.build_export_payload(run_id, fmt="csv", branch="a")
+    assert b"SQLite format 3" not in csv_bytes
+    assert b"987-65-4321" not in csv_bytes
+
+    with pytest.raises(FileNotFoundError):
+        run_svc.build_export_payload(run_id, fmt="redacted_pdf", branch="a")
+
+    # Helper rejects symlinks mechanically
+    legit_file = art_dir / "artifacts" / "legit.md"
+    legit_file.parent.mkdir(parents=True, exist_ok=True)
+    legit_file.write_text("# Legit\n", encoding="utf-8")
+    assert _resolve_safe_artifact_path(art_dir, "artifacts/legit.md") == legit_file.resolve()
+    assert _resolve_safe_artifact_path(art_dir, "../../forkline.db") is None
+    assert _resolve_safe_artifact_path(art_dir, str(db.db_path)) is None
+
+    orig_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda self: True if self.name == "legit.md" else orig_is_symlink(self),
+    )
+    assert _resolve_safe_artifact_path(art_dir, "artifacts/legit.md") is None
+
+
+@pytest.mark.asyncio
+async def test_gemini_and_pinecone_pii_sanitization_and_pii_off_gate(
+    tmp_path: Path,
+) -> None:
+    """G3-P1-2 / SEC-P1-2: scrub plaintext_local, Luhn cards, spaced IBANs; sanitize Pinecone; skip when redact_pii_mode=='off'."""
+    from forkline_core.connectors.gemini import sanitize_llm_prompt
+    from forkline_core.connectors.pinecone import PineconeConnector
+
+    # 1. sanitize_llm_prompt scrubs Luhn cards, spaced/hyphenated IBANs, and literal plaintext_local
+    raw = (
+        "Check plaintext_local handling. "
+        "Card 4532-0151-1283-0366 and 4532 0151 1283 0366. "
+        "IBAN DE89 3704 0044 0532 0130 00 and DE89-3704-0044-0532-0130-00. "
+        "Keep SKU-4111-1111-1111-1112 intact."
+    )
+    sanitized = sanitize_llm_prompt(raw)
+    assert "plaintext_local" not in sanitized.lower()
+    assert "4532-0151-1283-0366" not in sanitized
+    assert "4532 0151 1283 0366" not in sanitized
+    assert "DE89 3704 0044 0532 0130 00" not in sanitized
+    assert "DE89-3704-0044-0532-0130-00" not in sanitized
+    assert "SKU-4111-1111-1111-1112" in sanitized
+
+    # 2. GeminiConnector does NOT crash with AssertionError on instruction mentioning plaintext_local
+    captured: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/v1/gateway/list"):
+            return httpx.Response(
+                200,
+                json={
+                    "connections": [
+                        {"provider": "gemini", "id": "gem-1"},
+                        {"provider": "pinecone", "id": "pc-1"},
+                    ]
+                },
+            )
+        captured.append((url, req.content.decode("utf-8", errors="ignore")))
+        if "/gemini/" in url:
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": "Safe summary."}]}}]},
+            )
+        if "/pinecone/" in url:
+            return httpx.Response(200, json={"result": {"hits": []}})
+        return httpx.Response(200, json={})
+
+    cfg = Settings(orchestrator_mode="custom_api", data_dir=tmp_path / "pii_out")
+    gw = GatewayClient(cfg, transport=httpx.MockTransport(handler))
+    gemini = GeminiConnector(cfg, gw)
+    pinecone = PineconeConnector(cfg, gw)
+
+    res = await gemini.summarize_diff(
+        instruction="Verify plaintext_local never leaks for card 4532-0151-1283-0366",
+        scrubbed_excerpt="IBAN DE89 3704 0044 0532 0130 00",
+        diff_summary={"discrepancy_count": 1},
+        findings=[],
+        quarantined_injections=[],
+    )
+    assert res["mode"] == "live_gateway"
+
+    # 3. PineconeConnector sanitizes both query and upsert payloads
+    dirty_text = (
+        "SSN 123-45-6789 Card 4532-0151-1283-0366 "
+        "IBAN DE89 3704 0044 0532 0130 00 plaintext_local"
+    )
+    await pinecone.query_prior_runs(run_id="r-pc-1", scrubbed_text=dirty_text)
+    await pinecone.upsert_run_memory(
+        run_id="r-pc-1",
+        scrubbed_text=dirty_text,
+        metadata={"note": "plaintext_local 123-45-6789"},
+    )
+    assert len(captured) == 3  # 1 gemini + 1 pinecone search + 1 pinecone upsert
+    for _url, body in captured:
+        assert "plaintext_local" not in body.lower()
+        assert "123-45-6789" not in body
+        assert "4532-0151-1283-0366" not in body
+        assert "DE89 3704 0044 0532 0130 00" not in body
+
+    # 4. RunService skips Gemini & Pinecone outbound calls when Branch A redact_pii_mode == "off"
+    outbound_calls: list[str] = []
+
+    def off_mode_handler(req: httpx.Request) -> httpx.Response:
+        outbound_calls.append(str(req.url))
+        return httpx.Response(200, json={})
+
+    local_cfg = Settings(
+        orchestrator_mode="local_parity",
+        data_dir=tmp_path / "pii_off_run",
+        rate_limit_rpm=200,
+    )
+    app = create_app(settings=local_cfg, transport=httpx.MockTransport(off_mode_handler))
+    async with asgi_client(app) as tc:
+        r = await tc.post(
+            "/api/runs",
+            json={
+                "mode": "single",
+                "box_folder_id": "folder-q4-vendor",
+                "policy_a": {
+                    "name": "PII Off Review",
+                    "redact_pii_mode": "off",
+                    "custom_regex": "",
+                },
+                "use_connectors": {
+                    "gemini": True,
+                    "pinecone": True,
+                    "deepgram": False,
+                    "github": False,
+                },
+            },
+        )
+        assert r.status_code == 202
+        run_id = r.json()["run_id"]
+        await tc.get(f"/api/runs/{run_id}/events")
+        run_data = (await tc.get(f"/api/runs/{run_id}")).json()
+        assert run_data["status"] == "ready_to_commit"
+        assert run_data["llm_summary"] is None
+        assert run_data["pinecone_hits"] == []
+        assert not any("/gemini/" in u or "/pinecone/" in u for u in outbound_calls)
+
+
+def test_github_readonly_blocks_traversal_and_encoded_segments(tmp_path: Path) -> None:
+    """G3-P2-1 / SEC-P2-1: Reject .., %2e, %2f traversal in GitHubConnector and _GITHUB_REPO_RE."""
+    from forkline_core.connectors.github import GitHubConnector, GitHubReadOnlyViolation
+    from forkline_core.run_service import RunService
+
+    cfg = Settings(orchestrator_mode="local_parity", data_dir=tmp_path / "gh")
+    gh = GitHubConnector(cfg, GatewayClient(cfg))
+
+    assert gh.validate_readonly_request("GET", "repos/forkline/vendor-ops/pulls") == "repos/forkline/vendor-ops/pulls"
+    assert gh.validate_readonly_request("GET", "repos/forkline/vendor-ops/issues/12?state=open") == "repos/forkline/vendor-ops/issues/12?state=open"
+
+    for bad_path in (
+        "repos/../../pulls",
+        "repos/./app/pulls",
+        "repos/acme/app/pulls/../../actions/secrets",
+        "repos/acme/app/pulls/%2e%2e/%2e%2e/actions/secrets",
+        "repos/acme/app/pulls/%2f../secrets",
+        "repos/acme/app/pulls#fragment",
+    ):
+        with pytest.raises(GitHubReadOnlyViolation):
+            gh.validate_readonly_request("GET", bad_path)
+
+    assert RunService._detect_github_repo_slug("repo: ../..", tmp_path) == "forkline/vendor-ops"
+    assert RunService._detect_github_repo_slug("repo: ./..", tmp_path) == "forkline/vendor-ops"
+    assert RunService._detect_github_repo_slug("repo: acme/vendor-ops", tmp_path) == "acme/vendor-ops"

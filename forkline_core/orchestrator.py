@@ -926,8 +926,7 @@ class StaticRestoreOrchestrator:
             try:
                 await self.gateway.sprites_control_request(
                     "POST",
-                    f"v1/sprites/{worker}/restore",
-                    json_body={"checkpoint": self.settings.darkroom_checkpoint},
+                    f"v1/sprites/{worker}/checkpoints/{self.settings.darkroom_checkpoint}/restore",
                     timeout_s=20.0,
                 )
                 await self.gateway.sprites_control_request(
