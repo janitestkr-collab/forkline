@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -301,11 +302,15 @@ def _extract_contract_clauses(
                         excerpt=clean_line[:140],
                     )
 
-            for rm in RATE_CARD_RE.finditer(clean_line):
-                sku = rm.group(1).upper()
-                amt = _parse_money(rm.group(2))
-                if amt is not None and not sku.startswith("PII"):
-                    clauses.setdefault("rate_card", {})[sku] = amt
+
+def _rate_card(visible_text: str) -> dict[str, float]:
+    """Private join table. Only numeric rates may be copied to the result."""
+    rates = {}
+    for match in RATE_CARD_RE.finditer(visible_text):
+        amount = _parse_money(match.group(2))
+        if amount is not None:
+            rates[match.group(1).upper()] = amount
+    return rates
 
 
 def _extract_transcript_waivers(
@@ -647,6 +652,7 @@ def execute_branch(
     out_dir_root: Path | None = None,
     preparsed_pdfs: dict[str, PdfInspectionResult] | None = None,
     include_xray: bool = True,
+    local_vault: bool = False,
     duckdb_con: Any | None = None,
 ) -> dict[str, Any]:
     """Execute one deterministic policy branch over read-only inputs using DuckDB + Python."""
@@ -735,6 +741,7 @@ def execute_branch(
 
             doc_clauses: dict[str, Any] = {}
             _extract_contract_clauses(pages_with_locators, fpath.name, box_id, fsha, doc_clauses)
+            doc_clauses["rate_card"] = _rate_card("\n".join(pdf_res.clean_pages))
             tier = classify_document_authority(fpath.name, kind, pdf_res.clean_text)
             parsed_docs.append(
                 _ParsedDocRecord(
@@ -798,6 +805,7 @@ def execute_branch(
             _extract_contract_clauses(
                 [(f"doc {fpath.name}", joined_md)], fpath.name, box_id, fsha, doc_clauses
             )
+            doc_clauses["rate_card"] = _rate_card(raw_text)
             tier = classify_document_authority(fpath.name, kind, joined_md)
             parsed_docs.append(
                 _ParsedDocRecord(
@@ -838,7 +846,13 @@ def execute_branch(
     csv_formula_hits: list[tuple[str, str, str, int, str, str, str]] = []
     _num_re = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 
-    for csv_path in csv_files:
+    # Intern original string pairs in this branch only. Preserve leading zeroes.
+    # Missing IDs cannot establish a match. No raw join keys enter DuckDB.
+    groups: dict[tuple[str, str], int] = {}
+    key_tokens: set[str] = set()
+    references: dict[tuple[str, int], str] = {}
+    waiver_terms = {w.keyword for w in transcript_waivers}
+    for file_num, csv_path in enumerate(csv_files, start=1):
         fsha = sha256_file(csv_path)
         box_id = box_ids.get(csv_path.name) or deterministic_box_file_id(csv_path.name, fsha)
         csv_preview_lines: list[str] = []
@@ -863,6 +877,12 @@ def execute_branch(
 
             for row_num, raw_row in enumerate(reader, start=2):
                 loc = f"row {row_num}"
+                source_id = (raw_row.get(c_inv_id) or "").strip() if c_inv_id else ""
+                supplier = (raw_row.get(c_vendor) or "").strip().casefold() if c_vendor else ""
+                source_sku = (raw_row.get(c_sku) or "").strip().upper() if c_sku else ""
+                source_desc = (raw_row.get(c_desc) or "") if c_desc else ""
+                invoice_group = groups.setdefault((supplier, source_id), len(groups)) if source_id else None
+                terms = sorted(t for t in waiver_terms if t in source_sku.lower() or t in source_desc.lower())
                 # Scrub every column in the CSV row so PII in any field is captured
                 scrubbed_row: dict[str, str] = {}
                 for col_name, col_val in raw_row.items():
@@ -871,6 +891,8 @@ def execute_branch(
                     s_val, _ = vault.scrub_text(
                         str(col_val or ""), file_name=csv_path.name, locator=loc
                     )
+                    if local_vault and col_name in (c_inv_id, c_vendor, c_sku):
+                        key_tokens.update(re.findall(r"\[PII:[A-Z_]+:\d+\]", s_val))
                     s_val = protect(s_val)
                     scrubbed_row[col_name] = s_val
                     stripped_cell = s_val.lstrip()
@@ -886,7 +908,8 @@ def execute_branch(
                 inv_id = (scrubbed_row.get(c_inv_id, "") if c_inv_id else "").strip() or f"ROW-{row_num}"
                 inv_date = (scrubbed_row.get(c_inv_date, "") if c_inv_date else "").strip()
                 due_date = (scrubbed_row.get(c_due_date, "") if c_due_date else "").strip()
-                vendor = (scrubbed_row.get(c_vendor, "") if c_vendor else "").strip() or "Vendor"
+                # Public references identify evidence rows, never private group numbers.
+                references[csv_path.name, row_num] = f"file-{file_num}-row-{row_num}"
                 sku = (scrubbed_row.get(c_sku, "") if c_sku else "").strip().upper()
                 desc = (scrubbed_row.get(c_desc, "") if c_desc else "").strip() or sku or inv_id
 
@@ -896,8 +919,8 @@ def execute_branch(
 
                 contracted_val = _parse_money(scrubbed_row.get(c_contracted)) if c_contracted else None
                 has_contracted = contracted_val is not None
-                if contracted_val is None and sku and sku in rate_card:
-                    contracted_val = rate_card[sku]
+                if contracted_val is None and source_sku in rate_card:
+                    contracted_val = rate_card[source_sku]
                     has_contracted = True
                 if contracted_val is None:
                     contracted_val = invoiced_val
@@ -924,8 +947,8 @@ def execute_branch(
                         box_id,
                         inv_id,
                         inv_date,
-                        vendor,
-                        sku,
+                        invoice_group,
+                        terms,
                         desc,
                         round(float(contracted_val), 2),
                         bool(has_contracted),
@@ -964,8 +987,8 @@ def execute_branch(
             box_file_id VARCHAR,
             invoice_id VARCHAR,
             invoice_date VARCHAR,
-            vendor VARCHAR,
-            sku VARCHAR,
+            invoice_group INTEGER,
+            waiver_terms VARCHAR[],
             description VARCHAR,
             contracted_usd DOUBLE,
             has_contracted BOOLEAN,
@@ -1015,7 +1038,13 @@ def execute_branch(
     tax_delta_usd = round(float(sum_tax_delta), 2)
 
     findings: list[dict[str, Any]] = []
-    blocked_invoice_ids_for_variance: set[str] = set()
+    variance_rows: set[tuple[str, int]] = set()
+    # Keep established references for unique, unmasked sample invoice labels.
+    labels = Counter(row[4] for row in invoice_rows)
+    for row in invoice_rows:
+        label = row[4]
+        if re.fullmatch(r"INV-\d{4}-\d{4}", label) and labels[label] == 1:
+            references[row[1], row[0]] = _inv_finding_prefix(label)
     blocked_rows: set[tuple[str, int]] = set()
     contract_net_evidence: ClauseEvidence | None = clauses.get("contract_net_terms")
 
@@ -1023,48 +1052,48 @@ def execute_branch(
     dupes = con.execute(
         """
         SELECT
-            invoice_id,
+            FIRST(invoice_id ORDER BY file_name, row_num),
             COUNT(*) AS cnt,
             ROUND(SUM(invoiced_usd) - MIN(invoiced_usd), 2) AS extra_usd,
-            MIN(file_name) AS file_name,
-            MIN(file_sha256) AS file_sha256,
-            MIN(box_file_id) AS box_file_id,
-            STRING_AGG(CAST(row_num AS VARCHAR), ',') AS rows_list
+            FIRST(file_sha256 ORDER BY file_name, row_num),
+            FIRST(box_file_id ORDER BY file_name, row_num),
+            LIST((file_name, row_num) ORDER BY file_name, row_num)
         FROM invoices
-        GROUP BY invoice_id
+        WHERE invoice_group IS NOT NULL
+        GROUP BY invoice_group
         HAVING COUNT(*) > 1
-        ORDER BY invoice_id
+        ORDER BY invoice_group
         """
     ).fetchall()
-    for inv_id, cnt, extra_usd, fname, fsha, box_id, rows_list in dupes:
+    for inv_id, cnt, extra_usd, fsha, box_id, members in dupes:
+        fname, first_row = members[0]
+        blocked_rows.update(members)
+        rows_list = ", ".join(f"{name} row {num}" for name, num in members)
         findings.append(
             _make_finding(
-                finding_id=f"{_inv_finding_prefix(inv_id)}-duplicate",
+                finding_id=f"{references[fname, first_row]}-duplicate",
                 category="duplicate_invoice",
                 label=f"Duplicate invoice ID {inv_id} ({cnt} occurrences)",
                 status="blocked",
                 value=float(extra_usd),
                 exposure_usd=max(0.0, float(extra_usd)),
                 severity="high",
-                rule_applied="unique_invoice_id == 1",
+                rule_applied="unique_invoice_id_per_supplier == 1",
                 box_file_id=box_id,
                 file_name=fname,
-                locator=f"rows {rows_list} ({inv_id})",
-                formula=f"COUNT({inv_id}) = {cnt}; duplicate_exposure = ${extra_usd:,.2f}",
+                locator=f"{rows_list} ({inv_id})",
+                formula=f"Same supplier and ID: {cnt} rows; SUM - MIN = duplicate_exposure = ${extra_usd:,.2f}",
                 computed_value=float(extra_usd),
                 input_sha256=fsha,
             )
         )
-        for r_tok in str(rows_list).split(","):
-            if r_tok.isdigit():
-                blocked_rows.add((fname, int(r_tok)))
 
     # 3b. Per-row DuckDB evaluation (rate variance, tax delta, net terms, missing receipts)
     row_results = con.execute(
         """
         SELECT
             row_num, file_name, file_sha256, box_file_id, invoice_id,
-            sku, description, contracted_usd, has_contracted, invoiced_usd,
+            description, contracted_usd, has_contracted, invoiced_usd,
             ROUND(invoiced_usd - contracted_usd, 2) AS var_usd,
             expected_tax_usd, tax_usd,
             ROUND(tax_usd - expected_tax_usd, 2) AS tdelta_usd,
@@ -1080,7 +1109,6 @@ def execute_branch(
         fsha,
         box_id,
         inv_id,
-        sku,
         desc,
         contracted_usd,
         has_contracted,
@@ -1092,7 +1120,7 @@ def execute_branch(
         net_terms_days,
         receipt_attached,
     ) in row_results:
-        ipref = _inv_finding_prefix(inv_id)
+        ipref = references[fname, row_num]
         row_key = (fname, int(row_num))
 
         # Rate / amount variance
@@ -1103,7 +1131,7 @@ def execute_branch(
             exposure = max(0.0, float(var_usd)) if over_tol else 0.0
             if over_tol:
                 blocked_rows.add(row_key)
-                blocked_invoice_ids_for_variance.add(inv_id)
+                variance_rows.add(row_key)
             findings.append(
                 _make_finding(
                     finding_id=f"{ipref}-variance",
@@ -1396,22 +1424,21 @@ def execute_branch(
 
     # 3f. Audio/transcript verbal commitment cross-check against DuckDB invoices
     for waiver in transcript_waivers:
-        kw_like = f"%{waiver.keyword}%"
         matched_rows = con.execute(
             """
             SELECT row_num, file_name, invoice_id, description, invoiced_usd
             FROM invoices
-            WHERE (LOWER(description) LIKE ? OR LOWER(sku) LIKE ?)
+            WHERE list_contains(waiver_terms, ?)
               AND invoiced_usd > 0.0
             ORDER BY row_num
             """,
-            [kw_like, kw_like],
+            [waiver.keyword],
         ).fetchall()
         for r_num, csv_name, inv_id, desc, billed_usd in matched_rows:
-            already_counted = inv_id in blocked_invoice_ids_for_variance
+            already_counted = (csv_name, r_num) in variance_rows
             findings.append(
                 _make_finding(
-                    finding_id=f"audio-{_safe_id(inv_id)}-waived-{waiver.keyword}",
+                    finding_id=f"audio-{references[csv_name, r_num]}-waived-{waiver.keyword}",
                     category="transcript_contradiction",
                     label=(
                         f"{inv_id} billed ${billed_usd:,.2f} despite verbal "
@@ -1550,7 +1577,11 @@ def execute_branch(
             "quarantined_injections": len(quarantined_contract_dicts),
         },
         "findings": findings,
-        "pii_map": vault.pii_map,
+        "pii_map": [
+            entry if local_vault and entry["token"] not in key_tokens
+            else {k: v for k, v in entry.items() if k != "plaintext_local"}
+            for entry in vault.pii_map
+        ],
         "scrubbed_excerpt": scrubbed_excerpt,
     }
 

@@ -453,7 +453,7 @@ class LocalParityOrchestrator:
                 cwd=str(self.pythonpath_override or work_root),
                 env=clean_env,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
                 timeout=max(1.0, timeout_ms / 1000.0),
                 check=False,
             )

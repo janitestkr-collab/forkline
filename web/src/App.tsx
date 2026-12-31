@@ -99,6 +99,8 @@ export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [folders, setFolders] = useState<BoxFolder[]>([]);
   const dedicated = bootstrap?.runtime.dedicated_chamber === true;
+  const simulatedBox = dedicated || bootstrap?.runtime.environment === 'local_parity'
+    || bootstrap?.runtime.storage_mode !== 'live_box_gateway';
   const [checkpoints, setCheckpoints] = useState<CheckpointEntry[]>([]);
   const [presets, setPresets] = useState<PolicyPreset[]>([]);
   const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
@@ -229,7 +231,9 @@ export function App() {
             tone: 'success',
             message: nextBoot.runtime.dedicated_chamber
               ? 'Analysis verified. Temporary worker files were cleared.'
-              : `Air-gapped fork ${formatForkName(fullRun.fork_name)} settled and reaped with zero cold storage.`,
+              : nextBoot.runtime.environment === 'local_parity'
+                ? 'Local comparison complete. Box saves stay on this device.'
+                : `Air-gapped fork ${formatForkName(fullRun.fork_name)} settled and reaped with zero cold storage.`,
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Failed to load completed run.';
@@ -735,7 +739,7 @@ export function App() {
     if (activeRun) {
       items.push({
         id: 'commit-branch',
-        label: dedicated ? 'Save branch locally' : `Commit Branch ${selectedBranch.toUpperCase()} to Box`,
+        label: simulatedBox ? 'Save branch locally' : `Commit Branch ${selectedBranch.toUpperCase()} to Box`,
         category: 'Box',
         run: () => {
           void handleCommitBranch(selectedBranch);
@@ -746,7 +750,7 @@ export function App() {
     if (commitReceipt) {
       items.push({
         id: 'open-commit-receipt',
-        label: dedicated ? 'Local receipt & simulated 403' : 'Open Box Commit Receipt & DELETE 403 Proof',
+        label: simulatedBox ? 'Local receipt & simulated 403' : 'Open Box Commit Receipt & DELETE 403 Proof',
         category: 'Box',
         run: () => setActiveOverlay('commit'),
       });
@@ -780,6 +784,7 @@ export function App() {
     activeRun,
     selectedBranch,
     dedicated,
+    simulatedBox,
     commitReceipt,
     presets,
     handleStartRun,
@@ -819,7 +824,7 @@ export function App() {
         <main className="page-main" data-mode={mode}>
           <div className="hero-header">
             <h1 id="main-console" tabIndex={-1} className="hero-title">
-              {dedicated ? 'Compare policies in a dedicated Sprite. Save to this session.' : 'Fork sandboxes. Diff untrusted files. Commit to Box.'}
+              {dedicated ? 'Compare policies in a dedicated Sprite. Save to this session.' : simulatedBox ? 'Compare policies locally. Save to simulated Box.' : 'Fork sandboxes. Diff untrusted files. Commit to Box.'}
             </h1>
           </div>
 
@@ -903,7 +908,7 @@ export function App() {
                 />
 
                 <DiffStage
-                  dedicated={dedicated}
+                  simulatedBox={simulatedBox}
                   run={activeRun}
                   mode={mode}
                   selectedBranch={selectedBranch}
@@ -930,10 +935,9 @@ export function App() {
 
         <footer className="scope-footer">
           <p>
-            {dedicated ? 'Use synthetic files. Each run has its own downloads. Simulated Box shows the latest save by filename and simulates DELETE 403. Rewind selects a result. Reset changes policies only. Temporary worker files are cleared.' : <>
-            Public sandbox writes strictly to /Forkline-Judge-Sandbox in Box with per-IP rate limits
-            (5 MB upload cap, 30 s auto-sleep). Self-hosted deployments bind your own Box and model
-            Sprites Connectors with zero credentials stored inside the Sprite.</>}
+            {dedicated ? 'Use synthetic files. Each run has its own downloads. Simulated Box shows the latest save by filename and simulates DELETE 403. Rewind selects a result. Reset changes policies only. Temporary worker files are cleared.' : simulatedBox
+              ? 'Local analysis uses simulated Box folders. Saves and DELETE 403 checks stay local.'
+              : 'Box writes use the configured gateway and its authorized sandbox folder.'}
           </p>
         </footer>
       </div>

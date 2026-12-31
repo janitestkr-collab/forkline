@@ -29,6 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Forkline isolated branch worker")
     parser.add_argument("--inputs", required=True, help="Read-only inputs directory")
     parser.add_argument("--policy", required=True, help="Policy JSON file")
+    parser.add_argument("--local-vault", action="store_true")
     parser.add_argument("--result-file", required=True, help="Output JSON result path")
     parser.add_argument("--redacted-dir", default=None, help="Optional redacted PDF directory")
     parser.add_argument("--out-dir-root", default=None, help="Root output dir for relative paths")
@@ -95,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir_root=out_dir_root,
         preparsed_pdfs=preparsed_pdfs,
         include_xray=not bool(args.skip_xray),
+        local_vault=args.local_vault,
         duckdb_con=warm_con,
     )
 

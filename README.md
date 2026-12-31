@@ -1,6 +1,6 @@
 # Forkline
 
-[Watch the walkthrough](https://youtu.be/0YeYueRbpOg) · [Dedicated Sprite setup](ops/sprites/DEDICATED.md)
+[Watch the earlier local simulation](https://youtu.be/0YeYueRbpOg) · [Dedicated Sprite setup](ops/sprites/DEDICATED.md)
 
 Which invoice changes its verdict when a reviewer relaxes a policy? Pick a sample pack or upload a synthetic PDF, CSV or Markdown file. Set two policies, compare the deltas and inspect each finding against its source. Save one branch and download the dossier, ledger and available redacted PDFs.
 
@@ -16,15 +16,19 @@ In dedicated mode the Sprites Custom API connector sends documents and policies 
 
 Use non-sensitive documents only. The worker processes original inputs before redaction. Optional model and audio providers are disabled for this workflow. Strict counts detected financial and government identifiers, contacts and configured patterns. Standard omits contacts from the policy count. Shared text has a separate safeguard for recognized IDs and contacts. Off disables PDF output. Only verified text reconstructions are downloadable or saved. Review for missed data. DNS failure, timeout and TCP refusal are distinct observations and cannot confirm host policy. The operator checks Fly’s host rules separately. The document connector cannot read or change them. Local screenshots, video and fixture tests do not establish a live gateway run.
 
-## Console Captures (`Local Sandbox Parity`)
+The video shows an earlier local build. Its network indicators and Box simulation do not document a Fly deployment. The current console reports probe outcomes separately from host policy.
 
-![Forkline A/B Diff Console — Local Sandbox Parity (1440x900)](docs/evidence/forkline-ab-diff-desktop.png)
+### Reproduce invoice matching
 
-| 4-Point Security & Exfil Probe · Parity (1440x900) | Diff-First Mobile Console · Parity (390x844) |
-| :---: | :---: |
-| ![Forkline Exfil Probe — Local Sandbox Parity](docs/evidence/forkline-exfil-probe-desktop.png) | ![Forkline Mobile 390px — Local Sandbox Parity](docs/evidence/forkline-mobile-390.png) |
+Run `python -m pytest tests/integration/test_private_outputs.py -k identity`. For a manual check, upload this synthetic CSV and select only that file.
 
----
+```csv
+invoice_id,vendor,invoiced_usd
+2026000001,Demo,100
+2026000002,Demo,200
+```
+
+Compare Strict, Standard and Off. Each should show $300 invoiced and no duplicate. Change the second ID to match the first and rerun. The ledger and dossier should report one duplicate and $200 exposure (sum minus the smallest invoice). Matching uses the trimmed invoice ID, including leading zeroes, and the trimmed supplier with case ignored. Missing invoice IDs are skipped for this check. Missing suppliers share the same unnamed group. Display masks do not determine identity.
 
 ## Quickstart
 

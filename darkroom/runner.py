@@ -301,6 +301,7 @@ def _build_branch_worker_cmd(
     parsed_snapshot_path: Path | None = None,
     wait_stdin_ready: bool = False,
     skip_xray: bool = False,
+    local_vault: bool = False,
 ) -> list[str]:
     cmd = [
         sys.executable,
@@ -322,6 +323,8 @@ def _build_branch_worker_cmd(
         cmd.extend(["--parsed-snapshot", str(parsed_snapshot_path)])
     if wait_stdin_ready:
         cmd.append("--wait-stdin-ready")
+    if local_vault:
+        cmd.append("--local-vault")
     if skip_xray:
         cmd.append("--skip-xray")
     return cmd
@@ -336,6 +339,7 @@ def _run_isolated_branch_subprocess(
     redacted_subdir: str | None = None,
     parsed_snapshot_path: Path | None = None,
     skip_xray: bool = False,
+    local_vault: bool = False,
 ) -> dict[str, Any]:
     """Run one branch inside a dedicated OS working directory and sanitized subprocess env."""
     work_dir = out_dir / f"_work_{branch_tag}"
@@ -352,6 +356,7 @@ def _run_isolated_branch_subprocess(
         parsed_snapshot_path=parsed_snapshot_path,
         wait_stdin_ready=False,
         skip_xray=skip_xray,
+        local_vault=local_vault,
     )
 
     try:
@@ -626,6 +631,7 @@ def run_darkroom(
                 parsed_snapshot_path=snapshot_path,
                 wait_stdin_ready=True,
                 skip_xray=False,
+                local_vault=allow_local_parity,
             )
             stdout_a_log = work_a / "stdout.log"
             stderr_a_log = work_a / "stderr.log"
@@ -671,6 +677,7 @@ def run_darkroom(
                     parsed_snapshot_path=snapshot_path,
                     wait_stdin_ready=True,
                     skip_xray=True,
+                    local_vault=allow_local_parity,
                 )
                 stdout_b_log = work_b / "stdout.log"
                 stderr_b_log = work_b / "stderr.log"
@@ -829,6 +836,7 @@ def run_darkroom(
                 emit_redacted=True,
                 redacted_subdir="redacted",
                 skip_xray=False,
+                local_vault=allow_local_parity,
             )
             branch_a = res_a["branch"]
             redacted_pdfs = res_a["redacted_pdfs"]
@@ -844,6 +852,7 @@ def run_darkroom(
                     emit_redacted=True,
                     redacted_subdir="redacted_b",
                     skip_xray=True,
+                    local_vault=allow_local_parity,
                 )
                 branch_b = res_b["branch"]
                 redacted_pdfs_b = res_b["redacted_pdfs"]

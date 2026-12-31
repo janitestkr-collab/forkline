@@ -179,7 +179,9 @@ def test_arbitrary_custom_csv_and_formula_neutralization(tmp_path: Path) -> None
     assert totals["variance_usd"] == 150.0
 
     categories = {f["category"] for f in res["branch"]["findings"]}
-    assert {"duplicate_invoice", "invoice_variance", "net_terms_drift", "missing_receipt"}.issubset(
+    # BILL-901 belongs to two distinct suppliers, both with inert formula inputs.
+    assert "duplicate_invoice" not in categories
+    assert {"csv_formula_injection", "invoice_variance", "net_terms_drift", "missing_receipt"}.issubset(
         categories
     )
 

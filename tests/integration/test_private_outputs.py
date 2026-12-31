@@ -141,3 +141,78 @@ def test_active_and_linked_folders_survive_expiry(tmp_path):
     ws.last_use = time.monotonic()-3601
     _expire_sessions(root,sessions)
     assert not active.exists() and not sessions and linked.exists() and marker.exists()
+
+
+@pytest.mark.parametrize("first,second,duplicate", [
+    ("2026000001", "2026000002", False), ("2026000001", "2026000001", True),
+    ("0000000001", "1", False), ("001A", "01A", False), ("001A", "001A", True),
+])
+def test_invoice_identity_is_independent_of_output_masking(tmp_path, first, second, duplicate):
+    import csv
+
+    rows = f"invoice_id,vendor,invoiced_usd\n{first},Demo,100\n{second},Demo,200\n"
+    with TestClient(create_app(config(tmp_path), transport=httpx.MockTransport(LocalFly(tmp_path)))) as client:
+        client.get("/api/bootstrap").raise_for_status()
+        file = client.post("/api/box/upload", files={"file": ("demo.csv", rows.encode())}).json()
+        for left, right in [("strict", "standard"), ("standard", "off")]:
+            body = {"file_ids": [file["box_file_id"]], "policy_a": {"redact_pii_mode": left},
+                    "policy_b": {"redact_pii_mode": right}}
+            base = "/api/runs/" + client.post("/api/runs", json=body).json()["run_id"]
+            events = client.get(base + "/events").text
+            assert "event: done" in events
+            result = client.get(base).json()
+            visible = events + json.dumps(result)
+            for branch in ("a", "b"):
+                data = result["branch_" + branch]
+                assert data["totals"]["invoiced_total_usd"] == 300
+                assert data["totals"]["auto_approved_count"] == (0 if duplicate else 2)
+                assert [f["exposure_usd"] for f in data["findings"]] == ([200] if duplicate else [])
+                for fmt in ("csv", "md", "json"):
+                    response = client.get(base + "/export", params={"format": fmt, "branch": branch})
+                    response.raise_for_status()
+                    visible += response.text
+                    if fmt == "csv":
+                        ledger = list(csv.DictReader(io.StringIO(response.text)))
+                        assert [(f["category"], float(f["exposure_usd"])) for f in ledger] == (
+                            [("duplicate_invoice", 200)] if duplicate else [])
+                    if fmt == "md":
+                        assert ("duplicate_exposure = $200.00" in response.text) == duplicate
+            assert "invoice_group" not in visible
+            for number in ("2026000001", "2026000002", "0000000001"):
+                assert number not in visible
+
+
+def test_supplier_identity_join_and_cross_file_receipts(tmp_path):
+    (tmp_path/"a.csv").write_text(
+        "invoice_id,vendor,sku,invoiced_usd\n"
+        "2026000001,a@example.org,SKU-2026000001,100\n"
+        "2026000001,b@example.org,SKU-2026000002,200\n"
+        ",a@example.org,,20\n")
+    (tmp_path/"b.csv").write_text(
+        "invoice_id,vendor,invoiced_usd\n2026000001,a@example.org,110\n"
+        "2026000001,b@example.org,220\n,a@example.org,20\n")
+    (tmp_path/"rates.md").write_text("SKU-2026000001: $90\nSKU-2026000002: $180\n")
+    for mode in ("standard", "strict", "off"):
+        result = reconcile.execute_branch(tmp_path, PolicyConfig(redact_pii_mode=mode))["branch"]
+        dupes = [f for f in result["findings"] if f["category"] == "duplicate_invoice"]
+        assert sorted(f["exposure_usd"] for f in dupes) == [110, 220]
+        assert len({f["id"] for f in dupes}) == 2
+        assert all("b.csv" in f["reasoning"]["locator"] for f in dupes)
+        assert not any(raw in json.dumps(result) for raw in (
+            "a@example.org", "b@example.org", "2026000001", "2026000002", "invoice_group", "plaintext_local"))
+        assert result["totals"]["variance_usd"] == 30
+        assert result["totals"]["auto_approved_count"] == 2
+
+def test_masked_variance_never_suppresses_another_invoice_waiver(tmp_path):
+    (tmp_path/"bills.csv").write_text(
+        "invoice_id,vendor,description,contracted_usd,invoiced_usd\n"
+        "2026000001,Demo,Setup,50,100\n2026000002,Demo,Setup,200,200\n")
+    (tmp_path/"note.md").write_text("We waived $200 setup fees.")
+    for mode in ("standard", "strict", "off"):
+        branch = reconcile.execute_branch(
+            tmp_path, PolicyConfig(redact_pii_mode=mode, variance_tolerance_usd=0), local_vault=True
+        )["branch"]
+        assert "2026000001" not in json.dumps(branch) and "2026000002" not in json.dumps(branch)
+        waived = [f for f in branch["findings"] if f["category"] == "transcript_contradiction"]
+        assert [f["exposure_usd"] for f in waived] == [0, 200]
+        assert len({f["id"] for f in waived}) == 2

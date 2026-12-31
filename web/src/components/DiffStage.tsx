@@ -12,7 +12,6 @@ import {
   computeCommitArtifactCount,
   formatArtifactCountLabel,
   formatMetricCell,
-  formatShortPolicyName,
   shortHash,
 } from '../lib/format';
 import {
@@ -27,7 +26,7 @@ import {
 const ReasoningDrawer = lazy(() => import('./ReasoningDrawer'));
 
 interface DiffStageProps {
-  dedicated?: boolean;
+  simulatedBox?: boolean;
   run: RunRecord | null;
   mode: RunMode;
   selectedBranch: 'a' | 'b';
@@ -96,7 +95,7 @@ export const DiffStage: FC<DiffStageProps> = ({
   mode,
   selectedBranch,
   onSelectBranch,
-  dedicated,
+  simulatedBox,
   commitIsPrimary,
   committing,
   commitReceipt,
@@ -171,12 +170,12 @@ export const DiffStage: FC<DiffStageProps> = ({
     };
   }, [exportOpen]);
 
-  const branchALabel = `Branch A · ${formatShortPolicyName(run?.policy_a.name, 'Strict')}`;
-  const branchBLabel = `Branch B · ${formatShortPolicyName(run?.policy_b?.name, 'Standard')}`;
+  const branchALabel = `Branch A · PII ${run?.branch_a?.masking?.policy ?? run?.policy_a.redact_pii_mode ?? 'pending'}`;
+  const branchBLabel = `Branch B · PII ${run?.branch_b?.masking?.policy ?? run?.policy_b?.redact_pii_mode ?? 'pending'}`;
   const firstFinding = findings[0] ?? null;
   const firstReasoning = firstFinding?.reasoning ?? null;
   const activeRunId = run?.id ?? run?.run_id ?? '';
-  const commitBtnText = dedicated
+  const commitBtnText = simulatedBox
     ? (committing ? 'Saving…' : `Save Branch ${effectiveBranch.toUpperCase()} locally`)
     : committing
     ? 'Committing to Box'
