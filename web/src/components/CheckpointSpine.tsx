@@ -4,6 +4,7 @@ import { formatCheckpointComment, formatDurationMs } from '../lib/format';
 import { IconCheck, IconChevron, IconRewind, IconStatusNode } from './Icons';
 
 interface CheckpointSpineProps {
+  dedicated?: boolean;
   checkpoints: CheckpointEntry[];
   activeRun: RunRecord | null;
   mode: RunMode;
@@ -16,6 +17,7 @@ interface CheckpointSpineProps {
 const STREAM_AUTO_SCROLL_THRESHOLD_PX = 52;
 
 export const CheckpointSpine: FC<CheckpointSpineProps> = ({
+  dedicated,
   checkpoints,
   activeRun,
   mode,
@@ -110,8 +112,8 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
 
   const policyAName = activeRun?.policy_a.name ?? 'Strict Audit';
   const policyBName = activeRun?.policy_b?.name ?? 'Standard';
-  const egressLabel = activeRun?.preflight.egress_policy ?? 'DENY *';
-  const connectorsVisible = activeRun?.preflight.connectors_visible ?? 0;
+  const egressLabel = activeRun?.preflight?.egress_policy ?? (dedicated ? 'Pending' : 'DENY *');
+  const connectorsVisible = activeRun?.preflight?.connectors_visible ?? 0;
   const showPostureFooter = !streamOpen || streamSteps.length === 0;
 
   return (
@@ -129,7 +131,7 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
       >
         <span className="spine-mobile-left">
           <IconStatusNode className="runtime-glyph" size={10} />
-          <span className="mono-id">Checkpoint {activeCp?.id ?? 'v14'}</span>
+          <span className="mono-id">Checkpoint {activeCp?.id ?? (dedicated ? '—' : 'v14')}</span>
           <span className="spine-mobile-rewind">
             <IconRewind size={11} />
             <span>Rewind</span>
@@ -150,7 +152,7 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
       <div className="spine-body">
         <div>
           <div className="section-heading-row">
-            <h2 className="section-heading">Checkpoint &amp; Fork Spine</h2>
+            <h2 className="section-heading">{dedicated ? 'Session history' : 'Checkpoint & Fork Spine'}</h2>
             {activeRun ? (
               <span className="section-meta mono-figure">
                 {formatDurationMs(activeRun.duration_ms)}
@@ -199,12 +201,12 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
                   ) : null}
 
                   {cp.active ? (
-                    <ul className="spine-branches" aria-label="Ephemeral fork branches">
+                    <ul className="spine-branches" aria-label={dedicated ? 'Policy comparison' : 'Ephemeral fork branches'}>
                       <li className="spine-branch-item">
                         <div className="spine-branch-head">
-                          <span className="spine-branch-name mono-id">fork-a</span>
+                          <span className="spine-branch-name mono-id">{dedicated ? 'policy-a' : 'fork-a'}</span>
                           <span className="chip chip--success spine-branch-pill mono-code">
-                            {egressLabel}, labels:{connectorsVisible === 0 ? '[]' : `[${connectorsVisible}]`}
+                            {dedicated ? egressLabel : `${egressLabel}, labels:${connectorsVisible === 0 ? '[]' : `[${connectorsVisible}]`}`}
                           </span>
                         </div>
                         <span className="spine-branch-policy" title={policyAName}>
@@ -214,8 +216,8 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
                       {mode !== 'single' ? (
                         <li className="spine-branch-item" data-testid="spine-branch-b">
                           <div className="spine-branch-head">
-                            <span className="spine-branch-name mono-id">fork-b</span>
-                            <span className="chip spine-branch-pill">isolated · Branch B</span>
+                            <span className="spine-branch-name mono-id">{dedicated ? 'policy-b' : 'fork-b'}</span>
+                            <span className="chip spine-branch-pill">{dedicated ? 'Branch B' : 'isolated · Branch B'}</span>
                           </div>
                           <span className="spine-branch-policy" title={policyBName}>
                             {policyBName}
@@ -233,8 +235,8 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
                       data-testid={`rewind-confirm-${cp.id}`}
                     >
                       <p className="confirm-inline-text">
-                        Restore POSIX disk and SQLite WAL to checkpoint{' '}
-                        <span className="mono-id">{cp.id}</span>? Reconnect takes 1 to 3 seconds.
+                        {dedicated ? 'Show the saved result at' : 'Restore POSIX disk and SQLite WAL to checkpoint'}{' '}
+                        <span className="mono-id">{cp.id}</span>? {dedicated ? 'Files stay unchanged.' : 'Reconnect takes 1 to 3 seconds.'}
                       </p>
                       <div className="confirm-inline-actions">
                         <button
@@ -287,7 +289,7 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
                 data-testid="stream-toggle"
               >
                 <span className="stream-toggle-label">
-                  <span className="section-heading">Fork stream</span>
+                  <span className="section-heading">{dedicated ? 'Analysis log' : 'Fork stream'}</span>
                   <span className="section-meta mono-figure">
                     · {streamSteps.length} {streamSteps.length === 1 ? 'event' : 'events'}
                   </span>
@@ -347,7 +349,7 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
             </div>
             <div className="chamber-posture-row">
               <span className="section-meta">Disk</span>
-              <span className="mono-code">--ephemeral-disk</span>
+              <span className="mono-code">{dedicated ? (activeRun?.preflight?.passed ? 'Reset to v1' : 'Pending') : '--ephemeral-disk'}</span>
             </div>
           </div>
         ) : null}

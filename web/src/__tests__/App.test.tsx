@@ -549,6 +549,26 @@ afterEach(() => {
 });
 
 describe('Forkline App v2.0 integration', () => {
+  it('distinguishes a dedicated worker from simulated Box storage', async () => {
+    const fixture = makeBootstrapFixture();
+    Object.assign(fixture.runtime, {
+      environment: 'custom_api', dedicated_chamber: true, storage_mode: 'local_box_parity',
+      badge_label: 'Sprites 2 · Custom API · Simulated Box',
+    });
+    mockBackend(fixture);
+    const view = mountElement(<App />);
+    try {
+      await waitForAssert(() => {
+        expect(byTestId(view.container, 'runtime-badge').textContent).toContain('Custom API');
+      });
+      expect(byTestId(view.container, 'mobile-trust-line').textContent).toContain('Simulated Box');
+      expect(byTestId(view.container, 'proof-pill-box-delete').textContent).toContain('Simulated');
+      expect(byTestId(view.container, 'commit-primary-btn').textContent).toContain('locally');
+      expect(view.container.textContent).not.toMatch(/Sprites 2 Live|--ephemeral-disk/);
+    } finally {
+      view.unmount();
+    }
+  });
   it('renders 4-row diff, dynamic artifact count, single commit CTA, top finding summary, Chamber Posture, and Exfil Probe Model View', async () => {
     mockBackend();
     const view = mountElement(<App />);
@@ -708,7 +728,8 @@ describe('Forkline App v2.0 integration', () => {
       await waitForAssert(() => {
         const resultText = byTestId(view.container, 'delete-guard-result').textContent ?? '';
         expect(resultText).toContain('403 Blocked · source_intact: true');
-        expect(resultText).toContain('Live probe');
+        expect(resultText).toContain('Local simulation');
+        expect(resultText).not.toContain('Live probe');
         expect(resultText).toContain('10:24:30 UTC');
       });
     } finally {

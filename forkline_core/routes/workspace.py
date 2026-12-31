@@ -17,7 +17,7 @@ router = APIRouter(prefix="/api", tags=["workspace"])
 
 @router.get("/health")
 async def get_health(request: Request) -> dict[str, Any]:
-    settings = request.app.state.settings
+    settings = request.state.workspace.settings
     return {
         "status": "ok",
         "orchestrator_mode": settings.orchestrator_mode,
@@ -27,7 +27,7 @@ async def get_health(request: Request) -> dict[str, Any]:
 
 @router.get("/bootstrap")
 async def get_bootstrap(request: Request) -> dict[str, Any]:
-    state = request.app.state
+    state = request.state.workspace
     settings = state.settings
     db = state.db
     snapshot = db.get_bootstrap_snapshot()
@@ -36,6 +36,9 @@ async def get_bootstrap(request: Request) -> dict[str, Any]:
     presets = snapshot["presets"]
     latest_run = snapshot["latest_run"]
     spend_usd = snapshot["spend_usd"]
+    selection = state.run_service.selected_run_id()
+    if selection:
+        latest_run = db.get_run(selection)
 
     connectors, box_folders, active_sprites = await asyncio.gather(
         state.gateway.discover_connectors(),
@@ -47,11 +50,15 @@ async def get_bootstrap(request: Request) -> dict[str, Any]:
         run_record=latest_run,
         connectors=connectors,
     )
+    if settings.dedicated:
+        box_folders = [folder for folder in box_folders if folder["id"] != "folder-outputs"]
 
     payload = {
         "runtime": {
             "environment": settings.orchestrator_mode,
             "badge_label": settings.badge_label,
+            "storage_mode": settings.storage_mode,
+            "dedicated_chamber": settings.dedicated,
             "sprite_name": settings.sprite_name,
             "region": settings.region,
             "state": "running",
@@ -59,7 +66,7 @@ async def get_bootstrap(request: Request) -> dict[str, Any]:
             "max_sprites": settings.max_sprites,
             "spend_usd": spend_usd,
             "spend_limit_usd": settings.spend_limit_usd,
-            "current_checkpoint_id": active_cp["id"] if active_cp else "v14",
+            "current_checkpoint_id": active_cp["id"] if active_cp else ("—" if settings.dedicated else "v14"),
             "sprites_api_version": SPRITES_API_VERSION,
         },
         "connectors": connectors,
@@ -78,7 +85,7 @@ async def upload_box_file(
     folder_id: str = Form(default="folder-q4-vendor"),
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
-    state = request.app.state
+    state = request.state.workspace
     settings = state.settings
 
     raw_name = file.filename or ""
@@ -119,6 +126,11 @@ async def upload_box_file(
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file cannot be empty.")
 
+    if settings.dedicated:
+        folders = await state.box.list_folders()
+        folder = next((f for f in folders if f["id"] == folder_id and folder_id != "folder-outputs"), None)
+        if not folder or len(folder["files"]) >= 24 or sum(f["size_bytes"] for f in folder["files"]) + total > 16 * 1024**2:
+            raise HTTPException(status_code=400, detail="Select an input folder below 24 files and 16 MiB.")
     res = await state.box.upload_file(folder_id, safe_name, content)
     return {
         "box_file_id": res["box_file_id"],
@@ -138,13 +150,13 @@ async def run_nightly_box_sweep(
     force: bool = Query(default=False),
 ) -> dict[str, Any]:
     """Loopback-only Sprites 2 cron Automation endpoint (`nightly-box-sweep`)."""
-    if not is_loopback_request(request):
+    if request.state.workspace.settings.dedicated or not is_loopback_request(request):
         raise HTTPException(
             status_code=403,
             detail="Automation sweep endpoint is restricted to loopback (127.0.0.1 / ::1) callers.",
         )
     try:
-        return await request.app.state.run_service.run_automation_sweep(force=force)
+        return await request.state.workspace.run_service.run_automation_sweep(force=force)
     except LeaseBusyError as exc:
         raise HTTPException(
             status_code=409,

@@ -28,9 +28,16 @@ async def create_run(
     payload: RunCreateRequest,
     request: Request,
 ) -> dict[str, Any]:
-    state = request.app.state
+    state = request.state.workspace
+    if state.settings.dedicated and any(payload.use_connectors.model_dump().values()):
+        raise HTTPException(status_code=400, detail="Optional providers are disabled in this workspace.")
+    if state.settings.dedicated and payload.box_folder_id not in {
+        folder["id"] for folder in await state.box.list_folders() if folder["id"] != "folder-outputs"
+    }:
+        raise HTTPException(status_code=400, detail="Select a session input folder.")
     try:
-        return await state.run_service.start_run(payload, client_ip=_client_ip(request))
+        created = await state.run_service.start_run(payload, client_ip=_client_ip(request))
+        return created
     except RateLimitExceededError as exc:
         raise HTTPException(
             status_code=429,
@@ -47,7 +54,7 @@ async def create_run(
 
 @router.get("/runs/{run_id}")
 async def get_run(run_id: str, request: Request) -> dict[str, Any]:
-    run = request.app.state.db.get_run(run_id)
+    run = request.state.workspace.db.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
     return strip_pii_plaintext(run)
@@ -61,14 +68,14 @@ async def get_run_xray(
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     try:
-        return strip_pii_plaintext(request.app.state.run_service.get_run_xray(run_id))
+        return strip_pii_plaintext(request.state.workspace.run_service.get_run_xray(run_id))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/runs/{run_id}/events")
 async def stream_run_events(run_id: str, request: Request) -> StreamingResponse:
-    state = request.app.state
+    state = request.state.workspace
     if state.db.get_run(run_id) is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
 
@@ -91,7 +98,7 @@ async def export_run_artifact(
     branch: BranchKey = Query(default="a"),
     source: str | None = Query(default=None),
 ) -> Response:
-    state = request.app.state
+    state = request.state.workspace
     try:
         content, media_type, filename = state.run_service.build_export_payload(
             run_id, fmt=format, branch=branch, source=source

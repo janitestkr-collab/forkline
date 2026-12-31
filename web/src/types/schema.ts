@@ -28,6 +28,8 @@ export interface UseConnectorsConfig {
 }
 
 export interface RuntimeInfo {
+  dedicated_chamber?: boolean;
+  storage_mode?: 'local_box_parity' | 'live_box_gateway';
   environment: 'sprites_2' | 'local_parity' | string;
   badge_label: string;
   sprite_name: string;
@@ -354,10 +356,12 @@ export interface RunRecord {
 }
 
 export interface SecurityProof {
+  storage_mode?: 'local_box_parity' | 'live_box_gateway';
   vm_env_secrets_found: number;
   fs_secrets_found: number;
   core_connectors: ConnectorInfo[];
   chamber_preflight_connectors: ConnectorInfo[];
+  chamber_preflight_confirmed?: boolean;
   host_egress_policy: {
     domain: string;
     action: string;

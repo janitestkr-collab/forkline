@@ -16,6 +16,7 @@ import { IconCheck, IconRewind, IconSliders } from './Icons';
 import '../styles/overlays.css';
 
 export interface PolicyEditorPanelProps {
+  dedicated?: boolean;
   mode: RunMode;
   presets: PolicyPreset[];
   activePresetId: string;
@@ -53,6 +54,7 @@ export const PolicyEditorPanel: FC<PolicyEditorPanelProps> = ({
   onChangePolicyB,
   instruction,
   onChangeInstruction,
+  dedicated,
   useConnectors,
   onToggleConnector,
 }) => {
@@ -379,7 +381,7 @@ export const PolicyEditorPanel: FC<PolicyEditorPanelProps> = ({
         ) : null}
       </form>
 
-      <div className="connectors-bar">
+      {!dedicated && <div className="connectors-bar">
         <span className="field-label">Optional Sprites 2 connectors (scrubbed excerpts only)</span>
         <div className="connector-toggle-group" role="group" aria-label="Optional connectors">
           {CONNECTOR_OPTIONS.map((item) => (
@@ -395,7 +397,7 @@ export const PolicyEditorPanel: FC<PolicyEditorPanelProps> = ({
             </button>
           ))}
         </div>
-      </div>
+      </div>}
 
       <div className="policy-instruction-row">
         <label className="field-label" htmlFor={instructionId}>

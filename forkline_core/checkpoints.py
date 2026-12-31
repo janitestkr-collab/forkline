@@ -213,7 +213,7 @@ class CheckpointManager:
         t0 = time.perf_counter()
         remote_id: str | None = None
 
-        if not self.settings.is_local_parity:
+        if not self.settings.local_storage:
             sprite_env_bin = shutil.which("sprite-env")
             if sprite_env_bin:
                 proc = await asyncio.to_thread(
@@ -253,7 +253,7 @@ class CheckpointManager:
 
         elapsed_ms = max(5, int((time.perf_counter() - t0) * 1000))
         snap_payload = dict(snapshot or {"restored_run_id": run_id})
-        if not self.settings.is_local_parity:
+        if not self.settings.local_storage:
             snap_payload["remote_verified"] = remote_id is not None
         return self.db.create_checkpoint(
             checkpoint_id=remote_id,
@@ -300,7 +300,7 @@ class CheckpointManager:
             previous = self.db.get_active_checkpoint()
             previous_id = previous["id"] if previous else checkpoint_id
 
-            if self.settings.is_local_parity:
+            if self.settings.local_storage:
                 if target is None:
                     raise CheckpointNotFoundError(
                         f"Checkpoint '{checkpoint_id}' not found."
@@ -384,7 +384,7 @@ class CheckpointManager:
             return {
                 "rewinding_to": checkpoint_id,
                 "previous_checkpoint": previous_id,
-                "expected_reconnect_ms": 2500 if not self.settings.is_local_parity else 150,
+                "expected_reconnect_ms": 2500 if not self.settings.local_storage else 150,
                 "restored_run_id": restored_run_id,
                 "checkpoints": self.db.list_checkpoints(),
             }

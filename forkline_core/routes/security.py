@@ -16,7 +16,7 @@ async def get_security_proof(
     request: Request,
     run_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    return await request.app.state.auditor.build_proof(run_id=run_id)
+    return await request.state.workspace.auditor.build_proof(run_id=run_id)
 
 
 @router.post("/security/test-delete-guard")
@@ -26,7 +26,7 @@ async def test_delete_guard(
     payload: DeleteGuardTestRequest | None = Body(default=None),
 ) -> dict[str, Any]:
     """Execute an on-demand non-destructive Box `DELETE 403` proof (per-IP rate-limited)."""
-    state = request.app.state
+    state = request.state.workspace
     cfg = state.settings
     limit = min(cfg.rate_limit_rpm, cfg.rate_limit_delete_guard_rpm)
     allowed, _remaining, retry_after = state.db.check_and_increment_rate_limit(

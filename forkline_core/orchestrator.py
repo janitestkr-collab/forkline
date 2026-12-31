@@ -948,6 +948,9 @@ def build_orchestrator(
     settings: Settings,
     gateway: GatewayClient,
 ) -> ForkOrchestrator:
+    if settings.dedicated:
+        from forkline_core.dedicated import DedicatedChamber
+        return DedicatedChamber(settings, gateway)
     if settings.orchestrator_mode == "custom_api":
         return CustomApiOrchestrator(settings, gateway)
     if settings.orchestrator_mode == "fly_broker":

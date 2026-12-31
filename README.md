@@ -1,66 +1,28 @@
 # Forkline
 
-**Fork sandboxes. Diff untrusted files. Commit to Box.** · [78s Walkthrough Demo (YouTube)](https://youtu.be/9aAEh6Di_QI)
+[Watch the walkthrough](https://youtu.be/0YeYueRbpOg) · [Dedicated Sprite setup](ops/sprites/DEDICATED.md)
 
-Forkline is a zero-credential, air-gapped A/B policy diff console for untrusted document packs, built on **Fly.io Sprites 2** (`Sprites-Api-Version: 2026-12-01`) and **Box**. Drop an untrusted vendor contract PDF, invoice CSV, checklist Markdown, or executive voice note into Box, fork an ephemeral Linux chamber from a stopped golden checkpoint (`darkroom-base@v1`), inspect deterministic DuckDB deltas with SHA-256 reasoning citations, and commit the winning branch back to Box as versioned, physically PII-redacted artifacts—without ever storing an API key or OAuth token inside a VM.
+Which invoice changes its verdict when a reviewer relaxes a policy? Pick a sample pack or upload a synthetic PDF, CSV or Markdown file. Set two policies, compare the deltas and inspect each finding against its source. Save one branch and download the dossier, ledger and available redacted PDFs.
 
----
+## Choose a runtime
 
-## Why a Full Air-Gapped Linux Sprite Is Mandatory
+| Mode | Where analysis runs | Where files go |
+| --- | --- | --- |
+| Local Sandbox Parity (default) | Local Python subprocesses | Local simulated Box folders |
+| Custom API with explicit `local_box_parity` | Dedicated `darkroom-base` Sprite restored from `v1` for each analysis | Per-session files on `forkline-core`. Box saves and DELETE 403 are simulations |
+| Existing Box deployment | Separately configured orchestrator | Live Box gateway when bound and authorized |
 
-Serverless functions cannot safely dissect hostile multi-layer PDFs, run deterministic DuckDB SQL over arbitrary invoice CSVs, rebuild zero-residue redacted PDFs, and roll back stateful POSIX disk + SQLite WAL workspaces in one second. Forkline runs every untrusted parser inside an ephemeral Sprites 2 fork that boots with **`labels: []`**, **`--ephemeral-disk`**, and host-enforced **`DENY *`** egress—then reaps the fork immediately after returning verified results.
+In dedicated mode the Sprites Custom API connector handles the actual data transfer, runner execution, reset and cold stop. A successful run requires matching input and artifact digests, a passing worker preflight and confirmed cleanup. The console never substitutes a local analysis if the gateway fails. Rewind selects a previous analysis in the same browser session. Uploaded files and saved versions remain in place.
 
-## Verified Numbers
-
-| Invariant | Verified Proof |
-| :--- | :--- |
-| **0 VM Secrets & 0 Chamber Connectors** | Step-0 preflight asserts `0` env/disk secrets and `0` visible connectors before parsing begins (`exit 2` fail-closed). All external calls from `forkline-core` route exclusively through `http://sprite.internal/v1/gateway/<provider>/<connection_id>/`. |
-| **0 Bytes of Hidden PDF Injections to LLM** | Dual `pypdf` operator-stream + `pdfplumber` geometry quarantine isolates white-on-white (`1 1 1 rg`), invisible render mode (`3 Tr`), micro-font (`<1pt`), hidden `/Annots`, and XMP `/Metadata` layers pre-model, paired with CWE-1236 CSV formula neutralization. |
-| **3 / 3 Sprites Free Plan Cap** | `forkline-core` (`30s` auto-sleep, `USD 0.80` hard spend cap) + stopped `darkroom-base@v1` (`USD 0.00` idle compute) + 1 ephemeral `forkline-run-*` (`--ephemeral-disk`, `USD 0.00` cold storage, reaped on completion). |
-
----
+Use non-sensitive documents only. The worker processes original inputs before redaction. Optional model and audio providers are disabled for this workflow. A socket refusal is a worker observation. Only the separate policy read checks Fly's host rules. Local screenshots, video and fixture tests do not establish a live gateway run.
 
 ## Console Captures (`Local Sandbox Parity`)
-
-> Captured against the real local FastAPI server + isolated `darkroom` subprocesses in `Local Sandbox Parity` mode ahead of the Dec 29 Fly.io Sprites 2 live deployment (`Sprites-Api-Version: 2026-12-01`).
 
 ![Forkline A/B Diff Console — Local Sandbox Parity (1440x900)](docs/evidence/forkline-ab-diff-desktop.png)
 
 | 4-Point Security & Exfil Probe · Parity (1440x900) | Diff-First Mobile Console · Parity (390x844) |
 | :---: | :---: |
 | ![Forkline Exfil Probe — Local Sandbox Parity](docs/evidence/forkline-exfil-probe-desktop.png) | ![Forkline Mobile 390px — Local Sandbox Parity](docs/evidence/forkline-mobile-390.png) |
-
----
-
-## 60-Second 3-Click Walkthrough
-
-1. **Compare Policy Branches (`A/B Diff`) & Inspect X-Ray**: Switch across the 3 Box sandbox packs (`Q4-Vendor-Pack`, `Q4-SaaS-Renewal-Pack`, and `MA-Diligence-DataRoom`), drag-and-drop your own `.pdf/.csv/.md/.wav` onto the console stage, or compile Branch A/B thresholds in one line using the deterministic **Policy rules** NL quick-compiler (`Net <= 30d, variance $0, liability >= 12mo, redact ACME-[0-9]{6}`). Expand **Reasoning Receipt** to filter citations (`All`, `Disagreements`, `Financial`, `Security`) and search SHA-256 receipts, or open **X-Ray** to toggle `Visible Layer`, `Injection X-Ray`, and `Redacted Output` directly over vector PDF geometry.
-2. **Commit & Verify Non-Destructive Guardrail (`Box` + `Checkpoints`)**: Select `Branch A` or `Branch B` as the Commit target and click the unified **Commit Branch to Box** CTA to open the **Box Commit Receipt Drawer** listing every versioned artifact (`HTTP 201`, version ID, SHA-256 copy chip) alongside a 1-click **`Test DELETE 403`** guardrail verifier (`POST /api/security/test-delete-guard` -> `403 Blocked · source_intact: true`). Trigger 2-step **Rewind** on any prior checkpoint (`v13`) to roll back POSIX disk and SQLite WAL state cleanly.
-3. **Inspect Live Security Proof (`Exfil Probe`)**: Switch to **Exfil Probe** to toggle `Quarantined` vs `Model View (0 B)` across all isolated hidden PDF layers, launch **Inspect X-Ray**, verify `0` VM secrets, host `DENY *` egress refusal, `Box DELETE 403`, and the wrapped verbatim JSON proof inspector (`Cmd/Ctrl + K`).
-
----
-
-## Zero-TOCTOU 3-Sprite Architecture
-
-```mermaid
-flowchart LR
-    U["Operator Browser (React 19 SPA)"] -->|"HTTPS :8080 + SSE"| CORE["Sprite #1: forkline-core (SQLite WAL + PII Vault, 0 VM Secrets)"]
-    CORE -->|"http://sprite.internal/v1/gateway/box/*"| BOX["Box Workspace (Versioned Upload 201 / DELETE 403)"]
-    CORE -->|"Scrubbed Excerpts Only"| OPT["Sprites 2 Connectors (Gemini / Pinecone / Deepgram / GitHub)"]
-    TMPL["Sprite #2: darkroom-base@v1 (Stopped, labels:[], DENY *)"] -.->|"--ephemeral-disk Fork"| FORK["Sprite #3: forkline-run-* (Step-0 Preflight -> PDF/DuckDB/PII -> Reaped)"]
-    CORE -->|"Sprites-Api-Version: 2026-12-01"| FORK
-    FORK -->|"Framed JSON + Redacted Artifacts"| CORE
-```
-
-### Sprites 2 & Partner Connector Stack
-
-| Connector | Gateway Route (`sprite.internal`) | Role & Security Boundary |
-| :--- | :--- | :--- |
-| **Box** (Required) | `/v1/gateway/box/<id>/` | Primary read/write workspace, versioned `201` uploads, mechanical `DELETE 403` refusal proof |
-| **Gemini** (+ OpenRouter fallback) | `/v1/gateway/gemini/<id>/` | Cited executive diff summary over strictly scrubbed `< 500 KB` excerpts (`0` raw PII, `0` quarantined bytes) |
-| **Pinecone** (Optional) | `/v1/gateway/pinecone/<id>/` | Cross-run scrubbed memory with `X-Pinecone-Api-Version: 2026-10` (index deletion blocked) |
-| **Deepgram** (Optional) | `/v1/gateway/deepgram/<id>/` | HTTP-only `/v1/listen` transcription & `/v1/speak` brief (`<= 32 MiB`) for audio cross-checks |
-| **GitHub** (Optional) | `/v1/gateway/github/<id>/` | Strict read-only `GET` allowlist (`/pulls`, `/issues`, `/commits`; all writes blocked `403`) |
 
 ---
 
@@ -103,35 +65,9 @@ npm run dev
 # Open http://127.0.0.1:5173
 ```
 
-### 2. Deploy to Fly.io Sprites 2 & Bind Connectors
+### 2. Run with a dedicated Sprite
 
-Requires `flyctl >= v0.5.39` and a Fly.io organization with Sprites 2 enabled (`Sprites-Api-Version: 2026-12-01`). Tokens remain strictly in your local deploy shell and Sprites Connectors—never inside a Sprite VM:
-
-```bash
-# Dry-run readiness check
-pwsh ./ops/sprites/deploy-forkline.ps1 -DryRun
-
-# Provision darkroom-base@v1 (stopped, labels: []) + forkline-core (label: forkline-core, :8080, 30s idle, USD 0.80 cap)
-export FLY_ORG="<your-org>"
-export SPRITES_TOKEN="<your-sprites-token>"
-bash ./ops/sprites/bootstrap-darkroom.sh
-bash ./ops/sprites/bootstrap-core.sh
-```
-
-#### Bind Box & Model Sprites Connectors (`label: forkline-core` only)
-
-Attach credentials exclusively through Fly.io Sprites 2 Connectors scoped to the `forkline-core` Sprite label (leaving `darkroom-base@v1` and ephemeral `forkline-run-*` chambers with `labels: []` and `0` connectors):
-
-1. **Box Connector (required)**: Bind Box OAuth/app credentials as slug `default` (override via `FORKLINE_BOX_CONN_ID`) scoped to `/Forkline-Judge-Sandbox` with `DELETE` denied at the gateway -> routes via `http://sprite.internal/v1/gateway/box/default/`.
-2. **Model Connector (Gemini + optional OpenRouter fallback)**: Bind your Gemini key as slug `default` (`FORKLINE_GEMINI_CONN_ID`) and optionally OpenRouter (`FORKLINE_OPENROUTER_CONN_ID`) to label `forkline-core` -> routes via `http://sprite.internal/v1/gateway/gemini/default/` over strictly scrubbed `< 500 KB` excerpts.
-3. **Orchestrator & Optional Partner Connectors**: In `custom_api` mode, bind `sprites-control` (`FORKLINE_CUSTOM_API_CONN_ID`) to `forkline-core` so it can fork and reap `darkroom-base@v1` without holding `SPRITES_TOKEN` inside the VM; optionally bind `pinecone`, `deepgram`, and read-only `github` connectors to the same `forkline-core` label.
-
-```bash
-# Verify live deployment contract after binding connectors
-node ./ops/sprites/verify-live-sprite.mjs "https://<your-sprite>.sprites.app"
-```
-
----
+Follow [the two-Sprite runbook](ops/sprites/DEDICATED.md) for the exact connector scope, package layout, conditional service registration and acceptance checks. The older provisioning scripts target a different topology and overwrite service or budget settings. Keep them out of this deployment. Setting `FORKLINE_BOX_MODE=auto` restores the original storage selection for existing installations.
 
 ## Verification Suites
 
@@ -152,4 +88,4 @@ npm run test:e2e:cdp
 
 ## Scope
 
-Public sandbox deployments write exclusively to `/Forkline-Judge-Sandbox` in Box with per-IP rate limits (`5 MB` upload cap, `30s` auto-sleep, `USD 0.80` spend ceiling). Local runs operate in transparent `Local Sandbox Parity` mode using real local subprocess sandboxing until deployed on Fly.io Sprites 2 with live Box and model connectors attached.
+`tests/integration/test_dedicated.py` uses the real local document runner with a simulated Fly transport. The existing CDP harness covers the original console contract. Only an authorized run through the real connector can confirm upstream host acceptance, policy, version forwarding, budgets and deletion-free reset.

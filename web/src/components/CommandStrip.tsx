@@ -12,6 +12,7 @@ import { IconChevron, IconFolder, IconSliders, IconUpload } from './Icons';
 const PolicyEditorPanel = lazy(() => import('./PolicyEditorPanel'));
 
 interface CommandStripProps {
+  dedicated?: boolean;
   folders: BoxFolder[];
   selectedFolderId: string;
   onSelectFolder: (folderId: string) => void;
@@ -46,6 +47,7 @@ const MODE_OPTIONS: Array<{ id: RunMode; label: string }> = [
 ];
 
 export const CommandStrip: FC<CommandStripProps> = ({
+  dedicated,
   folders,
   selectedFolderId,
   onSelectFolder,
@@ -122,7 +124,7 @@ export const CommandStrip: FC<CommandStripProps> = ({
           <div className="folder-select-wrap" title={activeFolder?.path ?? ''}>
             <IconFolder size={14} />
             <label className="folder-prefix" htmlFor={folderSelectId}>
-              Box:
+              {dedicated ? 'Local' : 'Box:'}
             </label>
             <select
               id={folderSelectId}
@@ -165,7 +167,7 @@ export const CommandStrip: FC<CommandStripProps> = ({
               >
                 <div className="files-popover-head">
                   <span className="section-heading">
-                    Box source files ({selectedCount}/{fileCount})
+                    {dedicated ? 'Local' : 'Box'} source files ({selectedCount}/{fileCount})
                   </span>
                   <button
                     type="button"
@@ -179,7 +181,7 @@ export const CommandStrip: FC<CommandStripProps> = ({
 
                 {selectedCount === 0 ? (
                   <p className="files-popover-warn" role="alert">
-                    Select at least one file before running a sandbox fork.
+                    Select at least one file before running the analysis.
                   </p>
                 ) : null}
 
@@ -221,7 +223,7 @@ export const CommandStrip: FC<CommandStripProps> = ({
             className="visually-hidden"
             accept=".pdf,.csv,.md,.txt,.m4a,.wav"
             onChange={handleFileChange}
-            aria-label="Upload file to Box folder"
+            aria-label={dedicated ? 'Upload file to session' : 'Upload file to Box folder'}
             data-testid="box-file-input"
           />
 
@@ -267,6 +269,7 @@ export const CommandStrip: FC<CommandStripProps> = ({
       {policyOpen ? (
         <Suspense fallback={null}>
           <PolicyEditorPanel
+            dedicated={dedicated}
             mode={mode}
             presets={presets}
             activePresetId={activePresetId}

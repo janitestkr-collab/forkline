@@ -18,9 +18,11 @@ async def rewind_checkpoint(
     payload: RewindRequest,
     request: Request,
 ) -> dict[str, Any]:
-    state = request.app.state
+    state = request.state.workspace
     try:
-        return await state.checkpoints.rewind(checkpoint_id, confirm=payload.confirm)
+        result = await state.checkpoints.rewind(checkpoint_id, confirm=payload.confirm)
+        state.run_service.select_run(result["restored_run_id"])
+        return result
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except CheckpointNotFoundError as exc:

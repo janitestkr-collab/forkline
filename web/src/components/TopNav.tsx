@@ -31,10 +31,10 @@ export const TopNav: FC<TopNavProps> = ({
   const isLocalParity = runtime
     ? isLocalParityMode(runtime.environment, runtime.badge_label)
     : true;
-  const honestLabel = runtime
+  const honestLabel = runtime?.dedicated_chamber ? 'Custom API · Simulated Box' : runtime
     ? formatRuntimeLabel(runtime.environment, runtime.badge_label)
     : 'Connecting sandbox';
-  const mobileStatusShort = runtime
+  const mobileStatusShort = runtime?.dedicated_chamber ? 'Simulated Box' : runtime
     ? isLocalParity
       ? 'Parity'
       : 'Live'
@@ -44,7 +44,7 @@ export const TopNav: FC<TopNavProps> = ({
       ? isRunning
         ? 'Running Probe'
         : 'Re-run Probe'
-      : isRunning
+      : runtime?.dedicated_chamber ? (isRunning ? 'Analyzing…' : 'Run analysis') : isRunning
         ? 'Forking Sandbox'
         : 'Fork & Run';
 

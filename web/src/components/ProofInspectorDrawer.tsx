@@ -91,32 +91,32 @@ export const ProofInspectorDrawer: FC<ProofInspectorDrawerProps> = ({
             <div className="menu-group-row">
               <span className="section-meta">VM environment secrets</span>
               <span className="chip chip--success mono-figure">
-                {proof?.vm_env_secrets_found ?? 0} found
+                {proof ? `${proof.vm_env_secrets_found} found` : 'Pending'}
               </span>
             </div>
             <div className="menu-group-row">
               <span className="section-meta">Filesystem secrets</span>
               <span className="chip chip--success mono-figure">
-                {proof?.fs_secrets_found ?? 0} found
+                {proof ? `${proof.fs_secrets_found} found` : 'Pending'}
               </span>
             </div>
             <div className="menu-group-row">
               <span className="section-meta">Chamber connectors visible</span>
               <span className="chip chip--secure mono-figure">
-                {proof?.chamber_preflight_connectors.length ?? 0}
+                {!proof || proof.chamber_preflight_confirmed === false ? 'Pending' : proof.chamber_preflight_connectors.length}
               </span>
             </div>
             <div className="menu-group-row">
               <span className="section-meta">Host egress policy</span>
               <span className="chip chip--blocked mono-code">
-                {proof?.host_egress_policy.action.toUpperCase() ?? 'DENY'}{' '}
-                {proof?.host_egress_policy.domain ?? '*'}
+                {proof?.host_egress_policy.action.toUpperCase() ?? 'Pending'}{' '}
+                {proof?.host_egress_policy.domain}
               </span>
             </div>
             <div className="menu-group-row">
-              <span className="section-meta">Box DELETE guardrail</span>
+              <span className="section-meta">{proof?.storage_mode === 'local_box_parity' ? 'Simulated ' : ''}Box DELETE guardrail</span>
               <span className="chip chip--blocked mono-code">
-                HTTP {proof?.box_delete_guard.gateway_status ?? 403} blocked
+                {proof ? `HTTP ${proof.box_delete_guard.gateway_status}${proof.box_delete_guard.gateway_status === 403 ? ' blocked' : ''}` : 'Pending'}
               </span>
             </div>
             <div className="menu-group-row">

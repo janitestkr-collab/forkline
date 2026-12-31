@@ -27,6 +27,7 @@ import {
 const ReasoningDrawer = lazy(() => import('./ReasoningDrawer'));
 
 interface DiffStageProps {
+  dedicated?: boolean;
   run: RunRecord | null;
   mode: RunMode;
   selectedBranch: 'a' | 'b';
@@ -95,6 +96,7 @@ export const DiffStage: FC<DiffStageProps> = ({
   mode,
   selectedBranch,
   onSelectBranch,
+  dedicated,
   commitIsPrimary,
   committing,
   commitReceipt,
@@ -168,7 +170,9 @@ export const DiffStage: FC<DiffStageProps> = ({
   const firstFinding = findings[0] ?? null;
   const firstReasoning = firstFinding?.reasoning ?? null;
   const activeRunId = run?.id ?? run?.run_id ?? '';
-  const commitBtnText = committing
+  const commitBtnText = dedicated
+    ? (committing ? 'Saving…' : `Save Branch ${effectiveBranch.toUpperCase()} locally`)
+    : committing
     ? 'Committing to Box'
     : `Commit Branch ${effectiveBranch.toUpperCase()} to Box`;
 

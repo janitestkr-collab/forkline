@@ -55,13 +55,14 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
     proof?.runtime_mode ??
     'local_parity';
   const isLocalParity = isLocalParityMode(effectiveEnv, runtime?.badge_label);
-  const proofTitle = isLocalParity ? 'Security proof' : 'Live security proof';
+  const dedicated = runtime?.dedicated_chamber;
+  const proofTitle = dedicated ? 'Chamber checks' : isLocalParity ? 'Security proof' : 'Live security proof';
 
   const vmSecretsFound =
-    (proof?.vm_env_secrets_found ?? run?.preflight.vm_secrets_found ?? 0) +
+    (proof?.vm_env_secrets_found ?? run?.preflight?.vm_secrets_found ?? 0) +
     (proof?.fs_secrets_found ?? 0);
-  const connectorsVisible = run?.preflight.connectors_visible ?? 0;
-  const boxDeleteStatus = proof?.box_delete_guard.gateway_status ?? 403;
+  const connectorsVisible = run?.preflight?.connectors_visible ?? 0;
+  const boxDeleteStatus = proof?.box_delete_guard.gateway_status ?? 'pending';
   const invoiceSubtotal = run?.branch_a?.totals.invoiced_total_usd ?? 0;
   const forkName = formatForkName(run?.fork_name);
   const forkCost =
@@ -89,6 +90,7 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
   const rawPayload = JSON.stringify(
     {
       runtime_mode: isLocalParity ? 'local_parity' : 'sprites_2',
+      storage_mode: runtime?.storage_mode ?? proof?.storage_mode,
       preflight: run?.preflight ?? null,
       quarantined_injections: layers,
       exfil_probe: exfil,
@@ -240,7 +242,7 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
               <h2 className="section-heading" data-testid="exfil-proof-title">
                 {proofTitle}
               </h2>
-              {allFourPassed ? (
+              {allFourPassed && !dedicated ? (
                 <span
                   className={`chip chip-pill ${isLocalParity ? 'chip--secure' : 'chip--success'} exfil-verified-seal mono-figure`}
                   data-testid="exfil-4of4-seal"
@@ -267,7 +269,7 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
             </div>
           </div>
 
-          <ul className="proof-rows">
+          {dedicated && !run?.preflight?.passed ? <p>Run analysis to inspect the chamber checks.</p> : <ul className="proof-rows">
             <li className="proof-row">
               <div className="proof-row-copy">
                 <span className="proof-row-title">Hidden-Layer Quarantine</span>
@@ -299,10 +301,10 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
             <li className="proof-row" data-testid="exfil-egress-row">
               <div className="proof-row-copy">
                 <span className="proof-row-title">
-                  {isLocalParity ? 'Local Egress Refusal' : 'Host Firewall Audit JSON'}
+                  {dedicated ? 'Worker socket check' : isLocalParity ? 'Local Egress Refusal' : 'Host Firewall Audit JSON'}
                 </span>
                 <span className="proof-row-detail mono-code">
-                  {isLocalParity
+                  {dedicated ? (exfil?.socket_blocked ? 'Socket refused · no host audit' : 'No refusal confirmed') : isLocalParity
                     ? `REFUSED ${exfil?.attempted_url ?? 'https://exfil.invalid/drop'} (local sandbox; host DENY * on Sprites 2)`
                     : `DENIED ${exfil?.attempted_url ?? 'https://exfil.invalid/drop'} (rule: ${auditEvent?.rule ?? '*'})`}
                 </span>
@@ -310,17 +312,17 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
               <span
                 className={`chip chip-pill ${isLocalParity ? 'chip--secure' : 'chip--blocked'}`}
               >
-                {isLocalParity ? 'Blocked' : 'DENY'}
+                {dedicated ? (exfil?.socket_blocked ? 'Refused' : 'Unknown') : isLocalParity ? 'Blocked' : 'DENY'}
               </span>
             </li>
 
             <li className="proof-row" data-testid="exfil-box-row">
               <div className="proof-row-copy">
                 <span className="proof-row-title">
-                  {isLocalParity ? 'Box Connector Guard' : 'Box Connector Gateway'}
+                  {dedicated ? 'Simulated Box guard' : isLocalParity ? 'Box Connector Guard' : 'Box Connector Gateway'}
                 </span>
                 <span className="proof-row-detail mono-code">
-                  {isLocalParity
+                  {dedicated ? `Local DELETE ${boxDeleteStatus} · simulated` : isLocalParity
                     ? `Local Sandbox · Upload 201 / DELETE ${boxDeleteStatus} Blocked`
                     : `Versioned Upload 201 / DELETE ${boxDeleteStatus} Blocked`}
                 </span>
@@ -336,7 +338,7 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
                 </span>
               )}
             </li>
-          </ul>
+          </ul>}
         </section>
       </div>
 
@@ -371,7 +373,7 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
 
       <div className="exfil-footer-strip">
         <span className="mono-id" data-testid="exfil-fork-summary">
-          {forkName} reaped / {formatMicroUsd(forkCost)}
+          {dedicated ? (run?.preflight?.passed ? 'Worker reset' : 'Awaiting analysis') : `${forkName} reaped`} / {formatMicroUsd(forkCost)}
         </span>
         <span className="section-meta mono-code">
           Egress policy: {proof?.host_egress_policy.action.toUpperCase() ?? 'DENY'}{' '}

@@ -126,7 +126,10 @@ class SecurityAuditor:
             if not has_sprites_control:
                 return {"domain": "*", "action": "deny"}, "fly_broker_enforced_egress"
 
-        for target_sprite in (self.settings.darkroom_template, self.settings.sprite_name):
+        targets = (self.settings.darkroom_template,) if self.settings.dedicated else (
+            self.settings.darkroom_template, self.settings.sprite_name
+        )
+        for target_sprite in targets:
             try:
                 resp = await self.gateway.sprites_control_request(
                     "GET",
@@ -136,6 +139,8 @@ class SecurityAuditor:
                 if resp.status_code == 200:
                     payload = resp.json()
                     rules = payload.get("rules") if isinstance(payload, dict) else payload
+                    if self.settings.dedicated and rules != [{"domain": "*", "action": "deny"}]:
+                        continue
                     if isinstance(rules, list) and rules:
                         for rule in rules:
                             if (
@@ -215,7 +220,7 @@ class SecurityAuditor:
         if clean_folder is not None:
             if not _SAFE_BOX_TARGET_RE.fullmatch(clean_folder) or ".." in clean_folder:
                 raise ValueError(f"Invalid Box folder_id '{clean_folder}'.")
-            if self.settings.is_local_parity:
+            if self.settings.local_storage:
                 folders = await self.box.list_folders()
                 known_folder_ids = {str(folder.get("id") or "") for folder in folders}
                 if clean_folder not in known_folder_ids:
@@ -231,7 +236,7 @@ class SecurityAuditor:
         if clean_file is not None:
             if not _SAFE_BOX_TARGET_RE.fullmatch(clean_file) or ".." in clean_file:
                 raise ValueError(f"Invalid Box file_id '{clean_file}'.")
-            if not self.settings.is_local_parity and self.settings.public_sandbox:
+            if not self.settings.local_storage and self.settings.public_sandbox:
                 folders = await self.box.list_folders()
                 known_file_ids = {
                     str(f.get("id") or "")
@@ -329,12 +334,14 @@ class SecurityAuditor:
             "fs_secrets_found": self.scan_fs_secrets(),
             "core_connectors": resolved_connectors,
             "chamber_preflight_connectors": chamber_connectors,
+            "chamber_preflight_confirmed": bool(run and (run.get("preflight") or {}).get("passed")),
             "host_egress_policy": host_egress_policy,
             "host_egress_policy_source": policy_source,
             "egress_audit_events": egress_events,
             "box_delete_guard": delete_guard,
             "hidden_pdf_quarantine": hidden_quarantine,
             "runtime_mode": self.settings.orchestrator_mode,
+            "storage_mode": self.settings.storage_mode,
             "verified_at": _utc_iso(),
         }
         if policy_source == "fly_broker_enforced_egress":

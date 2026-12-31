@@ -55,14 +55,14 @@ function summarizeStreamEvent(
     case 'box_pulled': {
       const files = Array.isArray(payload.files) ? payload.files.length : 0;
       return {
-        label: 'Box snapshot staged',
+        label: payload.gateway_route === 'local_box_parity' ? 'Local snapshot staged' : 'Box snapshot staged',
         detail: `${files} immutable file${files === 1 ? '' : 's'} read-only`,
         status: 'ok',
       };
     }
     case 'fork_spawned':
       return {
-        label: 'Ephemeral fork booted',
+        label: payload.ephemeral_disk === false ? 'Requesting chamber' : 'Ephemeral fork booted',
         detail: `${formatForkName(String(payload.fork_name ?? 'forkline-run'))} (${String(payload.template ?? 'darkroom-base@v1')})`,
         status: 'ok',
       };
@@ -86,7 +86,8 @@ function summarizeStreamEvent(
       };
     case 'exfil_audit': {
       const events = Array.isArray(payload.denied_events) ? payload.denied_events : [];
-      const denied = events.length || 1;
+      if (!events.length) return { label: 'Host audit unavailable', detail: 'No host records received', status: 'ok' };
+      const denied = events.length;
       const firstSource =
         events[0] && typeof events[0] === 'object'
           ? String((events[0] as { source?: unknown }).source ?? '')
@@ -101,6 +102,7 @@ function summarizeStreamEvent(
       };
     }
     case 'fork_reaped':
+      if (payload.restored_clean) return { label: 'Chamber reset', detail: 'v1 restored and worker stopped', status: 'ok' };
       return {
         label: 'Ephemeral fork destroyed',
         detail: `${formatForkName(String(payload.fork_name ?? 'fork'))} reaped, zero cold storage`,

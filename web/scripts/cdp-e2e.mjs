@@ -2154,7 +2154,7 @@ async function main() {
       };
     })()`);
     const deleteGuardLiveOk = await waitForCondition(() =>
-      cdp.eval(`document.querySelector('[data-testid="delete-guard-result"]')?.innerText.includes('403 Blocked · source_intact: true') && document.querySelector('[data-testid="delete-guard-result"]')?.innerText.includes('Live probe')`)
+      cdp.eval(`document.querySelector('[data-testid="delete-guard-result"]')?.innerText.includes('403 Blocked · source_intact: true') && document.querySelector('[data-testid="delete-guard-result"]')?.innerText.includes(document.querySelector('[data-testid="commit-receipt"]')?.innerText.includes('Local Box Parity') ? 'Local simulation' : 'Live probe')`)
     );
     await captureShot('08-desktop-1440-box-commit-drawer');
     await cdp.eval(`document.querySelector('[data-testid="close-commit-drawer"]')?.click()`);

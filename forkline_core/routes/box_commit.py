@@ -17,9 +17,13 @@ async def commit_run_to_box(
     payload: CommitRequest,
     request: Request,
 ) -> dict[str, Any]:
-    state = request.app.state
+    state = request.state.workspace
+    if state.settings.dedicated and payload.include_audio_brief:
+        raise HTTPException(status_code=400, detail="Audio provider disabled.")
     try:
-        return await state.run_service.commit_to_box(run_id, payload)
+        receipt = await state.run_service.commit_to_box(run_id, payload)
+        state.run_service.select_run(run_id)
+        return receipt
     except HTTPException:
         raise
     except KeyError as exc:

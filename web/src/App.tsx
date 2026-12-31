@@ -98,6 +98,7 @@ function sanitizePolicy(policy: PolicyConfig): PolicyConfig {
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [folders, setFolders] = useState<BoxFolder[]>([]);
+  const dedicated = bootstrap?.runtime.dedicated_chamber === true;
   const [checkpoints, setCheckpoints] = useState<CheckpointEntry[]>([]);
   const [presets, setPresets] = useState<PolicyPreset[]>([]);
   const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
@@ -141,7 +142,7 @@ export function App() {
       setFolders(data.box_folders);
       setCheckpoints(data.checkpoints);
       setPresets(data.presets);
-      setActiveRun(data.latest_run);
+      setActiveRun(data.latest_run?.status === 'error' ? null : data.latest_run);
       setSecurityProof(data.security_proof);
       setCommitReceipt(data.latest_run?.box_commit ?? null);
 
@@ -226,7 +227,9 @@ export function App() {
           setCommitReceipt(fullRun.box_commit ?? null);
           setBanner({
             tone: 'success',
-            message: `Air-gapped fork ${formatForkName(fullRun.fork_name)} settled and reaped with zero cold storage.`,
+            message: nextBoot.runtime.dedicated_chamber
+              ? 'Analysis verified. The chamber was reset to v1 and stopped.'
+              : `Air-gapped fork ${formatForkName(fullRun.fork_name)} settled and reaped with zero cold storage.`,
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Failed to load completed run.';
@@ -445,7 +448,7 @@ export function App() {
       const targetMode = overrideMode ?? mode;
       const folderId = selectedFolderId || folders[0]?.id;
       if (!folderId) {
-        setBanner({ tone: 'error', message: 'Select a Box folder before forking a sandbox.' });
+        setBanner({ tone: 'error', message: 'Select an input folder before running.' });
         return;
       }
 
@@ -460,7 +463,7 @@ export function App() {
       if (currentFolder && currentFolder.files.length > 0 && activeFolderSelectedFiles.length === 0) {
         setBanner({
           tone: 'error',
-          message: 'Select at least one Box source file in the files menu before running.',
+          message: 'Select at least one source file in the files menu before running.',
         });
         return;
       }
@@ -471,6 +474,7 @@ export function App() {
           : (currentFolder?.files.map((f) => f.id) ?? []);
 
       setIsRunning(true);
+      if (dedicated) setActiveRun(null);
       setCommitReceipt(null);
       setBanner(null);
 
@@ -482,7 +486,7 @@ export function App() {
           instruction,
           policy_a: policyA,
           policy_b: targetMode === 'single' ? null : policyB,
-          use_connectors: useConnectors,
+          use_connectors: dedicated ? { ...DEFAULT_CONNECTORS, gemini: false } : useConnectors,
         });
         pendingRunIdRef.current = created.run_id;
         runStream.startStream(created.stream_url);
@@ -490,7 +494,7 @@ export function App() {
         setIsRunning(false);
         const message =
           err instanceof ApiError && err.status === 429
-            ? 'Another air-gapped fork holds the lease. Wait a few seconds and retry.'
+            ? 'The chamber is busy or the hourly limit was reached.'
             : err instanceof Error
               ? err.message
               : 'Failed to launch sandbox fork.';
@@ -507,6 +511,7 @@ export function App() {
       instruction,
       policyA,
       policyB,
+      dedicated,
       useConnectors,
       runStream,
     ]
@@ -569,7 +574,9 @@ export function App() {
         setActiveOverlay('commit');
         setBanner({
           tone: 'success',
-          message: `Committed Branch ${branch.toUpperCase()} (${receipt.box_files.length} files, HTTP 201; DELETE ${receipt.non_destructive_delete_check.gateway_status} blocked).`,
+          message: receipt.storage_mode === 'local_box_parity'
+            ? `Saved ${receipt.box_files.length} files locally · Simulated Box DELETE 403`
+            : `Committed Branch ${branch.toUpperCase()} (${receipt.box_files.length} files, HTTP 201; DELETE ${receipt.non_destructive_delete_check.gateway_status} blocked).`,
         });
 
         try {
@@ -605,7 +612,7 @@ export function App() {
           // Retain optimistic checkpoint/run sync when background reconciliation is temporarily unavailable.
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Box commit failed.';
+        const msg = err instanceof Error ? err.message : 'Save failed.';
         setBanner({ tone: 'error', message: msg });
       } finally {
         setCommitting(false);
@@ -619,7 +626,7 @@ export function App() {
       setRewindingCheckpointId(checkpointId);
       setBanner({
         tone: 'reconnect',
-        message: `Restoring checkpoint ${checkpointId}, awaiting 1 to 3 second reconnect.`,
+        message: `Restoring result at ${checkpointId}.`,
       });
       try {
         const res = await rewindCheckpoint(checkpointId);
@@ -647,7 +654,7 @@ export function App() {
             id: `rewind-${res.rewinding_to}-${Date.now()}`,
             type: 'checkpoint_rewound',
             label: `Rewound to ${res.rewinding_to}`,
-            detail: `Restored POSIX disk & SQLite WAL from ${res.previous_checkpoint}`,
+            detail: `Restored result from ${res.previous_checkpoint}`,
             timestamp: new Date().toISOString(),
             status: 'ok',
             payload: {
@@ -680,7 +687,7 @@ export function App() {
     const items: PaletteCommand[] = [
       {
         id: 'run-fork',
-        label: mode === 'exfil_probe' ? 'Re-run 4-point Exfil Probe' : 'Fork & Run air-gapped chamber',
+        label: dedicated ? 'Run analysis' : mode === 'exfil_probe' ? 'Re-run 4-point Exfil Probe' : 'Fork & Run air-gapped chamber',
         category: 'Execution',
         shortcut: 'Run',
         run: () => {
@@ -728,7 +735,7 @@ export function App() {
     if (activeRun) {
       items.push({
         id: 'commit-branch',
-        label: `Commit Branch ${selectedBranch.toUpperCase()} to Box`,
+        label: dedicated ? 'Save branch locally' : `Commit Branch ${selectedBranch.toUpperCase()} to Box`,
         category: 'Box',
         run: () => {
           void handleCommitBranch(selectedBranch);
@@ -739,7 +746,7 @@ export function App() {
     if (commitReceipt) {
       items.push({
         id: 'open-commit-receipt',
-        label: 'Open Box Commit Receipt & DELETE 403 Proof',
+        label: dedicated ? 'Local receipt & simulated 403' : 'Open Box Commit Receipt & DELETE 403 Proof',
         category: 'Box',
         run: () => setActiveOverlay('commit'),
       });
@@ -772,6 +779,7 @@ export function App() {
     policyOpen,
     activeRun,
     selectedBranch,
+    dedicated,
     commitReceipt,
     presets,
     handleStartRun,
@@ -811,7 +819,7 @@ export function App() {
         <main className="page-main" data-mode={mode}>
           <div className="hero-header">
             <h1 id="main-console" tabIndex={-1} className="hero-title">
-              Fork sandboxes. Diff untrusted files. Commit to Box.
+              {dedicated ? 'Compare policies in a dedicated Sprite. Save to this session.' : 'Fork sandboxes. Diff untrusted files. Commit to Box.'}
             </h1>
           </div>
 
@@ -838,6 +846,7 @@ export function App() {
             ) : null}
 
             <CommandStrip
+              dedicated={dedicated}
               folders={folders}
               selectedFolderId={selectedFolderId}
               onSelectFolder={handleSelectFolder}
@@ -881,6 +890,7 @@ export function App() {
             ) : (
               <div className="stage-split">
                 <CheckpointSpine
+                  dedicated={dedicated}
                   checkpoints={checkpoints}
                   activeRun={activeRun}
                   mode={mode}
@@ -893,6 +903,7 @@ export function App() {
                 />
 
                 <DiffStage
+                  dedicated={dedicated}
                   run={activeRun}
                   mode={mode}
                   selectedBranch={selectedBranch}
@@ -919,9 +930,10 @@ export function App() {
 
         <footer className="scope-footer">
           <p>
+            {dedicated ? 'Use sample or non-sensitive files only. Session storage simulates Box and DELETE 403. Rewind selects a saved result. The worker resets after each run.' : <>
             Public sandbox writes strictly to /Forkline-Judge-Sandbox in Box with per-IP rate limits
             (5 MB upload cap, 30 s auto-sleep). Self-hosted deployments bind your own Box and model
-            Sprites Connectors with zero credentials stored inside the Sprite.
+            Sprites Connectors with zero credentials stored inside the Sprite.</>}
           </p>
         </footer>
       </div>

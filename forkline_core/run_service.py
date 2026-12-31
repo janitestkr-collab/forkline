@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -277,6 +278,18 @@ class RunService:
             preexisting_checkpoint_id="v14" if self.settings.is_local_parity else None,
         )
 
+    def selected_run_id(self) -> str | None:
+        """Keep the visible result across a cold start of the dedicated Core."""
+        if self.settings.dedicated:
+            marker = self.settings.data_dir / ".session"
+            if marker.is_file():
+                return marker.read_text(encoding="ascii").strip() or None
+        return None
+
+    def select_run(self, run_id: str | None) -> None:
+        if self.settings.dedicated:
+            (self.settings.data_dir / ".session").write_text(run_id or "", encoding="ascii")
+
     async def start_run(
         self,
         req: RunCreateRequest,
@@ -296,7 +309,7 @@ class RunService:
                 retry_after=retry_after,
             )
 
-        if not self.settings.is_local_parity and self.settings.public_sandbox:
+        if not self.settings.local_storage and self.settings.public_sandbox:
             await self.box.resolve_live_folder_id(req.box_folder_id, purpose="input")
 
         run_id = f"run-{uuid.uuid4().hex[:12]}"
@@ -385,7 +398,7 @@ class RunService:
         stage_dir = self.settings.runs_tmp_dir / run_id / "inputs"
         artifacts_dir = self.settings.artifacts_dir / run_id
         artifacts_dir.mkdir(parents=True, exist_ok=True)
-        fork_name = format_fork_name(run_id)
+        fork_name = self.settings.static_worker_name if self.settings.dedicated else format_fork_name(run_id)
 
         try:
             # 1. checkpoint_created (snapshot prior active run so Rewind restores pre-run state)
@@ -394,15 +407,15 @@ class RunService:
                 cp_ms = 12
             else:
                 active_cp = self.db.get_active_checkpoint()
-                prev_run_id: str | None = None
-                if active_cp:
+                prev_run_id = self.selected_run_id()
+                if active_cp and not self.settings.dedicated:
                     snap = active_cp.get("snapshot") or {}
                     cand = active_cp.get("run_id") or snap.get("restored_run_id")
                     if cand and cand != run_id:
                         prev_run_id = str(cand)
                 if not prev_run_id:
                     for prior in self.db.list_runs(limit=5):
-                        if prior["id"] != run_id and prior.get("status") != "error":
+                        if prior["id"] != run_id and prior.get("status") in {"ready_to_commit", "committed"}:
                             prev_run_id = prior["id"]
                             break
 
@@ -436,9 +449,13 @@ class RunService:
             staged_files = await self.box.stage_folder_files(
                 req.box_folder_id, req.file_ids, stage_dir
             )
+            if self.settings.dedicated and (
+                not staged_files or req.file_ids and {f["id"] for f in staged_files} != set(req.file_ids)
+            ):
+                raise ValueError("Select available documents from this session.")
             box_conn_id = (
                 await self.gateway.resolve_connection_id("box", self.settings.box_conn_id)
-                if not self.settings.is_local_parity
+                if not self.settings.local_storage
                 else self.settings.box_conn_id
             )
             gateway_box_route = self.gateway.build_connector_url(
@@ -447,7 +464,9 @@ class RunService:
             self.sse.publish(
                 run_id,
                 "box_pulled",
-                {"files": staged_files, "gateway_route": gateway_box_route},
+                {"files": staged_files, "gateway_route": (
+                    "local_box_parity" if self.settings.dedicated else gateway_box_route
+                )},
             )
 
             # Optional Deepgram STT on audio files BEFORE darkroom read-only lock,
@@ -488,8 +507,8 @@ class RunService:
                 {
                     "fork_name": fork_name,
                     "template": f"{self.settings.darkroom_template}@{self.settings.darkroom_checkpoint}",
-                    "ephemeral_disk": True,
-                    "active_sprites": 3,
+                    "ephemeral_disk": not self.settings.dedicated,
+                    "active_sprites": 2 if self.settings.dedicated else 3,
                     "orchestrator_tier": self.orchestrator.mode_name,
                 },
             )
@@ -626,6 +645,9 @@ class RunService:
 
             # 7. exfil_audit
             exfil_probe = strip_pii_plaintext(runner_out.get("exfil_probe") or {})
+            if self.settings.dedicated:
+                # The runner observes a socket failure. It cannot attest to a host audit record.
+                exfil_probe.pop("egress_audit_event", None)
             exfil_proof = {
                 **exfil_probe,
                 "host_audit_endpoint": chamber_res.host_audit_endpoint,
@@ -648,6 +670,7 @@ class RunService:
                 {
                     "fork_name": chamber_res.fork_name,
                     "deleted": chamber_res.deleted,
+                    "restored_clean": chamber_res.restored_clean,
                     "active_sprites": await self.orchestrator.active_sprites_count(),
                     "cold_storage_cost_usd": 0.0,
                 },
@@ -695,6 +718,7 @@ class RunService:
             )
 
             # 9. done
+            self.select_run(run_id)
             self.sse.publish(
                 run_id,
                 "done",
@@ -835,6 +859,17 @@ class RunService:
         branch_key = "b" if branch == "b" and run.get("branch_b") is not None else "a"
         art_dir = self.settings.artifacts_dir / run_id
         artifacts = run.get("artifacts") or {}
+
+        if self.settings.dedicated:
+            if run["status"] not in {"ready_to_commit", "committed"}:
+                raise ValueError("This chamber has no confirmed result.")
+            hashes = artifacts.get("verified_sha256")
+            if not hashes:
+                raise ValueError("Artifact manifest missing.")
+            for name, expected in hashes.items():
+                path = _resolve_safe_artifact_path(art_dir, name)
+                if not path or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                    raise ValueError("Saved artifact changed. Run the analysis again.")
 
         if fmt == "json":
             safe_json = json.dumps(
@@ -1045,9 +1080,11 @@ class RunService:
         if run is None:
             raise KeyError(f"Run '{run_id}' not found.")
 
+        if self.settings.dedicated and run["status"] not in {"ready_to_commit", "committed"}:
+            raise ValueError("Only verified chamber results can be saved.")
         branch_key = "b" if req.branch == "b" and run.get("branch_b") is not None else "a"
         if self.settings.public_sandbox:
-            if self.settings.is_local_parity:
+            if self.settings.local_storage:
                 target_folder = "folder-outputs"
             else:
                 if req.target_folder_id:
@@ -1057,7 +1094,7 @@ class RunService:
                 target_folder = await self.box.resolve_live_folder_id(
                     "folder-outputs", purpose="outputs"
                 )
-        elif self.settings.is_local_parity:
+        elif self.settings.local_storage:
             target_folder = req.target_folder_id or "folder-outputs"
         else:
             target_folder = await self.box.resolve_live_folder_id(
@@ -1148,7 +1185,8 @@ class RunService:
             self.settings.storage_mode, self.settings.storage_mode
         )
         cp = await self.checkpoints.create_checkpoint(
-            comment=f"Committed Branch {branch_key.upper()} to Box · {storage_label}",
+            comment=f"Saved Branch {branch_key.upper()} · {storage_label}" if self.settings.dedicated
+            else f"Committed Branch {branch_key.upper()} to Box · {storage_label}",
             run_id=run_id,
             fork_name=run.get("fork_name"),
             snapshot={"restored_run_id": run_id},

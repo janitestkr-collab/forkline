@@ -552,7 +552,7 @@ class BoxConnector:
         self._live_sandbox_folder_ids: set[str] = set()
         self._live_folders_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._parity_folders_cache: tuple[tuple[int, int], list[dict[str, Any]]] | None = None
-        if self.settings.is_local_parity:
+        if self.settings.local_storage:
             self._ensure_parity_sandbox()
 
     def invalidate_cache(self) -> None:
@@ -560,7 +560,7 @@ class BoxConnector:
         self._parity_folders_cache = None
 
     def _use_live_gateway(self) -> bool:
-        return not self.settings.is_local_parity
+        return not self.settings.local_storage
 
     def _write_seed_folder(
         self,

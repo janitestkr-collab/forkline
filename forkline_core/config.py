@@ -73,6 +73,7 @@ class Settings:
     """Non-secret operational configuration for Forkline Core."""
 
     orchestrator_mode: OrchestratorMode = "local_parity"
+    box_mode: str = "auto"
     data_dir: Path = field(default_factory=lambda: Path.cwd() / "data")
     static_dir: Path = field(
         default_factory=lambda: Path(__file__).resolve().parent / "static"
@@ -124,13 +125,43 @@ class Settings:
     def is_local_parity(self) -> bool:
         return self.orchestrator_mode == "local_parity"
 
+    def __post_init__(self) -> None:
+        if self.box_mode not in {"auto", "local_box_parity", "live_box_gateway"}:
+            raise ValueError("Unknown FORKLINE_BOX_MODE")
+        if self.is_local_parity and self.box_mode == "live_box_gateway":
+            raise ValueError("Local execution cannot use the live Box gateway")
+        if self.dedicated and (
+            self.orchestrator_mode != "custom_api"
+            or self.static_worker_name != "darkroom-base"
+            or self.darkroom_template != "darkroom-base"
+            or self.darkroom_checkpoint != "v1"
+            or self.sprite_name != "forkline-core"
+            or self.gateway_base_url != "http://sprite.internal/v1/gateway"
+            or not self.public_sandbox
+            or not 0 < self.spend_limit_usd <= 0.65
+            or not 0 < self.run_timeout_ms <= 45_000
+            or not 0 < self.rate_limit_runs_per_hour <= 10
+            or not 0 < self.upload_max_bytes_public <= 5 * 1024 * 1024
+        ):
+            raise ValueError("Dedicated mode requires custom_api, darkroom-base@v1 and bounded public limits")
+
+    @property
+    def dedicated(self) -> bool:
+        return self.box_mode == "local_box_parity" and not self.is_local_parity
+
+    @property
+    def local_storage(self) -> bool:
+        return self.is_local_parity or self.dedicated
+
     @property
     def badge_label(self) -> str:
+        if self.dedicated:
+            return "Sprites 2 · Custom API · Simulated Box"
         return LOCAL_PARITY_BADGE if self.is_local_parity else LIVE_SPRITES2_BADGE
 
     @property
     def storage_mode(self) -> Literal["local_box_parity", "live_box_gateway"]:
-        return "local_box_parity" if self.is_local_parity else "live_box_gateway"
+        return "local_box_parity" if self.local_storage else "live_box_gateway"
 
     @property
     def upload_max_bytes(self) -> int:
@@ -165,6 +196,8 @@ class Settings:
                 f"Expected one of {sorted(VALID_ORCHESTRATOR_MODES)}."
             )
         mode: OrchestratorMode = cast(OrchestratorMode, mode_raw)
+        box_mode = os.environ.get("FORKLINE_BOX_MODE", "auto").strip()
+        dedicated = mode == "custom_api" and box_mode == "local_box_parity"
         default_region = "local" if mode == "local_parity" else "iad"
         data_dir_env = os.environ.get("FORKLINE_DATA_DIR")
         data_dir = (
@@ -180,6 +213,7 @@ class Settings:
         )
         return cls(
             orchestrator_mode=mode,
+            box_mode=box_mode,
             data_dir=data_dir,
             static_dir=static_dir,
             python_bin=os.environ.get("FORKLINE_PYTHON_BIN", sys.executable),
@@ -187,8 +221,8 @@ class Settings:
             or "forkline-core",
             region=os.environ.get("FORKLINE_REGION", default_region).strip()
             or default_region,
-            max_sprites=_env_int("FORKLINE_MAX_SPRITES", 3, minimum=1),
-            spend_limit_usd=_env_float("FORKLINE_SPEND_LIMIT_USD", 0.80, minimum=0.05),
+            max_sprites=2 if dedicated else _env_int("FORKLINE_MAX_SPRITES", 3, minimum=1),
+            spend_limit_usd=_env_float("FORKLINE_SPEND_LIMIT_USD", 0.65 if dedicated else 0.80, minimum=0.05),
             sprites_api_version=SPRITES_API_VERSION,
             gateway_base_url=os.environ.get(
                 "FORKLINE_GATEWAY_BASE_URL", "http://sprite.internal/v1/gateway"

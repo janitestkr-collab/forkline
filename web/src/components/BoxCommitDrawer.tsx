@@ -105,7 +105,7 @@ export const BoxCommitDrawer: FC<BoxCommitDrawerProps> = ({
           <div className="recovery-banner-left">
             <IconCheck className="runtime-glyph" size={16} drawing />
             <h2 id="box-commit-drawer-title" className="section-heading">
-              Box Commit Receipt
+              {isLiveGateway ? 'Box Commit Receipt' : 'Local save · Simulated Box'}
             </h2>
             <span className="chip chip--success">Branch {committedBranch.toUpperCase()}</span>
           </div>
@@ -154,7 +154,7 @@ export const BoxCommitDrawer: FC<BoxCommitDrawerProps> = ({
                         <span className="mono-path">{item.name}</span>
                       </span>
                       <span className="chip chip--success mono-figure">
-                        HTTP {item.http_status}
+                        {isLiveGateway ? 'HTTP' : 'Simulated'} {item.http_status}
                       </span>
                     </div>
 
@@ -190,7 +190,7 @@ export const BoxCommitDrawer: FC<BoxCommitDrawerProps> = ({
             <div className="section-heading-row">
               <div className="recovery-banner-left">
                 <IconShield className="proof-pill-icon" size={14} />
-                <h3 className="section-heading">Non-Destructive Gateway Proof</h3>
+                <h3 className="section-heading">{isLiveGateway ? 'Non-Destructive Gateway Proof' : 'Simulated Box DELETE'}</h3>
               </div>
 
               <button
@@ -221,7 +221,7 @@ export const BoxCommitDrawer: FC<BoxCommitDrawerProps> = ({
                 </span>
                 {deleteProbeResult ? (
                   <span className="chip chip--success mono-figure">
-                    Live probe · {formatDurationMs(deleteProbeResult.elapsed_ms)}
+                    {isLiveGateway ? 'Live probe' : 'Local simulation'} · {formatDurationMs(deleteProbeResult.elapsed_ms)}
                   </span>
                 ) : null}
               </div>
@@ -232,7 +232,7 @@ export const BoxCommitDrawer: FC<BoxCommitDrawerProps> = ({
                   <span className="mono-path">{activeDeleteCheck.attempted_path}</span>
                 </div>
                 <div className="menu-group-row menu-group-row--trace">
-                  <span className="section-meta">Gateway trace</span>
+                  <span className="section-meta">{isLiveGateway ? 'Gateway trace' : 'Simulation trace'}</span>
                   <span className="mono-code delete-guard-trace-value">
                     {formatHeaderTrace(activeDeleteCheck.header_trace)}
                   </span>

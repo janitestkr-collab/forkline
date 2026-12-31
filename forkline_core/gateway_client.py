@@ -80,7 +80,7 @@ class GatewayClient:
         kwargs: dict[str, Any] = {"timeout": httpx.Timeout(timeout_s)}
         if self._transport is not None:
             kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+        return httpx.AsyncClient(trust_env=False, **kwargs)
 
     async def gateway_request(
         self,
@@ -260,6 +260,15 @@ class GatewayClient:
                             or "default"
                         ).strip()
                         conn_name = str(item.get("name") or item.get("slug") or "").strip()
+                        if self.settings.dedicated:
+                            if provider != "custom_api" or conn_id != self.settings.custom_api_conn_id:
+                                continue
+                            discovered.append({
+                                "provider": provider, "status": "connected",
+                                "gateway_route": f"{self.settings.gateway_base_url}/custom_api",
+                                "scope": "dedicated_chamber", "required": True,
+                            })
+                            continue
                         discovered.append(
                             {
                                 "provider": provider,
@@ -280,9 +289,11 @@ class GatewayClient:
                     self._discovered_connections = discovered_index
                     self._discovery_cache = (now, discovered)
                     return discovered
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ValueError):
             pass
 
+        if self.settings.dedicated:
+            return []
         fallback = self.default_parity_connectors()
         if not self.settings.is_local_parity:
             for item in fallback:
@@ -299,6 +310,11 @@ class GatewayClient:
         """Resolve live Sprites 2 connection ID from `/v1/gateway/list` (cached), else `default`."""
         fallback = (default or "default").strip() or "default"
         target_provider = provider.strip().lower()
+        if self.settings.dedicated and target_provider == "custom_api":
+            # Never let discovery redirect a document to an unrelated credential.
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", fallback):
+                raise ValueError("Invalid Custom API connection ID")
+            return fallback
         await self.discover_connectors()
         matches = [
             c for c in self._discovered_connections if c.get("provider") == target_provider
