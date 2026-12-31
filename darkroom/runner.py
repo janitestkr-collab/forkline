@@ -897,6 +897,7 @@ def run_darkroom(
     # Strip internal helper key `counts_toward_exposure` from emitted branch findings
     for br in (branch_a, branch_b):
         if br is not None:
+            br.pop("review_lines", None)
             for finding in br.get("findings", []):
                 finding.pop("counts_toward_exposure", None)
 

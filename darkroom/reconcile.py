@@ -693,6 +693,9 @@ def execute_branch(
     )
 
     invoice_rows: list[tuple[Any, ...]] = []
+    # Only sanitized display values and source coordinates leave this branch.
+    lines: dict[tuple[str, int], dict[str, Any]] = {}
+    duplicate_charges: dict[tuple[str, int], float] = {}
 
     files = sorted(
         (p for p in inputs_dir.iterdir() if p.is_file() and not p.name.startswith(".")),
@@ -850,6 +853,7 @@ def execute_branch(
     # Missing IDs cannot establish a match. No raw join keys enter DuckDB.
     groups: dict[tuple[str, str], int] = {}
     key_tokens: set[str] = set()
+    supplier_labels: dict[str, str] = {}
     references: dict[tuple[str, int], str] = {}
     waiver_terms = {w.keyword for w in transcript_waivers}
     for file_num, csv_path in enumerate(csv_files, start=1):
@@ -939,6 +943,16 @@ def execute_branch(
 
                 receipt_ok = _parse_bool(scrubbed_row.get(c_receipt), default=True) if c_receipt else True
 
+                display = (scrubbed_row.get(c_vendor, "") if c_vendor else "").strip()
+                if supplier not in supplier_labels:
+                    if display.casefold() != supplier:
+                        display = f"Masked supplier {len(supplier_labels) + 1}"
+                    supplier_labels[supplier] = display or "Unspecified"
+                lines[csv_path.name, row_num] = {
+                    "file": csv_path.name, "row": row_num, "invoice": inv_id,
+                    "supplier": supplier_labels[supplier],
+                    "reasons": [],
+                }
                 invoice_rows.append(
                     (
                         row_num,
@@ -1000,11 +1014,11 @@ def execute_branch(
         )
         """
     )
-    if invoice_rows:
-        con.executemany(
-            "INSERT INTO invoices VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            invoice_rows,
-        )
+    # Bound batch memory and bind typed columns, keeping every value out of SQL.
+    for offset in range(0, len(invoice_rows), 512):
+        columns = list(zip(*invoice_rows[offset:offset + 512]))
+        con.execute("INSERT INTO invoices SELECT " + ", ".join("unnest(?)" for _ in columns),
+                    [list(column) for column in columns])
 
     agg = con.execute(
         """
@@ -1057,7 +1071,7 @@ def execute_branch(
             ROUND(SUM(invoiced_usd) - MIN(invoiced_usd), 2) AS extra_usd,
             FIRST(file_sha256 ORDER BY file_name, row_num),
             FIRST(box_file_id ORDER BY file_name, row_num),
-            LIST((file_name, row_num) ORDER BY file_name, row_num)
+            LIST((file_name, row_num, invoiced_usd) ORDER BY file_name, row_num)
         FROM invoices
         WHERE invoice_group IS NOT NULL
         GROUP BY invoice_group
@@ -1066,9 +1080,18 @@ def execute_branch(
         """
     ).fetchall()
     for inv_id, cnt, extra_usd, fsha, box_id, members in dupes:
-        fname, first_row = members[0]
-        blocked_rows.update(members)
-        rows_list = ", ".join(f"{name} row {num}" for name, num in members)
+        fname, first_row, _ = members[0]
+        # Existing SUM - MIN rule keeps the smallest invoice as the baseline.
+        original = min(members, key=lambda m: m[2])
+        remaining = max(0, round(extra_usd * 100))
+        for name, num, amount in members:
+            blocked_rows.add((name, num))
+            lines[name, num]["reasons"].append(len(findings))
+            if (name, num) != original[:2]:
+                charge = min(remaining, max(0, round(amount * 100)))
+                duplicate_charges[name, num] = charge / 100
+                remaining -= charge
+        rows_list = ", ".join(f"{name} row {num}" for name, num, _ in members)
         findings.append(
             _make_finding(
                 finding_id=f"{references[fname, first_row]}-duplicate",
@@ -1123,6 +1146,7 @@ def execute_branch(
         ipref = references[fname, row_num]
         row_key = (fname, int(row_num))
 
+        first_reason = len(findings)
         # Rate / amount variance
         if has_contracted and abs(var_usd) >= 0.01:
             over_tol = abs(var_usd) > policy.variance_tolerance_usd
@@ -1252,6 +1276,8 @@ def execute_branch(
                     input_sha256=fsha,
                 )
             )
+
+        lines[row_key]["reasons"].extend(range(first_reason, len(findings)))
 
     # 3c. Contract cap overrun when CSV lacks row-level contracted_usd
     if (
@@ -1436,6 +1462,7 @@ def execute_branch(
         ).fetchall()
         for r_num, csv_name, inv_id, desc, billed_usd in matched_rows:
             already_counted = (csv_name, r_num) in variance_rows
+            lines[csv_name, r_num]["reasons"].append(len(findings))
             findings.append(
                 _make_finding(
                     finding_id=f"audio-{references[csv_name, r_num]}-waived-{waiver.keyword}",
@@ -1553,6 +1580,38 @@ def execute_branch(
 
     con.close()
 
+    # A receipt, duplicate charge, waiver and price variance can cover the same
+    # principal. Keep the largest claim once. Tax is billed separately.
+    allocated = 0
+    review_lines = []
+    for key, line in lines.items():
+        if not line["reasons"]:
+            continue
+        principal = max(0, round(duplicate_charges.get(key, 0) * 100))
+        tax = 0
+        reasons = [findings[idx] for idx in line["reasons"]]
+        for finding in sorted(reasons, key=lambda f: -f["exposure_usd"]):
+            if finding["category"] == "duplicate_invoice":
+                continue
+            cents = max(0, round(finding["exposure_usd"] * 100))
+            if finding["category"] == "tax_delta":
+                tax += cents
+            else:
+                finding["exposure_usd"] = max(0, cents - principal) / 100
+                principal = max(principal, cents)
+        allocated += principal
+        line["cents"] = principal + tax
+        line["reasons"] = [f["id"] for f in reasons]
+        review_lines.append(line)
+    for finding in findings:
+        if finding["category"] == "contract_cap":
+            # A contract-wide floor contributes only its uncovered balance.
+            cents = max(0, round(finding["exposure_usd"] * 100) - allocated)
+            finding["exposure_usd"] = cents / 100
+            review_lines.append({"file": finding["reasoning"]["file_name"], "row": 0,
+                                 "invoice": "Contract cap", "supplier": "Contract",
+                                 "cents": cents, "reasons": [finding["id"]]})
+
     flagged_count = sum(1 for f in findings if f["status"] == "blocked")
     auto_approved_count = max(0, int(row_count) - len(blocked_rows))
     duration_ms = max(1, int(round((time.perf_counter() - started) * 1000)))
@@ -1564,6 +1623,7 @@ def execute_branch(
         "masking": {"policy": policy.redact_pii_mode, "extra_masks": extra_masks,
                     "pdf_verified": len(redacted_pdfs), "pdf_withheld": pdf_withheld,
                     "output_scope": "detected_ids_and_contacts"},
+        "review_lines": review_lines,
         "policy_name": policy.name,
         "duration_ms": duration_ms,
         "totals": {

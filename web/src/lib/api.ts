@@ -215,7 +215,7 @@ export async function testDeleteGuard(folderId?: string): Promise<DeleteGuardTes
 
 export function buildExportUrl(
   runId: string,
-  format: 'md' | 'csv' | 'json' | 'redacted_pdf',
+  format: 'md' | 'csv' | 'json' | 'redacted_pdf' | 'review',
   branch: 'a' | 'b'
 ): string {
   const params = new URLSearchParams({ format, branch });

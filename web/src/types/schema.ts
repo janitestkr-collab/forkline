@@ -187,7 +187,18 @@ export interface DiffFinding {
   reasoning: FindingReasoning;
 }
 
+export interface ReviewItem {
+  file: string;
+  row: number;
+  invoice: string;
+  supplier: string;
+  a: number; // cents
+  b: number;
+  reasons: number[];
+}
+
 export interface DiffPayload {
+  review?: ReviewItem[] | null;
   summary: DiffSummary;
   metrics: DiffMetricRow[];
   findings: DiffFinding[];

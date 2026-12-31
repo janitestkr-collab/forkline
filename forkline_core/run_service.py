@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import hashlib
 import json
 import os
@@ -30,6 +32,7 @@ from forkline_core.models import (
     estimate_run_cost_usd,
     extract_and_strip_pii_entries,
     format_fork_name,
+    neutralize_csv_cell,
     neutralize_csv_text,
     verified_pdfs,
     sanitize_filename,
@@ -640,7 +643,10 @@ class RunService:
                 {
                     "summary": diff_obj.get("summary") or {},
                     "metrics": diff_obj.get("metrics") or [],
-                    "findings": diff_obj.get("findings") or [],
+                    **({"findings": diff_obj.get("findings") or []}
+                       if len(diff_obj.get("findings") or []) <= 100 else
+                       {"findings_count": len(diff_obj["findings"]),
+                        "findings_url": f"/api/runs/{run_id}"}),
                     "pinecone_prior_hits": pinecone_hits,
                 },
             )
@@ -863,6 +869,33 @@ class RunService:
                 path = _resolve_safe_artifact_path(art_dir, name)
                 if not path or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
                     raise ValueError("Saved artifact changed. Run the analysis again.")
+
+        if fmt == "review":
+            diff = run.get("diff") or {}
+            items = diff.get("review")
+            if items is None or not run.get("branch_b"):
+                raise ValueError("Run an A/B comparison to create a review list.")
+            if source is not None:
+                if not re.fullmatch(r"[0-9]{1,9}", source) or int(source) >= len(items):
+                    raise ValueError("Invalid supplier selection")
+                supplier = items[int(source)]["supplier"]
+                items = [item for item in items if item["supplier"] == supplier]
+            stream = io.StringIO(newline="")
+            writer = csv.writer(stream)
+            writer.writerow(["supplier", "invoice", "source_file", "row", "a_usd", "b_usd",
+                             "a_minus_b_usd", "decisions", "rules", "evidence", "source_sha256"])
+            for item in items:
+                facts = [diff["findings"][i] for i in item["reasons"]]
+                texts = [
+                    " | ".join(f"{f['category']} {f['branch_a_status']} -> {f['branch_b_status']}" for f in facts),
+                    " | ".join(f"{f['reasoning']['branch_a_rule']} vs {f['reasoning']['branch_b_rule']}" for f in facts),
+                    " | ".join(f"{f['reasoning']['file_name']} {f['reasoning']['locator']} {f['reasoning']['formula']}" for f in facts),
+                    " | ".join(dict.fromkeys(f["reasoning"]["input_sha256"] for f in facts)),
+                ]
+                writer.writerow([*(neutralize_csv_cell(item[k]) for k in ("supplier", "invoice", "file")),
+                                 item["row"], *(f"{n/100:.2f}" for n in (item["a"], item["b"], item["a"] - item["b"])),
+                                 *(neutralize_csv_cell(text) for text in texts)])
+            return stream.getvalue().encode("utf-8"), "text/csv; charset=utf-8", f"review-{run_id}.csv"
 
         if fmt == "json":
             safe_json = json.dumps(

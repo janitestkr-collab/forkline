@@ -1,8 +1,42 @@
 # Forkline
 
-[Watch the earlier local simulation](https://youtu.be/0YeYueRbpOg) · [Dedicated Sprite setup](ops/sprites/DEDICATED.md)
+**Which supplier invoices change under a different approval policy?** Compare two policies, open the largest change, then download the full review list or just one supplier’s rows. [Earlier local video](https://youtu.be/0YeYueRbpOg) · [Private Sprite setup](ops/sprites/DEDICATED.md)
 
-Which invoice changes its verdict when a reviewer relaxes a policy? Pick a sample pack or upload a synthetic PDF, CSV or Markdown file. Set two policies, compare the deltas and inspect each finding against its source. Save one branch and download the dossier, ledger and available redacted PDFs.
+## Try 1,200 invoices across 17 suppliers
+
+From a clean checkout with Python 3.12 and Node.js installed, run the following in PowerShell. Local mode requires no keys.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -e ".[dev]"
+npm --prefix web ci
+npm --prefix web run build
+$env:FORKLINE_STATIC_DIR = "$PWD/web/dist"
+.\.venv\Scripts\python -m uvicorn forkline_core.main:app --host 127.0.0.1 --port 8080
+```
+
+1. Open [the local console](http://127.0.0.1:8080). Upload [orders.csv](docs/evidence/orders.csv) and select **only** that file in the files menu. Keep the default A/B policies and choose **Fork & Run**.
+2. Choose **Review 1,200 changes**. The largest change is $121. Open it to see how a missing receipt and a $21 price variance overlap on row 22. The row contributes $121 once. The total change is **$27,600**.
+3. Choose **Supply 01** and download **Review CSV**. Expect 71 rows totaling $1,716 across all pages. Switch back to all suppliers for the full list. The original ledger, dossier and verified PDF exports remain available separately.
+
+![Local Chrome showing the ranked supplier review and the two reasons behind the first invoice](docs/evidence/review-v22.png)
+
+The review compares blocked exposure in USD, A minus B, ordered by absolute change. It includes decisions with zero dollar change. On a line, duplicate charges, missing receipts, price differences and verbal waivers can cover the same principal. Forkline counts overlapping principal once and adds separately billed tax. The smallest duplicate is the baseline. A contract-wide overrun adds only the uncovered amount. Reasoning Receipt also lists non-invoice findings. Use synthetic data and check the source citations before acting.
+
+### Measured local results
+
+One run per size per revision on Windows, from the A/B request through the result fetch. Real analysis ran in isolated worker subprocesses with a simulated Fly gateway. These times include startup and vary with machine load. The screen and video show local mode. The private deployment uses an authenticated Custom API document connector and simulated Box storage.
+
+| Synthetic rows | Before (1754885) | v2.2 | Corrected review total |
+| ---: | ---: | ---: | ---: |
+| 10 | 5.95 s | 3.74 s | $155 |
+| 300 | 9.32 s | 4.57 s | $6,900 |
+| 1,200 | 10.66 s | 4.67 s | $27,600 |
+| 3,000 | 11.29 s | 7.58 s | $69,000 |
+| 5,000 | Result too large | 9.08 s | $115,000 |
+
+At 1,200 rows the earlier total was $28,920 because some price variances appeared twice. Column batches replaced individual inserts, and large responses reference shared citations. At 5,000 rows the earlier worker serialized 12,314,294 bytes. The new gateway response measured 6,876,278 bytes. At 8,000 rows the new worker still exceeded the unchanged 10 MiB response limit. No partial results were accepted. Capacity depends on the number and length of findings. Split large inputs by supplier and keep possible duplicates together.
+
 
 ## Choose a runtime
 

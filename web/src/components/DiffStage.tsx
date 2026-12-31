@@ -23,6 +23,8 @@ import {
   IconShield,
 } from './Icons';
 
+import { InvoiceReview } from './InvoiceReview';
+
 const ReasoningDrawer = lazy(() => import('./ReasoningDrawer'));
 
 interface DiffStageProps {
@@ -230,6 +232,10 @@ export const DiffStage: FC<DiffStageProps> = ({
         </div>
       </div>
 
+      {!isSingle && run?.diff?.review && (
+        <InvoiceReview key={activeRunId} runId={activeRunId} items={run.diff.review} findings={findings} />
+      )}
+
       <div
         className="diff-table-wrap"
         role="region"
@@ -378,7 +384,7 @@ export const DiffStage: FC<DiffStageProps> = ({
 
         {reasoningOpen ? (
           <Suspense fallback={null}>
-            <ReasoningDrawer
+            <ReasoningDrawer key={activeRunId}
               run={run}
               effectiveBranch={effectiveBranch}
               isSingle={isSingle}

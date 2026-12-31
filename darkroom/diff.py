@@ -74,6 +74,27 @@ def _metric_status(key: str, val: float) -> str:
     return "ok"
 
 
+def _review_items(a: dict, b: dict, findings: list[dict], delta: float) -> list[dict]:
+    """Join by public source coordinate, never by a masked label or supplier."""
+    left, right = ({(line["file"], line["row"]): line for line in branch["review_lines"]}
+                   for branch in (a, b))
+    indexes = {f["id"]: i for i, f in enumerate(findings)}
+    items = []
+    for coord in left.keys() | right.keys():
+        la, lb = left.get(coord, {}), right.get(coord, {})
+        reasons = sorted({indexes[r] for line in (la, lb) for r in line.get("reasons", ())})
+        ca, cb = la.get("cents", 0), lb.get("cents", 0)
+        if ca == cb and not any(findings[i]["disagrees"] for i in reasons):
+            continue
+        base = la or lb
+        items.append({"file": coord[0], "row": coord[1], "invoice": base["invoice"],
+                      "supplier": base["supplier"], "a": ca, "b": cb, "reasons": reasons})
+    items.sort(key=lambda r: (-abs(r["a"] - r["b"]), r["file"], r["row"]))
+    if sum(row["a"] - row["b"] for row in items) != round(delta * 100):
+        raise ValueError("Review total does not reconcile with exposure")
+    return items
+
+
 def compute_diff(
     branch_a: dict[str, Any],
     branch_b: dict[str, Any] | None,
@@ -202,6 +223,8 @@ def compute_diff(
         },
         "metrics": metrics,
         "findings": diff_findings,
+        "review": (_review_items(branch_a, branch_b, diff_findings, net_exposure_delta)
+                   if branch_b and "review_lines" in branch_a and "review_lines" in branch_b else None),
     }
 
 

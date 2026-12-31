@@ -72,6 +72,10 @@ def stage(body: bytes, root: Path) -> tuple[str, str]:
     return doc["request_id"], doc["mode"]
 
 
+class ResultTooLarge(Exception):
+    """The worker never publishes partial results."""
+
+
 def run_job(root: Path, mode: str) -> None:
     if sys.platform == "linux":
         import resource
@@ -90,15 +94,33 @@ def run_job(root: Path, mode: str) -> None:
     if code or not result["preflight"]["passed"]:
         raise RuntimeError("Preflight failed")
     result["exfil_probe"].pop("egress_audit_event", None)
+    # Large branches repeat the same citation three times. Reference the diff
+    # and send only the fields that differ. Keep the existing 10 MiB cap.
+    diff = result["diff"]["findings"]
+    if len(diff) > 100:
+        indexes = {f["id"]: i for i, f in enumerate(diff)}
+        for tag in ("a", "b"):
+            branch = result.get("branch_" + tag)
+            if not branch:
+                continue
+            compact = []
+            for f in branch.pop("findings"):
+                index = indexes[f["id"]]
+                base = diff[index]
+                overrides = {k: f[k] for k in ("category", "label", "severity") if f[k] != base[k]}
+                reasons = {k: v for k, v in f["reasoning"].items() if v != base["reasoning"].get(k)}
+                compact.append([index, f["status"], f["value"], f["exposure_usd"], f["rule_applied"],
+                                overrides, reasons])
+            branch["citation_refs_v1"] = compact
     hashes = {
         file.relative_to(out).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest()
         for subdir in ("artifacts", "redacted", "redacted_b")
         for file in (out / subdir).rglob("*") if file.is_file()
     }
     result_bytes = json.dumps({"result": result, "bundle": pack_artifacts_b64(out),
-                               "sha256": hashes}, ensure_ascii=False, allow_nan=False).encode()
+                               "sha256": hashes}, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     if len(result_bytes) > MAX_RESULT:
-        raise ValueError("Output too large")
+        raise ResultTooLarge()
     (root / "response.json").write_bytes(result_bytes)
 
 
@@ -111,7 +133,10 @@ def launch(root: Path, mode: str) -> None:
                             cwd=root, env=env, start_new_session=os.name == "posix",
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        if proc.wait(timeout=40):
+        status = proc.wait(timeout=40)
+        if status == 73:
+            raise ResultTooLarge()
+        if status:
             raise RuntimeError("Analysis failed")
     finally:
         if os.name == "posix":
@@ -191,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
             result = analyze(body)
         except (ValueError, TypeError, KeyError, AttributeError):
             return self.respond(400, {})
+        except ResultTooLarge:
+            return self.respond(413, {"error": "result_too_large"})
         except subprocess.TimeoutExpired:
             return self.respond(504, {})
         except Exception:
@@ -212,7 +239,10 @@ def serve():
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--job" and sys.argv[2] in {"ab_diff", "single", "exfil_probe"}:
-        run_job(Path.cwd(), sys.argv[2])
+        try:
+            run_job(Path.cwd(), sys.argv[2])
+        except ResultTooLarge:
+            raise SystemExit(73)
     elif len(sys.argv) == 1:
         serve()
     else:

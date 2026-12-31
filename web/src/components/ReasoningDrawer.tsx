@@ -64,6 +64,7 @@ export const ReasoningDrawer: FC<ReasoningDrawerProps> = ({
 }) => {
   const [reasoningFilter, setReasoningFilter] = useState<ReasoningFilterId>('all');
   const [reasoningQuery, setReasoningQuery] = useState('');
+  const [offset, setOffset] = useState(0);
   const piiCountRef = useRef<HTMLSpanElement | null>(null);
   const previousCountRef = useRef<number>(totalPiiScrubbed);
   const previousBranchRef = useRef<'a' | 'b'>(effectiveBranch);
@@ -178,7 +179,7 @@ export const ReasoningDrawer: FC<ReasoningDrawerProps> = ({
               type="button"
               className="filter-chip-btn"
               aria-pressed={reasoningFilter === chip.id}
-              onClick={() => setReasoningFilter(chip.id)}
+              onClick={() => { setOffset(0); setReasoningFilter(chip.id); }}
               data-testid={`reasoning-filter-${chip.id}`}
             >
               {chip.label}
@@ -197,12 +198,19 @@ export const ReasoningDrawer: FC<ReasoningDrawerProps> = ({
             className="reasoning-search-input"
             placeholder="Search citations, SHA-256, rule..."
             value={reasoningQuery}
-            onChange={(e) => setReasoningQuery(e.target.value)}
+            onChange={(e) => { setOffset(0); setReasoningQuery(e.target.value); }}
             data-testid="reasoning-search-input"
           />
         </div>
       </div>
 
+      {filteredFindings.length > 20 && <div className="review-bar">
+        <button type="button" disabled={offset === 0} className="btn btn-secondary btn-compact"
+          onClick={() => setOffset(offset - 20)}>Previous citations</button>
+        <span>{offset + 1}–{Math.min(offset + 20, filteredFindings.length)} of {filteredFindings.length}</span>
+        <button type="button" disabled={offset + 20 >= filteredFindings.length} className="btn btn-secondary btn-compact"
+          onClick={() => setOffset(offset + 20)}>Next citations</button>
+      </div>}
       {filteredFindings.length === 0 ? (
         <div className="reasoning-empty" data-testid="reasoning-empty">
           <span className="section-meta">No citations match the active filter.</span>
@@ -220,7 +228,7 @@ export const ReasoningDrawer: FC<ReasoningDrawerProps> = ({
         </div>
       ) : (
         <ul className="finding-list" data-testid="reasoning-finding-list">
-          {filteredFindings.map((finding) => (
+          {filteredFindings.slice(offset, offset + 20).map((finding) => (
             <li key={finding.id} className="finding-item" data-testid={`finding-${finding.id}`}>
               <div className="finding-item-head">
                 <span className="finding-title">{finding.label}</span>

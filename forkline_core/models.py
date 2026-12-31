@@ -22,7 +22,7 @@ _re_parser: Any = _load_re_parser()
 
 RunMode = Literal["single", "ab_diff", "exfil_probe"]
 BranchKey = Literal["a", "b"]
-ExportFormat = Literal["md", "csv", "json", "redacted_pdf"]
+ExportFormat = Literal["md", "csv", "json", "redacted_pdf", "review"]
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")

@@ -48,6 +48,22 @@ def verify(payload: dict, digest: str, mode: str, inputs: Path, out: Path) -> di
             rel = "artifacts/" + name.format(branch.upper())
             if artifacts.get(f"{key}_{branch}_{rel.split('.')[-1]}") != rel or rel not in expected:
                 raise RuntimeError("Missing chamber export")
+        data = result[f"branch_{branch}"]
+        if "citation_refs_v1" in data:
+            diff = result["diff"]["findings"]
+            data["findings"] = []
+            for index, status, value, exposure, rule, changes, reasons in data.pop("citation_refs_v1"):
+                if (type(index) is not int or not 0 <= index < len(diff)
+                        or set(changes) - {"category", "label", "severity"}):
+                    raise RuntimeError("Invalid citation reference")
+                base = diff[index]
+                if set(reasons) - set(base["reasoning"]):
+                    raise RuntimeError("Unexpected citation fields")
+                data["findings"].append({
+                    **{k: base[k] for k in ("id", "category", "label", "severity")}, **changes,
+                    "status": status, "value": value, "exposure_usd": exposure, "rule_applied": rule,
+                    "reasoning": {**base["reasoning"], **reasons},
+                })
     for key in ("redacted_pdfs", "redacted_pdfs_b"):
         for pdf in artifacts.get(key, []):
             if expected.get(pdf["rel_path"]) != pdf["sha256"]:
@@ -103,6 +119,8 @@ class DedicatedChamber:
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             timeout_s=timeout,
         )
+        if response.status_code == 413:
+            raise RuntimeError("Batch exceeds the service limit. Split the files and compare again. No partial results saved.")
         if response.status_code != 200:
             raise RuntimeError(f"Document service HTTP {response.status_code}")
         if (len(response.content) > 10 * 1024**2

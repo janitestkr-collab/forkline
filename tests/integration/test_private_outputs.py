@@ -216,3 +216,67 @@ def test_masked_variance_never_suppresses_another_invoice_waiver(tmp_path):
         waived = [f for f in branch["findings"] if f["category"] == "transcript_contradiction"]
         assert [f["exposure_usd"] for f in waived] == [0, 200]
         assert len({f["id"] for f in waived}) == 2
+
+
+def test_large_review_download_matches_exposure_and_filter(tmp_path):
+    import csv
+    from decimal import Decimal
+    master = ["invoice_id,vendor,contracted_usd,invoiced_usd,receipt_attached,net_terms_days"]
+    for i in range(550):
+        master.append(f"PO-{i+1:05},Supply {i%17+1:02},100,{101+i%25},{str(i%10!=0).lower()},{40 if i%7==0 else 30}")
+    source = ("\n".join(master) + "\n").encode()
+    mock = LocalFly(tmp_path)
+    with TestClient(create_app(config(tmp_path), transport=httpx.MockTransport(mock))) as client:
+        client.get("/api/bootstrap").raise_for_status()
+        file = client.post("/api/box/upload", files={"file": ("batch.csv", source)}).json()
+        body = {"file_ids": [file["box_file_id"]], "policy_a": {"variance_tolerance_usd": 0,
+                "waive_missing_receipt_under_usd": 0, "net_terms_max_days": 30},
+                "policy_b": {"variance_tolerance_usd": 25, "waive_missing_receipt_under_usd": 150,
+                             "net_terms_max_days": 45}}
+        base = "/api/runs/" + client.post("/api/runs", json=body).json()["run_id"]
+        events = client.get(base + "/events").text
+        assert "event: done" in events and "findings_url" in events
+        data = client.get(base).json()
+        assert "citation_refs_v1" not in json.dumps(data)
+        review = data["diff"]["review"]
+        assert len(review) == 550 and len(review[0]["reasons"]) >= 2
+        assert len(data["branch_a"]["findings"]) == 550 + 55 + 79
+        assert data["diff"]["summary"]["net_exposure_delta_usd"] == 12650
+        response = client.get(base + "/export?format=review")
+        response.raise_for_status()
+        rows = list(csv.DictReader(io.StringIO(response.text)))
+        assert len(rows) == len(review)
+        assert {int(r["row"]) for r in rows} == set(range(2, 552))
+        values = [Decimal(r["a_minus_b_usd"]) for r in rows]
+        assert values == sorted(values, reverse=True) and sum(values) == 12650
+        assert all(r["source_sha256"] == hashlib.sha256(source).hexdigest() for r in rows)
+        scoped = client.get(base + "/export?format=review&source=0")
+        selected = list(csv.DictReader(io.StringIO(scoped.text)))
+        assert selected == [r for r in rows if r["supplier"] == rows[0]["supplier"]]
+        assert client.get(base + "/export?format=review&source=550").status_code == 400
+        assert sum(path.endswith("/analyze") for path in mock.calls) == 1
+        client.cookies.clear()
+        client.get("/api/bootstrap").raise_for_status()
+        assert client.get(base + "/export?format=review").status_code == 404
+
+
+def test_overlap_negative_and_nonmonetary_review(tmp_path):
+    from darkroom.diff import compute_diff
+
+    (tmp_path/"cases.csv").write_text(
+        "invoice_id,vendor,contracted_usd,invoiced_usd,receipt_attached,net_terms_days\n"
+        "2026000001,a@example.org,100,110,false,40\n"
+        "2026000002,b@example.org,100,100,true,40\n"
+        "2026000003,Demo,100,100,true,30\n"
+        "2026000003,Demo,100,101,false,30\n")
+    a = reconcile.execute_branch(tmp_path, PolicyConfig(variance_tolerance_usd=25,
+        waive_missing_receipt_under_usd=150, net_terms_max_days=45))["branch"]
+    b = reconcile.execute_branch(tmp_path, PolicyConfig(redact_pii_mode="off",
+        variance_tolerance_usd=0, waive_missing_receipt_under_usd=0, net_terms_max_days=30))["branch"]
+    diff = compute_diff(a, b)
+    assert diff["summary"]["net_exposure_delta_usd"] == -110
+    assert [r["a"] - r["b"] for r in diff["review"]] == [-11000, 0, 0]
+    assert len({r["supplier"] for r in diff["review"]}) == 3
+    assert "example.org" not in json.dumps(diff) and "202600000" not in json.dumps(diff)
+    assert compute_diff(a, a)["review"] == []
+    assert compute_diff(a, None)["review"] is None
