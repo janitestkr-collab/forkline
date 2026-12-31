@@ -658,8 +658,11 @@ def test_xray_hidden_layer_pii_scrubbing_and_allowlist_immunity(tmp_path: Path) 
     xray_pages = res["xray_pages"]
     _assert_valid_xray_geometry(xray_pages)
 
-    # Confirm all 7 raw PII values were genuinely present in the raw hidden previews before scrubbing
-    raw_preview_blob = " ".join(q["payload_preview"] for q in res["quarantined_injections"])
+    # Compare the original hidden layer to the shareable quarantine preview.
+    from darkroom.pdf_inspect import inspect_pdf
+    raw_preview_blob = " ".join(q.full_payload for q in inspect_pdf(pdf_path).quarantined_injections)
+    safe_preview = " ".join(q["payload_preview"] for q in res["quarantined_injections"])
+    assert safe_preview.count("[MASKED:") == 7
     for sentinel in (
         "victim@secret-corp.example",
         "+1 (415) 555-0199",
@@ -670,6 +673,7 @@ def test_xray_hidden_layer_pii_scrubbing_and_allowlist_immunity(tmp_path: Path) 
         "4532-0151-1283-0366",
     ):
         assert sentinel in raw_preview_blob
+        assert sentinel not in safe_preview
 
     # Zero raw PII may leak anywhere in xray_pages (visible OR hidden_injection blocks)
     xray_blob = json.dumps(xray_pages)

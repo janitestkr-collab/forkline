@@ -268,7 +268,7 @@ def run_preflight(
         "vm_secrets_found": vm_secrets_found,
         "fs_secrets_found": len(disk_secrets),
         "connectors_visible": connectors_visible,
-        "egress_policy": "DENY *",
+        "egress_policy": "unverified",
         "mode": "local_parity" if allow_local_parity else "sprites_2",
     }
 

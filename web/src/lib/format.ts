@@ -263,10 +263,10 @@ export function computeCommitArtifactCount(
   }
   const branchPdfs =
     branch === 'b'
-      ? (run?.artifacts?.redacted_pdfs_b ?? run?.artifacts?.redacted_pdfs)
+      ? (run?.artifacts?.redacted_pdfs_b)
       : (run?.artifacts?.redacted_pdfs_a ?? run?.artifacts?.redacted_pdfs);
-  if (Array.isArray(branchPdfs) && branchPdfs.length > 0) {
-    return 2 + branchPdfs.length;
+  if (Array.isArray(branchPdfs)) {
+    return 2 + branchPdfs.filter((pdf) => pdf.masking_verified).length;
   }
   if (receipt && receipt.box_files.length > 0) {
     return receipt.box_files.length;

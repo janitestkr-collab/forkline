@@ -116,6 +116,12 @@ export const DiffStage: FC<DiffStageProps> = ({
   const findings: DiffFinding[] = run?.diff?.findings ?? [];
   const activeBranchResult =
     effectiveBranch === 'b' ? (run?.branch_b ?? null) : (run?.branch_a ?? null);
+  const masking = activeBranchResult?.masking;
+  const verifiedPdfs = (effectiveBranch === 'b' ? run?.artifacts?.redacted_pdfs_b :
+    run?.artifacts?.redacted_pdfs_a ?? run?.artifacts?.redacted_pdfs) ?? [];
+  const canDownloadPdf = masking?.policy !== 'off' && verifiedPdfs.some(
+    (pdf) => pdf.masking_verified && pdf.policy_mode === masking?.policy
+  );
   const totalPiiScrubbed =
     activeBranchResult?.totals.pii_tokens_scrubbed ??
     (effectiveBranch === 'a' ? (run?.pii_tokens?.length ?? 0) : 0);
@@ -143,7 +149,7 @@ export const DiffStage: FC<DiffStageProps> = ({
     [run, effectiveBranch, commitReceipt]
   );
   const artifactCountLabel = formatArtifactCountLabel(commitArtifactCount);
-  const commitDestTitle = `/Forkline-Judge-Sandbox/Outputs · ${artifactCountLabel} (Audit Dossier, Ledger CSV, Redacted PDFs)`;
+  const commitDestTitle = `/Forkline-Judge-Sandbox/Outputs · ${artifactCountLabel} (Dossier, CSV${canDownloadPdf ? ', masked PDFs' : ''})`;
 
   useEffect(() => {
     if (!exportOpen) return;
@@ -410,6 +416,11 @@ export const DiffStage: FC<DiffStageProps> = ({
               aria-label="Export reconciliation artifacts"
               data-testid="export-menu-panel"
             >
+              {masking && (
+                <span className="export-menu-item" data-testid="masking-scope">
+                  {masking.policy} · {masking.extra_masks} extra masks · {masking.pdf_withheld} PDFs withheld
+                </span>
+              )}
               <a
                 className="export-menu-item"
                 href={buildExportUrl(activeRunId, 'md', effectiveBranch)}
@@ -430,6 +441,7 @@ export const DiffStage: FC<DiffStageProps> = ({
                 <span>Ledger Table</span>
                 <span className="export-menu-ext mono-code">.csv</span>
               </a>
+              {canDownloadPdf ? (
               <a
                 className="export-menu-item"
                 href={buildExportUrl(activeRunId, 'redacted_pdf', effectiveBranch)}
@@ -439,10 +451,16 @@ export const DiffStage: FC<DiffStageProps> = ({
               >
                 <span className="recovery-banner-left">
                   <IconShield size={12} />
-                  <span>Redacted PDF</span>
+                  <span>Masked text PDF</span>
                 </span>
                 <span className="export-menu-ext mono-code">.pdf</span>
               </a>
+              ) : (
+                <span className="export-menu-item" data-testid="pdf-unavailable">
+                  {masking?.policy === 'off' ? 'Masking off · no PDF' :
+                    masking?.pdf_withheld ? 'PDF withheld · check failed' : 'No verified PDF'}
+                </span>
+              )}
               <a
                 className="export-menu-item"
                 href={buildExportUrl(activeRunId, 'json', effectiveBranch)}

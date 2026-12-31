@@ -220,15 +220,16 @@ export const PolicyEditorPanel: FC<PolicyEditorPanelProps> = ({
             </label>
             <select
               id={`${prefix}-pii`}
+              title="Standard counts financial and government IDs. Strict includes contacts. Shared text also masks detected contacts and IDs. Off disables PDF copies."
               className="text-input"
               value={piiMode}
               onChange={(e) =>
                 onChange({ ...policy, redact_pii_mode: e.target.value as RedactPiiMode })
               }
             >
-              <option value="strict">Strict checksum</option>
-              <option value="standard">Standard</option>
-              <option value="off">Off</option>
+              <option value="strict">Strict · IDs + contacts</option>
+              <option value="standard">Standard · IDs</option>
+              <option value="off">Off · no PDF</option>
             </select>
           </div>
 

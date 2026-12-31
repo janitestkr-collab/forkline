@@ -112,7 +112,7 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
 
   const policyAName = activeRun?.policy_a.name ?? 'Strict Audit';
   const policyBName = activeRun?.policy_b?.name ?? 'Standard';
-  const egressLabel = activeRun?.preflight?.egress_policy ?? (dedicated ? 'Pending' : 'DENY *');
+  const egressLabel = activeRun?.preflight ? 'Unverified' : 'Pending';
   const connectorsVisible = activeRun?.preflight?.connectors_visible ?? 0;
   const showPostureFooter = !streamOpen || streamSteps.length === 0;
 

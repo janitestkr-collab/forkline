@@ -124,7 +124,7 @@ export const BoxCommitDrawer: FC<BoxCommitDrawerProps> = ({
         <div className="inspector-body">
           <section className="commit-drawer-section" aria-label="Committed Box artifacts">
             <div className="section-heading-row">
-              <h3 className="section-heading">Versioned Artifacts Written</h3>
+              <h3 className="section-heading">{isLiveGateway ? 'Versioned Artifacts Written' : 'Latest simulated save'}</h3>
               <span className="section-meta mono-path">/Forkline-Judge-Sandbox/Outputs</span>
             </div>
 

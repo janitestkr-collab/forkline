@@ -653,6 +653,19 @@ def execute_branch(
     started = time.perf_counter()
     box_ids = box_id_map or {}
     vault = PiiVault(policy=policy)
+    # The policy determines analysis counts. Public artifacts have an independent
+    # floor that also covers contacts and allowlisted identifiers.
+    output_guard = PiiVault(policy=PolicyConfig())
+    extra_masks = 0
+    pdf_withheld = 0
+
+    def protect(text: str) -> str:
+        nonlocal extra_masks
+        spans = output_guard.find_pii_spans(text)
+        extra_masks += len(spans)
+        for start, end, kind, _ in reversed(spans):
+            text = text[:start] + f"[MASKED:{kind}]" + text[end:]
+        return text
 
     pdf_results: list[PdfInspectionResult] = []
     quarantined_contract_dicts: list[dict[str, Any]] = []
@@ -698,15 +711,19 @@ def execute_branch(
             box_id = box_ids.get(fpath.name) or deterministic_box_file_id(fpath.name, fsha)
             pdf_results.append(pdf_res)
             for inj in pdf_res.quarantined_injections:
-                quarantined_contract_dicts.append(inj.to_contract_dict())
+                receipt = inj.to_contract_dict()
+                receipt["payload_preview"] = protect(receipt.get("payload_preview", ""))
+                quarantined_contract_dicts.append(receipt)
                 quarantined_full_payloads.append(inj.full_payload)
 
             scrubbed_pages: list[str] = []
             pdf_tokens_replaced = 0
+            before_masks = extra_masks
             pages_with_locators: list[tuple[str, str]] = []
             for p_idx, page_txt in enumerate(pdf_res.clean_pages, start=1):
                 loc = f"page {p_idx}"
                 scrubbed_page, cnt = vault.scrub_text(page_txt, file_name=fpath.name, locator=loc)
+                scrubbed_page = protect(scrubbed_page)
                 scrubbed_pages.append(scrubbed_page)
                 pdf_tokens_replaced += cnt
                 pages_with_locators.append((loc, scrubbed_page))
@@ -734,16 +751,24 @@ def execute_branch(
                 + "\n".join(scrubbed_pages)
             )
 
-            if redacted_dir is not None:
+            if redacted_dir is not None and policy.redact_pii_mode != "off":
                 redacted_path = redacted_dir / f"Redacted-{fpath.name}"
-                meta = emit_redacted_pdf(
-                    source_name=fpath.name,
-                    source_sha256=fsha,
-                    scrubbed_pages=scrubbed_pages,
-                    output_path=redacted_path,
-                    tokens_replaced=pdf_tokens_replaced,
-                    quarantined_count=len(pdf_res.quarantined_injections),
-                )
+                try:
+                    if len(scrubbed_pages) != pdf_res.page_count:
+                        raise ValueError("Incomplete text extraction")
+                    meta = emit_redacted_pdf(
+                        source_name=fpath.name, source_sha256=fsha, scrubbed_pages=scrubbed_pages,
+                        output_path=redacted_path, tokens_replaced=pdf_tokens_replaced,
+                        quarantined_count=len(pdf_res.quarantined_injections),
+                        policy_mode=policy.redact_pii_mode, extra_masks=extra_masks - before_masks,
+                    )
+                    if meta.get("masking_verified") is not True:
+                        raise ValueError("Missing verification")
+                except Exception:
+                    # Never let a partial writer's file reach the bundle.
+                    redacted_path.unlink(missing_ok=True)
+                    pdf_withheld += 1
+                    continue
                 if out_dir_root is not None:
                     try:
                         rel = redacted_path.relative_to(out_dir_root).as_posix()
@@ -753,6 +778,8 @@ def execute_branch(
                     rel = f"{redacted_dir.name}/{redacted_path.name}"
                 meta["rel_path"] = rel
                 redacted_pdfs.append(meta)
+            elif redacted_dir is not None:
+                pdf_withheld += 1
 
         elif kind == "md":
             fsha = sha256_file(fpath)
@@ -764,7 +791,7 @@ def execute_branch(
                 tm = TRANSCRIPT_LINE_RE.match(line)
                 loc = f"audio [{tm.group(1)}] (line {line_no})" if tm else f"line {line_no}"
                 s_line, _ = vault.scrub_text(line, file_name=fpath.name, locator=loc)
-                scrubbed_lines.append(s_line)
+                scrubbed_lines.append(protect(s_line))
 
             joined_md = "\n".join(scrubbed_lines)
             doc_clauses = {}
@@ -844,6 +871,7 @@ def execute_branch(
                     s_val, _ = vault.scrub_text(
                         str(col_val or ""), file_name=csv_path.name, locator=loc
                     )
+                    s_val = protect(s_val)
                     scrubbed_row[col_name] = s_val
                     stripped_cell = s_val.lstrip()
                     if (
@@ -1506,6 +1534,9 @@ def execute_branch(
     )
 
     branch_payload = {
+        "masking": {"policy": policy.redact_pii_mode, "extra_masks": extra_masks,
+                    "pdf_verified": len(redacted_pdfs), "pdf_withheld": pdf_withheld,
+                    "output_scope": "detected_ids_and_contacts"},
         "policy_name": policy.name,
         "duration_ms": duration_ms,
         "totals": {

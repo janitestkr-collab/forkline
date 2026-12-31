@@ -609,7 +609,8 @@ describe('Forkline App v2.0 integration', () => {
       });
 
       expect(byTestId(view.container, 'exfil-proof-title').textContent).toBe('Security proof');
-      expect(byTestId(view.container, 'exfil-4of4-seal').textContent).toContain('4/4 Local Parity');
+      expect(view.container.querySelector('[data-testid="exfil-4of4-seal"]')).toBeNull();
+      expect(byTestId(view.container, 'exfil-egress-row').textContent).toContain('Probe only');
       expect(byTestId(view.container, 'exfil-xray-btn')).toBeTruthy();
 
       const parityCount = (view.container.textContent?.match(/\bParity\b/gi) ?? []).length;
@@ -827,6 +828,8 @@ describe('Forkline App v2.0 integration', () => {
     fixture.latest_run!.preflight.mode = 'sprites_2';
     fixture.latest_run!.runtime_mode = 'sprites_2';
     fixture.security_proof!.runtime_mode = 'sprites_2';
+    fixture.security_proof!.host_egress_policy_source = 'live_sprites2_api';
+    fixture.security_proof!.egress_audit_events[0]!.source = 'host';
     mockBackend(fixture);
 
     const view = mountElement(<App />);

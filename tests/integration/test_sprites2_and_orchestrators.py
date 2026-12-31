@@ -1180,9 +1180,9 @@ async def test_broker_build_context_and_security_audit_fly_broker_degradation(
     )
     proof_broker = await auditor_broker.build_proof()
     assert policy_hits == []
-    assert proof_broker["host_egress_policy"] == {"domain": "*", "action": "deny"}
-    assert proof_broker["host_egress_policy_source"] == "fly_broker_enforced_egress"
-    assert "broker" in proof_broker.get("host_egress_policy_note", "").lower()
+    assert proof_broker["host_egress_policy"] == {"domain": "*", "action": "unverified"}
+    assert proof_broker["host_egress_policy_source"] == "broker_policy_unverified"
+    assert "host_egress_policy_note" not in proof_broker
     assert proof_broker["box_delete_guard"]["blocked"] is True
 
     # 2. Tier-2 fly_broker where sprites-control is listed but unreachable still degrades gracefully
@@ -1215,8 +1215,8 @@ async def test_broker_build_context_and_security_audit_fly_broker_degradation(
         BoxConnector(cfg_broker2, gw_broker2),
     )
     proof_broker2 = await auditor_broker2.build_proof()
-    assert proof_broker2["host_egress_policy"] == {"domain": "*", "action": "deny"}
-    assert proof_broker2["host_egress_policy_source"] == "fly_broker_enforced_egress"
+    assert proof_broker2["host_egress_policy"] == {"domain": "*", "action": "unverified"}
+    assert proof_broker2["host_egress_policy_source"] == "broker_policy_unverified"
 
     # 3. Tier-1 custom_api when /policy/network fails still honestly reports unverified
     cfg_t1 = Settings(orchestrator_mode="custom_api", data_dir=tmp_path / "sec_t1")

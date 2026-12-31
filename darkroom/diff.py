@@ -269,7 +269,11 @@ def write_dossier_markdown(
     else:
         lines.append("No hidden PDF prompt injections detected.")
 
-    lines.extend(["", "## PII Token Registry (Zero Raw Plaintext)", ""])
+    mask = branch.get("masking") or {}
+    lines.extend(["", "## Masking scope", "",
+                  f"Policy: {mask.get('policy', 'unknown')}. Additional output masks: {mask.get('extra_masks', 0)}.",
+                  f"PDFs verified: {mask.get('pdf_verified', 0)}. Withheld: {mask.get('pdf_withheld', 0)}.",
+                  "Shared text masks detected identifiers and contacts. Review for missed data.", ""])
     if branch.get("pii_map"):
         lines.extend([
             "| Token | Type | File | Locator | SHA-256 (prefix) |",
@@ -281,7 +285,7 @@ def write_dossier_markdown(
                 f"| {p['locator']} | `{p['sha256'][:16]}` |"
             )
     else:
-        lines.append("No PII tokens required redaction.")
+        lines.append("No policy tokens recorded.")
 
     lines.extend(["", "## Input Manifest", ""])
     lines.extend(["| File | Kind | Bytes | SHA-256 |", "| --- | --- | ---: | --- |"])

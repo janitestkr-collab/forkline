@@ -134,9 +134,8 @@ async def test_security_proof_endpoint_4_points(client: httpx.AsyncClient) -> No
     assert proof["vm_env_secrets_found"] == 0
     assert proof["fs_secrets_found"] == 0
     assert proof["chamber_preflight_connectors"] == []
-    assert proof["host_egress_policy"] == {"domain": "*", "action": "deny"}
-    assert len(proof["egress_audit_events"]) >= 1
-    assert proof["egress_audit_events"][0]["action"] == "deny"
+    assert proof["host_egress_policy"] == {"domain": "*", "action": "unverified"}
+    assert proof["egress_audit_events"] == []
     assert proof["box_delete_guard"]["blocked"] is True
     assert proof["box_delete_guard"]["gateway_status"] == 403
     assert proof["box_delete_guard"]["source_intact"] is True

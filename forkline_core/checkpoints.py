@@ -83,7 +83,7 @@ class CheckpointManager:
         self.db.create_checkpoint(
             checkpoint_id="v14",
             seq=14,
-            comment="Verified A/B reconciliation baseline (0 VM secrets · DENY *)",
+            comment="A/B reconciliation baseline · local simulation",
             run_id=baseline_run_id,
             fork_name="forkline-run-baseq4",
             duration_ms=840,

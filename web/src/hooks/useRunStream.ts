@@ -68,8 +68,8 @@ function summarizeStreamEvent(
       };
     case 'chamber_preflight':
       return {
-        label: 'Step-0 preflight passed',
-        detail: `${String(payload.vm_secrets ?? 0)} VM secrets, ${String(payload.connectors_visible ?? 0)} connectors, ${String(payload.egress_policy ?? 'DENY *')}`,
+        label: payload.passed ? 'Preflight passed' : 'Preflight unconfirmed',
+        detail: `${String(payload.vm_secrets ?? 0)} VM secrets, ${String(payload.connectors_visible ?? 0)} connectors, ${String(payload.egress_policy ?? 'unverified')}`,
         status: 'ok',
       };
     case 'branch_completed':
@@ -86,7 +86,12 @@ function summarizeStreamEvent(
       };
     case 'exfil_audit': {
       const events = Array.isArray(payload.denied_events) ? payload.denied_events : [];
-      if (!events.length) return { label: 'Host audit unavailable', detail: 'No host records received', status: 'ok' };
+      if (!events.length) return {
+        label: payload.probe_outcome === 'dns_failure' ? 'DNS lookup failed' :
+          payload.probe_outcome === 'socket_refused' ? 'Socket refused' : 'Connection probe',
+        detail: 'Host audit unavailable',
+        status: 'ok',
+      };
       const denied = events.length;
       const firstSource =
         events[0] && typeof events[0] === 'object'

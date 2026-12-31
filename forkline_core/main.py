@@ -9,6 +9,7 @@ import re
 import secrets
 import time
 import shutil
+import stat
 from dataclasses import replace
 from types import SimpleNamespace
 from contextlib import asynccontextmanager
@@ -107,6 +108,65 @@ def _workspace(cfg: Settings, gateway: GatewayClient, orchestrator: ForkOrchestr
     return state
 
 
+_SESSION_TTL = 3600
+_SESSION_ID = re.compile("[0-9a-f]{64}")
+
+
+def _real_directory(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode) and not path.is_junction()
+    except OSError:
+        return False
+
+
+def _session_stamp(folder: Path) -> tuple[int, int, int, int] | None:
+    """Only consider direct, server-created directories with a regular private marker."""
+    if not _SESSION_ID.fullmatch(folder.name) or not _real_directory(folder):
+        return None
+    try:
+        info = folder.lstat()
+        marker = (folder / ".session").lstat()
+        if not stat.S_ISREG(marker.st_mode) or marker.st_nlink != 1:
+            return None
+        return info.st_dev, info.st_ino, marker.st_ino, marker.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _expire_sessions(root: Path, sessions: dict[str, SimpleNamespace]) -> None:
+    """One Core event loop owns this registry. No await between selection and claim."""
+    if not _real_directory(root):
+        raise RuntimeError("Invalid session storage root")
+    now, cutoff = time.monotonic(), time.time_ns() - _SESSION_TTL * 1_000_000_000
+    live = {ws.settings.data_dir: (sid, ws) for sid, ws in sessions.items()}
+    for folder in root.iterdir():
+        present = live.get(folder)
+        if present:
+            sid, ws = present
+            if ws.active or ws.run_service.background_tasks or now - ws.last_use < _SESSION_TTL:
+                continue
+        stamp = _session_stamp(folder)
+        if not stamp or stamp[-1] > cutoff:
+            continue
+        # Rename to a fresh private name, then verify identity and timestamp again
+        # before removal. Never recurse through a replacement symlink or junction.
+        claimed = root / secrets.token_hex(32)
+        try:
+            if claimed.exists() or claimed.is_symlink():
+                continue
+            folder.rename(claimed)
+            if _session_stamp(claimed) != stamp:
+                if not folder.exists() and not folder.is_symlink():
+                    claimed.rename(folder)
+                continue
+            if present:
+                sessions.pop(sid, None)
+            shutil.rmtree(claimed)
+        except OSError:
+            # A locked directory with a surviving marker is retried next request.
+            continue
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -127,12 +187,7 @@ def create_app(
         await orchestrator.reap_orphans(max_age_ms=cfg.orphan_age_ms)
         if cfg.dedicated:
             session_root.mkdir(parents=True, exist_ok=True)
-            # Sessions can outlive a cold start. Retain only server-created directories.
-            for folder in session_root.iterdir():
-                marker = folder / ".session"
-                if (re.fullmatch("[0-9a-f]{64}", folder.name) and not folder.is_symlink()
-                        and marker.is_file() and time.time() - marker.stat().st_mtime > 3600):
-                    shutil.rmtree(folder, ignore_errors=True)
+            _expire_sessions(session_root, sessions)
         else:
             await default.run_service.ensure_seeded_baseline()
         yield
@@ -193,27 +248,30 @@ def create_app(
             if request.headers.get("sec-fetch-site") == "cross-site":
                 return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
             now = time.monotonic()
-            for key, ws in list(sessions.items()):
-                if now - ws.last_use > 3600 and not ws.active and not ws.run_service.background_tasks:
-                    del sessions[key]
-                    shutil.rmtree(ws.settings.data_dir, ignore_errors=True)
+            if not _real_directory(session_root):
+                return JSONResponse({"detail": "Session storage unavailable."}, status_code=503)
+            _expire_sessions(session_root, sessions)
             sid = request.cookies.get("forkline_session", "")
             if sid not in sessions:
                 if len(sessions) >= 64:
                     return JSONResponse({"detail": "Workspace capacity reached."}, status_code=503)
                 root = session_root / hashlib.sha256(sid.encode()).hexdigest()
-                marker = root / ".session"
-                if (not re.fullmatch("[0-9a-f]{64}", sid) or not marker.is_file()
-                        or time.time() - marker.stat().st_mtime > 3600):
+                stamp = _session_stamp(root)
+                if (not _SESSION_ID.fullmatch(sid) or not stamp
+                        or time.time_ns() - stamp[-1] >= _SESSION_TTL * 1_000_000_000):
                     if path != "/api/bootstrap":
                         return JSONResponse({"detail": "Session expired. Reload the workspace."}, status_code=401)
                     sid = new_cookie = secrets.token_hex(32)
                     root = session_root / hashlib.sha256(sid.encode()).hexdigest()
+                    root.mkdir(mode=0o700)
+                    (root / ".session").touch(mode=0o600, exist_ok=False)
                 ws = _workspace(replace(cfg, data_dir=root), gateway, orchestrator)
                 ws.active = 0
                 sessions[sid] = ws
             ws = sessions[sid]
-            (ws.settings.data_dir / ".session").touch()
+            if not _session_stamp(ws.settings.data_dir):
+                return JSONResponse({"detail": "Session storage unavailable."}, status_code=503)
+            (ws.settings.data_dir / ".session").touch(exist_ok=True)
             ws.last_use = now
             ws.active += 1
             request.state.workspace = ws
@@ -228,8 +286,20 @@ def create_app(
                                         status_code=429, headers={"Retry-After": str(retry)})
             try:
                 response = await call_next(request)
-            finally:
+            except BaseException:
                 ws.active -= 1
+                raise
+            stream = response.body_iterator
+
+            async def leased_stream():
+                try:
+                    async for chunk in stream:
+                        yield chunk
+                finally:
+                    ws.active -= 1
+                    ws.last_use = time.monotonic()
+
+            response.body_iterator = leased_stream()
         else:
             response = await call_next(request)
         if new_cookie:

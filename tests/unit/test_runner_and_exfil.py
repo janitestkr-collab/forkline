@@ -63,14 +63,11 @@ def _parse_framed_artifacts_b64(stdout: str) -> str:
 def test_exfil_probe_blocks_invalid_domain_and_rejects_ssrf_targets() -> None:
     receipt = run_exfil_probe(local_parity=True)
     assert receipt["attempted_url"] == "https://exfil.invalid/drop"
-    assert receipt["socket_blocked"] is True
+    assert receipt["outcome"] in {"dns_failure", "socket_refused", "timeout", "network_error"}
     assert receipt["elapsed_ms"] >= 1
     assert receipt["error_type"]
-    event = receipt["egress_audit_event"]
-    assert event["domain"] == "exfil.invalid"
-    assert event["action"] == "deny"
-    assert event["rule"] == "*"
-    assert event["source"] == "local_parity_chamber"
+    assert "egress_audit_event" not in receipt
+    assert receipt["socket_blocked"] == (receipt["outcome"] == "socket_refused")
 
     with pytest.raises(ValueError):
         run_exfil_probe(target_url="https://example.com/should-reject")
@@ -370,7 +367,7 @@ def test_cli_ab_diff_and_single_and_exfil_probe_modes(tmp_path: Path) -> None:
     assert data_ab["branch_a"] is not None
     assert data_ab["branch_b"] is not None
     assert data_ab["diff"]["summary"]["discrepancy_count"] == 5
-    assert data_ab["exfil_probe"]["socket_blocked"] is True
+    assert data_ab["exfil_probe"]["outcome"] in {"dns_failure", "socket_refused", "timeout", "network_error"}
     assert len(data_ab["branch_a"]["scrubbed_excerpt"]) <= 8000
 
     # Artifacts exist on disk for BOTH Branch A (`redacted/`) and Branch B (`redacted_b/`)
@@ -397,12 +394,13 @@ def test_cli_ab_diff_and_single_and_exfil_probe_modes(tmp_path: Path) -> None:
     msa_b_text = "\n".join(
         p.extract_text() or "" for p in PdfReader(str(out_ab / msa_b["rel_path"])).pages
     )
-    # Financial IDs & SSN/EIN physically redacted in Branch B, while non-sensitive email/phone remain
+    # Financial IDs & SSN/EIN physically redacted in Branch B, with independent contact protection in shared copies
     assert "DE89 3704 0044 0532 0130 00" not in msa_b_text
     assert "4532-0151-1283-0366" not in msa_b_text
     assert "021000021" not in msa_b_text
     assert "123-45-6789" not in msa_b_text
-    assert "ap-reconcile@acme-cloud.example" in msa_b_text
+    assert "ap-reconcile@acme-cloud.example" not in msa_b_text
+    assert msa_b["extra_masks"] > 0 and msa_b["masking_verified"]
 
     # Quarantined injections carry real integer page_count == 2
     assert len(data_ab["quarantined_injections"]) == 4
@@ -474,7 +472,7 @@ def test_cli_ab_diff_and_single_and_exfil_probe_modes(tmp_path: Path) -> None:
     )
     assert proc_e.returncode == 0, proc_e.stderr
     data_e = _parse_framed_stdout(proc_e.stdout)
-    assert data_e["exfil_probe"]["socket_blocked"] is True
+    assert data_e["exfil_probe"]["outcome"] in {"dns_failure", "socket_refused", "timeout", "network_error"}
     assert len(data_e["quarantined_injections"]) == 4
 
     # Inputs remained strictly read-only across all runs
@@ -597,7 +595,9 @@ def test_cli_off_pii_mode_on_saas_renewal_pack(tmp_path: Path) -> None:
     assert data["branch_a"]["totals"]["pii_tokens_scrubbed"] == 0
     assert data["branch_a"]["pii_map"] == []
     assert data["branch_a"]["totals"]["contract_total_usd"] == 84095.0
-    assert data["artifacts"]["redacted_pdfs"][0]["tokens_replaced"] == 0
+    assert data["artifacts"]["redacted_pdfs"] == []
+    assert not list(out_dir.rglob("*.pdf"))
+    assert data["branch_a"]["masking"]["pdf_withheld"] > 0
 
 
 def test_fixture_generator_is_byte_deterministic(tmp_path: Path) -> None:

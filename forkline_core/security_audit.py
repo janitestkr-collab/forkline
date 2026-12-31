@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import httpx
 import os
 import re
 import time
@@ -108,60 +109,25 @@ class SecurityAuditor:
     ) -> tuple[dict[str, str], str]:
         """Query live `/policy/network` on Sprites 2 when not parity; return honest policy + source."""
         if self.settings.is_local_parity:
-            return {"domain": "*", "action": "deny"}, "local_parity_policy"
+            return {"domain": "*", "action": "unverified"}, "local_parity_policy"
 
         if self.settings.dedicated:
             # Service-only credential cannot inspect control-plane policy.
             return {"domain": "*", "action": "unverified"}, "operator_check_required"
 
-        is_fly_broker = self.settings.orchestrator_mode == "fly_broker"
-        if is_fly_broker:
-            # Tier-2 fly_broker runs when direct custom_api hairpinning (`sprites-control`)
-            # is unavailable. Skip probing an unset custom_api connector and note broker-enforced
-            # host DENY * egress (verified per run via broker /policy/network/audit).
-            has_sprites_control = any(
-                isinstance(c, dict)
-                and str(c.get("provider", "")).lower() == "custom_api"
-                and str(c.get("status", "")).lower() == "connected"
-                and self.settings.custom_api_conn_id
-                in str(c.get("gateway_route", ""))
-                for c in (connectors or [])
+        if self.settings.orchestrator_mode == "fly_broker":
+            return {"domain": "*", "action": "unverified"}, "broker_policy_unverified"
+        try:
+            resp = await self.gateway.sprites_control_request(
+                "GET", f"v1/sprites/{self.settings.darkroom_template}/policy/network", timeout_s=10.0
             )
-            if not has_sprites_control:
-                return {"domain": "*", "action": "deny"}, "fly_broker_enforced_egress"
-
-        targets = (self.settings.darkroom_template, self.settings.sprite_name)
-        for target_sprite in targets:
-            try:
-                resp = await self.gateway.sprites_control_request(
-                    "GET",
-                    f"v1/sprites/{target_sprite}/policy/network",
-                    timeout_s=10.0,
-                )
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    rules = payload.get("rules") if isinstance(payload, dict) else payload
-                    if isinstance(rules, list) and rules:
-                        for rule in rules:
-                            if (
-                                isinstance(rule, dict)
-                                and str(rule.get("domain", "")) == "*"
-                                and str(rule.get("action", "")).lower() == "deny"
-                            ):
-                                return {"domain": "*", "action": "deny"}, "live_sprites2_api"
-                        first = rules[0]
-                        if isinstance(first, dict):
-                            return (
-                                {
-                                    "domain": str(first.get("domain", "*")),
-                                    "action": str(first.get("action", "unknown")),
-                                },
-                                "live_sprites2_api",
-                            )
-            except Exception:
-                continue
-        if is_fly_broker:
-            return {"domain": "*", "action": "deny"}, "fly_broker_enforced_egress"
+            if resp.status_code == 200:
+                payload = resp.json()
+                rules = payload.get("rules") if isinstance(payload, dict) else payload
+                if rules == [{"domain": "*", "action": "deny"}]:
+                    return {"domain": "*", "action": "deny"}, "live_sprites2_api"
+        except (ValueError, OSError, httpx.HTTPError):
+            pass
         return {"domain": "*", "action": "unverified"}, "live_sprites2_unverified"
 
     async def _get_cached_delete_guard(
@@ -321,8 +287,6 @@ class SecurityAuditor:
             exfil = run.get("exfil_probe") or run.get("exfil_proof") or {}
             if isinstance(exfil.get("egress_audit_events"), list):
                 egress_events = list(exfil["egress_audit_events"])
-            elif isinstance(exfil.get("egress_audit_event"), dict):
-                egress_events = [exfil["egress_audit_event"]]
             if isinstance(run.get("quarantined_injections"), list):
                 hidden_quarantine = list(run["quarantined_injections"])
             preflight = run.get("preflight") or {}
@@ -344,9 +308,4 @@ class SecurityAuditor:
             "storage_mode": self.settings.storage_mode,
             "verified_at": _utc_iso(),
         }
-        if policy_source == "fly_broker_enforced_egress":
-            proof_payload["host_egress_policy_note"] = (
-                "Tier-2 fly_broker mode: host DENY * egress is enforced on darkroom-base "
-                "and forkline-core; direct custom_api /policy/network check degraded gracefully."
-            )
         return strip_pii_plaintext(proof_payload)

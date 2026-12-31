@@ -126,6 +126,13 @@ export interface PiiTokenMetadata {
 }
 
 export interface BranchResult {
+  masking?: {
+    policy: RedactPiiMode;
+    extra_masks: number;
+    pdf_verified: number;
+    pdf_withheld: number;
+    output_scope: string;
+  };
   policy_name: string;
   duration_ms: number;
   totals: BranchTotals;
@@ -199,10 +206,13 @@ export interface ExfilProbeResult {
   socket_blocked: boolean;
   error_type: string;
   elapsed_ms: number;
-  egress_audit_event: EgressAuditEvent;
+  outcome?: 'dns_failure' | 'socket_refused' | 'timeout' | 'network_error' | 'connected';
+  egress_audit_event?: EgressAuditEvent;
 }
 
 export interface RedactedPdfArtifact {
+  masking_verified?: boolean;
+  policy_mode?: RedactPiiMode;
   source_name: string;
   redacted_name: string;
   rel_path: string;
@@ -362,6 +372,7 @@ export interface SecurityProof {
   core_connectors: ConnectorInfo[];
   chamber_preflight_connectors: ConnectorInfo[];
   chamber_preflight_confirmed?: boolean;
+  host_egress_policy_source?: string;
   host_egress_policy: {
     domain: string;
     action: string;

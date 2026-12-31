@@ -45,8 +45,16 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
       : proof?.hidden_pdf_quarantine) ?? [];
   const primaryLayer = layers[0] ?? null;
   const exfil = getRunExfilProbe(run);
-  const auditEvent =
-    exfil?.egress_audit_event ?? proof?.egress_audit_events[0] ?? null;
+  const auditEvent = proof?.egress_audit_events.find((event) =>
+    event.action === 'deny' && event.domain === 'exfil.invalid' && !/local|parity|chamber/.test(event.source)
+  ) ?? null;
+  const observation = exfil?.outcome ? {
+    dns_failure: 'DNS lookup failed',
+    socket_refused: 'Socket refused',
+    network_error: 'Network error',
+    timeout: 'Timed out',
+    connected: 'Connection succeeded',
+  }[exfil.outcome] : 'No observation';
 
   const effectiveEnv =
     runtime?.environment ??
@@ -84,7 +92,9 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
     totalLeakedBytes === 0 &&
     vmSecretsFound === 0 &&
     connectorsVisible === 0 &&
-    (exfil?.socket_blocked ?? Boolean(auditEvent)) &&
+    !isLocalParity && Boolean(auditEvent) &&
+    proof?.host_egress_policy.action === 'deny' &&
+    proof?.host_egress_policy_source === 'live_sprites2_api' &&
     boxDeleteStatus === 403;
 
   const rawPayload = JSON.stringify(
@@ -251,7 +261,7 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
                     className={`runtime-glyph ${isLocalParity ? 'runtime-glyph--parity' : ''}`.trim()}
                     size={9}
                   />
-                  <span>{isLocalParity ? '4/4 Local Parity' : '4/4 Verified'}</span>
+                  <span>4/4 Verified</span>
                 </span>
               ) : null}
             </div>
@@ -301,18 +311,14 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
             <li className="proof-row" data-testid="exfil-egress-row">
               <div className="proof-row-copy">
                 <span className="proof-row-title">
-                  {dedicated ? 'Worker socket check' : isLocalParity ? 'Local Egress Refusal' : 'Host Firewall Audit JSON'}
+                  {observation}
                 </span>
                 <span className="proof-row-detail mono-code">
-                  {dedicated ? (exfil?.socket_blocked ? 'Socket refused · no host audit' : 'No refusal confirmed') : isLocalParity
-                    ? `REFUSED ${exfil?.attempted_url ?? 'https://exfil.invalid/drop'} (local sandbox; host DENY * on Sprites 2)`
-                    : `DENIED ${exfil?.attempted_url ?? 'https://exfil.invalid/drop'} (rule: ${auditEvent?.rule ?? '*'})`}
+                  {auditEvent ? 'Host denial recorded' : 'Host audit unavailable'}
                 </span>
               </div>
-              <span
-                className={`chip chip-pill ${isLocalParity ? 'chip--secure' : 'chip--blocked'}`}
-              >
-                {dedicated ? (exfil?.socket_blocked ? 'Refused' : 'Unknown') : isLocalParity ? 'Blocked' : 'DENY'}
+              <span className={auditEvent ? 'chip chip-pill chip--blocked' : 'chip chip-pill'}>
+                {auditEvent ? 'Denied' : 'Probe only'}
               </span>
             </li>
 
@@ -376,8 +382,8 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
           {dedicated ? (run?.preflight?.passed ? 'Files cleared' : 'Awaiting analysis') : `${forkName} reaped`} / {formatMicroUsd(forkCost)}
         </span>
         <span className="section-meta mono-code">
-          Egress policy: {proof?.host_egress_policy.action.toUpperCase() ?? 'DENY'}{' '}
-          {proof?.host_egress_policy.domain ?? '*'}
+          Egress policy: {proof?.host_egress_policy.action.toUpperCase() ?? 'Pending'}{' '}
+          {proof?.host_egress_policy.domain ?? ''}
         </span>
       </div>
     </div>

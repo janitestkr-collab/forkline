@@ -930,7 +930,7 @@ export function App() {
 
         <footer className="scope-footer">
           <p>
-            {dedicated ? 'Use sample or non-sensitive files only. Session storage simulates Box and DELETE 403. Rewind selects a saved result. The worker resets after each run.' : <>
+            {dedicated ? 'Use synthetic files. Each run has its own downloads. Simulated Box shows the latest save by filename and simulates DELETE 403. Rewind selects a result. Reset changes policies only. Temporary worker files are cleared.' : <>
             Public sandbox writes strictly to /Forkline-Judge-Sandbox in Box with per-IP rate limits
             (5 MB upload cap, 30 s auto-sleep). Self-hosted deployments bind your own Box and model
             Sprites Connectors with zero credentials stored inside the Sprite.</>}

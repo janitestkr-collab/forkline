@@ -1772,10 +1772,9 @@ async function main() {
     })()`);
     const parityLabelsOk = isParityMode
       ? exfilState.proofTitle === 'Security proof' &&
-        exfilState.sealText === '4/4 Local Parity' &&
-        exfilState.sealClass.includes('chip--secure') &&
+        exfilState.sealText === '' &&
         exfilState.secretsClass.includes('chip--success') &&
-        exfilState.egressClass.includes('chip--secure') &&
+        !exfilState.egressClass.includes('chip--secure') &&
         exfilState.boxClass.includes('chip--secure') &&
         exfilState.parityMentions <= 2 &&
         exfilState.boxRowText.includes('Local Sandbox · Upload 201 / DELETE 403 Blocked')
@@ -1787,7 +1786,7 @@ async function main() {
         exfilState.boxRowText.includes('Versioned Upload 201 / DELETE 403 Blocked');
     check(
       'E27',
-      'Clean v14 Exfil Probe renders all quarantined layers, <=2 Parity mentions, 4/4 Local Parity/Verified seal, Inspect X-Ray & ProofStrip <= 900px',
+      'Clean v14 Exfil Probe renders all quarantined layers, <=2 Parity mentions, no unverified host seal, Inspect X-Ray & ProofStrip <= 900px',
       exfilState.panel &&
         parityLabelsOk &&
         exfilState.hasInspectXRayBtn &&

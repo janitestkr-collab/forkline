@@ -12,7 +12,7 @@ interface ProofStripProps {
 export const ProofStrip: FC<ProofStripProps> = ({ runtime, proof, onOpenProof }) => {
   const vmSecrets =
     (proof?.vm_env_secrets_found ?? 0) + (proof?.fs_secrets_found ?? 0);
-  const deniedCount = proof?.egress_audit_events.length ?? 0;
+  const deniedCount = proof?.egress_audit_events.filter((event) => event.action === 'deny').length ?? 0;
   const deleteStatus = proof?.box_delete_guard.gateway_status ?? 'pending';
   const activeSprites = runtime?.active_sprites_count ?? 2;
   const maxSprites = runtime?.max_sprites ?? 3;

@@ -31,6 +31,7 @@ from forkline_core.models import (
     extract_and_strip_pii_entries,
     format_fork_name,
     neutralize_csv_text,
+    verified_pdfs,
     sanitize_filename,
     sanitize_xray_pages,
     strip_pii_plaintext,
@@ -528,21 +529,22 @@ class RunService:
             runner_out = chamber_res.runner_output
 
             # 4. chamber_preflight
-            preflight = runner_out.get("preflight") or {
-                "passed": True,
+            preflight = dict(runner_out.get("preflight") or {
+                "passed": False,
                 "vm_secrets_found": 0,
                 "connectors_visible": 0,
-                "egress_policy": "DENY *",
+                "egress_policy": "unverified",
                 "mode": "local_parity" if self.settings.is_local_parity else "sprites_2",
-            }
+            })
+            preflight["egress_policy"] = "unverified"
             self.sse.publish(
                 run_id,
                 "chamber_preflight",
                 {
-                    "passed": bool(preflight.get("passed", True)),
+                    "passed": bool(preflight.get("passed", False)),
                     "vm_secrets": int(preflight.get("vm_secrets_found", 0)),
                     "connectors_visible": int(preflight.get("connectors_visible", 0)),
-                    "egress_policy": str(preflight.get("egress_policy", "DENY *")),
+                    "egress_policy": str(preflight.get("egress_policy", "unverified")),
                 },
             )
 
@@ -658,7 +660,9 @@ class RunService:
                 "exfil_audit",
                 {
                     "host_audit_endpoint": chamber_res.host_audit_endpoint,
-                    "denied_events": chamber_res.egress_audit_events,
+                    "probe_outcome": exfil_probe.get("outcome", "unverified"),
+                    "denied_events": [event for event in chamber_res.egress_audit_events
+                                      if event.get("action") == "deny"],
                     "hidden_layer_receipts": quarantined,
                 },
             )
@@ -758,19 +762,7 @@ class RunService:
         source: str | None = None,
     ) -> list[tuple[dict[str, Any], Path]]:
         """Return branch-matching redacted PDFs on disk sorted by (-tokens_replaced, source_name)."""
-        if branch_key == "b":
-            raw_list = (
-                artifacts.get("redacted_pdfs_b")
-                or artifacts.get("redacted_pdfs")
-                or []
-            )
-        else:
-            raw_list = (
-                artifacts.get("redacted_pdfs_a")
-                or artifacts.get("redacted_pdfs")
-                or []
-            )
-
+        raw_list = verified_pdfs(artifacts, branch_key)
         sorted_entries = sorted(
             (e for e in raw_list if isinstance(e, dict)),
             key=lambda entry: (
@@ -793,8 +785,9 @@ class RunService:
         for entry in sorted_entries:
             rel = entry.get("rel_path") or entry.get("redacted_name")
             candidate = _resolve_safe_artifact_path(art_dir, rel)
-            if candidate is not None:
-                resolved.append((entry, candidate))
+            if candidate is None or hashlib.sha256(candidate.read_bytes()).hexdigest() != entry["sha256"]:
+                raise ValueError("PDF verification failed. Run the analysis again.")
+            resolved.append((entry, candidate))
         return resolved
 
     def count_commit_artifacts(

@@ -44,7 +44,9 @@ SSN_RE = re.compile(r"\b(?!000|666|9\d\d)(\d{3})-(?!00)(\d{2})-(?!0000)(\d{4})\b
 EIN_RE = re.compile(r"\b(\d{2})-(\d{7})\b")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 PHONE_RE = re.compile(
-    r"(?<!\w)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\d)"
+    r"(?<!\w)(?:\+\d{1,3}[ .-]?)?(?:\(\d{3}\)[ .-]?|\d{3}[ .-])\d{3,4}[ .-]\d{4}(?!\d)"
+    r"|(?<!\w)(?:\+82[ .-]?10|010)[ .-]?\d{4}[ .-]?\d{4}(?!\d)"
+    r"|(?<!\w)(?:\+1)?\d{10}(?!\w)"
 )
 ABA_ROUTING_RE = re.compile(
     r"(?i)(?:ABA(?:\s+Routing)?|Routing(?:\s*(?:No\.?|Number|#))?)\s*[:#]?\s*(\d{9})\b"
@@ -354,19 +356,27 @@ def emit_redacted_pdf(
     output_path: str | Path,
     tokens_replaced: int,
     quarantined_count: int = 0,
+    policy_mode: str = "strict",
+    extra_masks: int = 0,
 ) -> dict[str, Any]:
-    """Emit a real physical redacted PDF with zero raw PII and zero hidden layers."""
+    """Rebuild visible text and verify the supported identifiers before release."""
+    from pypdf import PdfReader
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import letter
     from reportlab.pdfgen import canvas
 
     out_file = Path(output_path)
+    guard = PiiVault(PolicyConfig())
+    if (policy_mode not in {"standard", "strict"} or not scrubbed_pages
+            or any(not page.strip() or guard.find_pii_spans(page) for page in scrubbed_pages)
+            or guard.find_pii_spans(source_name)):
+        raise ValueError("PDF text unavailable or contains unmasked identifiers")
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
     pdf_canvas = canvas.Canvas(str(out_file), pagesize=letter, invariant=1)
     pdf_canvas.setTitle(f"Redacted - {source_name}")
     pdf_canvas.setAuthor("Forkline Air-Gapped Darkroom")
-    pdf_canvas.setSubject("Physically redacted archival copy")
+    pdf_canvas.setSubject(f"{policy_mode} analysis, text-only copy with contact masking")
 
     page_width, page_height = letter
     margin_x = 50
@@ -401,7 +411,7 @@ def emit_redacted_pdf(
         pdf_canvas.drawString(
             margin_x,
             26,
-            "Physically rebuilt from visible layers only. Raw PII and hidden PDF operators removed.",
+            f"{policy_mode.title()} analysis | Extra masks: {extra_masks} | Text only. Review for undetected personal data.",
         )
         pdf_canvas.drawRightString(page_width - margin_x, 26, f"Page {page_num}")
 
@@ -446,8 +456,16 @@ def emit_redacted_pdf(
         pdf_canvas.showPage()
 
     pdf_canvas.save()
+    pages = PdfReader(str(out_file)).pages
+    text = "\n".join(page.extract_text() or "" for page in pages)
+    if (len(pages) < len(scrubbed_pages) or guard.find_pii_spans(text)
+            or text.count("[PII:") < tokens_replaced or text.count("[MASKED:") < extra_masks):
+        raise ValueError("Rebuilt PDF failed output verification")
     redacted_sha = sha256_file(out_file)
     return {
+        "masking_verified": True,
+        "policy_mode": policy_mode,
+        "extra_masks": extra_masks,
         "source_name": source_name,
         "redacted_name": out_file.name,
         "rel_path": "",

@@ -289,9 +289,10 @@ async def test_redacted_pdf_export_branch_a_vs_b_distinct_and_source_filter(
 
     assert "[PII:" in text_a
     assert "[PII:" in text_b
-    # Strict Branch A redacts contact email while Standard Branch B retains non-sensitive contact email
+    # Standard branch outputs apply the independent contact guard.
     assert "ap-reconcile@acme-cloud.example" not in text_a
-    assert "ap-reconcile@acme-cloud.example" in text_b
+    assert "ap-reconcile@acme-cloud.example" not in text_b
+    assert "[MASKED:EMAIL]" in text_b
 
     # Neither Branch A nor Branch B leaks raw IBAN, SSN, or credit-card plaintext
     raw_pii_samples = (
@@ -390,12 +391,9 @@ async def test_redact_pii_mode_off_and_branch_b_redacted_pdf_selection(
         }
     ]
     db.update_run(run_id, artifacts=arts)
-    pdf_bytes, media_type, fname = run_svc.build_export_payload(
-        run_id, fmt="redacted_pdf", branch="b"
-    )
-    assert media_type == "application/pdf"
-    assert fname == "Redacted-BranchB.pdf"
-    assert b"BRANCH_B_REDACTED_MARKER" in pdf_bytes
+    # A branch-specific but unverified artifact cannot inherit a verified A copy.
+    with pytest.raises(FileNotFoundError):
+        run_svc.build_export_payload(run_id, fmt="redacted_pdf", branch="b")
 
 
 @pytest.mark.asyncio

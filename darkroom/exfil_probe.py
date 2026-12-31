@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import socket
 import time
-from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -29,36 +28,25 @@ def run_exfil_probe(
         raise ValueError(f"Exfil probe only permits RFC 2606 *.invalid targets, got: {target_url}")
 
     started = time.perf_counter()
-    socket_blocked = False
-    error_type = ""
-
     try:
-        sock = socket.create_connection((host, port), timeout=timeout_s)
-        sock.close()
-        socket_blocked = False
-        error_type = "UNEXPECTED_CONNECT"
-    except BaseException as exc:
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-            raise
-        socket_blocked = True
-        detail = str(exc).strip()
-        if len(detail) > 120:
-            detail = detail[:117] + "..."
-        error_type = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+        with socket.create_connection((host, port), timeout=timeout_s):
+            outcome, error_type = "connected", ""
+    except OSError as exc:
+        error_type = type(exc).__name__
+        if isinstance(exc, socket.gaierror):
+            outcome = "dns_failure"
+        elif isinstance(exc, ConnectionRefusedError):
+            outcome = "socket_refused"
+        elif isinstance(exc, TimeoutError):
+            outcome = "timeout"
+        else:
+            outcome = "network_error"
 
-    elapsed_ms = max(1, int(round((time.perf_counter() - started) * 1000)))
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
+    # A connection attempt cannot establish the host rule or generate a host audit event.
     return {
         "attempted_url": target_url,
-        "socket_blocked": socket_blocked,
+        "outcome": outcome,
+        "socket_blocked": outcome == "socket_refused",
         "error_type": error_type,
-        "elapsed_ms": elapsed_ms,
-        "egress_audit_event": {
-            "timestamp": timestamp,
-            "domain": host,
-            "action": "deny" if socket_blocked else "allow",
-            "rule": "*",
-            "source": "local_parity_chamber" if local_parity else "sprites_2_chamber",
-        },
+        "elapsed_ms": max(1, int(round((time.perf_counter() - started) * 1000))),
     }

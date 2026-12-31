@@ -104,10 +104,10 @@ describe('format helpers', () => {
 
     const runWithArtifacts = {
       artifacts: {
-        redacted_pdfs: [{ source_name: 'a.pdf', redacted_name: 'a.red.pdf', rel_path: 'a.red.pdf', tokens_replaced: 2, sha256: '1' }],
+        redacted_pdfs: [{ source_name: 'a.pdf', redacted_name: 'a.red.pdf', masking_verified: true, rel_path: 'a.red.pdf', tokens_replaced: 2, sha256: '1' }],
         redacted_pdfs_a: [
-          { source_name: 'a.pdf', redacted_name: 'a.red.pdf', rel_path: 'a.red.pdf', tokens_replaced: 2, sha256: '1' },
-          { source_name: 'b.pdf', redacted_name: 'b.red.pdf', rel_path: 'b.red.pdf', tokens_replaced: 1, sha256: '2' },
+          { source_name: 'a.pdf', redacted_name: 'a.red.pdf', masking_verified: true, rel_path: 'a.red.pdf', tokens_replaced: 2, sha256: '1' },
+          { source_name: 'b.pdf', redacted_name: 'b.red.pdf', masking_verified: true, rel_path: 'b.red.pdf', tokens_replaced: 1, sha256: '2' },
         ],
       },
     } as unknown as RunRecord;

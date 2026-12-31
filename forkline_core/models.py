@@ -587,6 +587,18 @@ def _is_safe_artifact_rel_path(rel: Any) -> bool:
     return True
 
 
+def verified_pdfs(artifacts: dict[str, Any], branch: str) -> list[dict[str, Any]]:
+    """A missing or empty B list never inherits A's documents."""
+    entries = (artifacts.get("redacted_pdfs_b") if branch == "b"
+               else artifacts.get("redacted_pdfs_a", artifacts.get("redacted_pdfs")))
+    prefix = "redacted_b/" if branch == "b" else "redacted/"
+    return [e for e in (entries or []) if isinstance(e, dict) and e.get("masking_verified") is True
+            and e.get("policy_mode") in {"strict", "standard"}
+            and str(e.get("rel_path", "")).startswith(prefix)
+            and _is_safe_artifact_rel_path(e["rel_path"])
+            and re.fullmatch("[a-f0-9]{64}", str(e.get("sha256", "")))]
+
+
 def compute_commit_artifact_counts(
     artifacts: dict[str, Any] | None,
     *,
@@ -602,10 +614,7 @@ def compute_commit_artifact_counts(
         return empty_counts
 
     def _count_branch_pdfs(branch_key: str) -> int:
-        if branch_key == "b":
-            raw_list = arts.get("redacted_pdfs_b") or arts.get("redacted_pdfs") or []
-        else:
-            raw_list = arts.get("redacted_pdfs_a") or arts.get("redacted_pdfs") or []
+        raw_list = verified_pdfs(arts, branch_key)
         seen: set[str] = set()
         for entry in raw_list:
             if not isinstance(entry, dict):
