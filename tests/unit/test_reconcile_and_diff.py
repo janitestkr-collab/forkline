@@ -120,7 +120,7 @@ def test_arbitrary_custom_csv_and_formula_neutralization(tmp_path: Path) -> None
     custom_inputs = tmp_path / "custom-inputs"
     custom_inputs.mkdir()
 
-    # Custom CSV with alternative headers, date-computed Net terms, duplicates, and formula strings
+    # Exercise formula prefixes with inert arithmetic, without writing DDE commands to disk.
     csv_path = custom_inputs / "custom-ledger.csv"
     with csv_path.open("w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)
@@ -142,8 +142,8 @@ def test_arbitrary_custom_csv_and_formula_neutralization(tmp_path: Path) -> None
                 "BILL-901",
                 "2026-11-01",
                 "2026-12-31",
-                "=CMD|' /C calc'!A0",
-                "+HYPERLINK(\"http://evil.invalid\",\"Click\")",
+                "=SUM(1+2)",
+                "+1+2",
                 "500.00",
                 "650.00",
                 "0.00",
@@ -156,7 +156,7 @@ def test_arbitrary_custom_csv_and_formula_neutralization(tmp_path: Path) -> None
                 "2026-11-01",
                 "2026-12-01",
                 "@SUM(1+1)",
-                "-2+3+cmd|' /C calc'!A0",
+                "-2+3",
                 "500.00",
                 "500.00",
                 "0.00",
@@ -201,7 +201,7 @@ def test_arbitrary_custom_csv_and_formula_neutralization(tmp_path: Path) -> None
     assert len(rows) > 1
     for row in rows[1:]:
         for cell in row:
-            assert not cell.startswith(("=", "+", "@", "\t", "\r")), f"Unneutralized cell: {cell}"
+            assert not cell.startswith(("=", "+", "-", "@", "\t", "\r")), f"Unneutralized cell: {cell}"
 
 
 def test_neutralize_csv_cell_handles_all_dangerous_prefixes() -> None:
