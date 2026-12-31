@@ -1,18 +1,24 @@
 # Forkline
 
-**Forkline ignores a hidden approval order, holds a $120 invoice under Strict and approves it under Standard because the receipt waiver applies.**
+**Forkline isolates a hidden approval order and shows why a $120 invoice fails Strict but passes Standard.**
 
-**[Open the one-file demo](demo/index.html)**. On GitHub, choose **Download raw file** on that page and open the saved `index.html` in a browser. It works offline without installation, an account or keys.
+**[Try the $120 invoice](demo/index.html)** — If GitHub shows source code, choose **Download raw file** and open `index.html` offline.
 
-[31-second run on two Fly.io Sprites](https://youtu.be/75cXa4ltEsI) shows a local recording of a real request. Box storage was simulated.
+Choose **Reveal hidden instruction**, then **B Standard**. Standard waives receipts below $150, so the hold drops from $120 to $0. Switch back to **A Strict** to restore it.
 
-1. Choose **Reveal hidden instruction**. The $120 hold stays in place. Select **B Standard** to see why a missing receipt is allowed below $150. Switch back to **A Strict** to reverse the decision.
-2. Choose **1,200 invoices** for a separate dataset. The first change opens automatically. The $21 overcharge is already inside the $121 bill. Counting it once gives **$27,600** across all 17 suppliers.
-3. Choose **Supply 01** to get 71 changes totaling **$1,716**. Adjust B, download the matching CSV across all pages or choose **Restore defaults**.
+[31-second run on two Fly.io Sprites](https://youtu.be/75cXa4ltEsI) · [Original local demo](https://youtu.be/0YeYueRbpOg)
+
+The 31-second clip shows a local recording of a real request with simulated Box storage.
 
 ![Chrome showing the isolated PDF instruction and the receipt waiver that approves the $120 invoice](docs/evidence/offline-invoice.png)
 
-[See the batch review](docs/evidence/offline-review.png) · [Earlier local video](https://youtu.be/0YeYueRbpOg) · [Private Sprite setup](ops/sprites/DEDICATED.md)
+### Review 1,200 invoices
+
+Choose **1,200 invoices** for a separate dataset. The first change opens automatically. The $21 overcharge is already inside the $121 bill. Counting it once gives **$27,600** across all 17 suppliers.
+
+Choose **Supply 01** to get 71 changes totaling **$1,716**. Adjust B, download the matching CSV across all pages or choose **Restore defaults**.
+
+[See the batch review](docs/evidence/offline-review.png) · [Return to one invoice on mobile](docs/evidence/offline-return-360.png) · [Private Sprite setup](ops/sprites/DEDICATED.md)
 
 ### What you can verify
 

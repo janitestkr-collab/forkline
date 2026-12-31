@@ -1,2 +1,4 @@
 # Ensure POSIX/Bash scripts always use LF line endings across Windows (Git Bash / WSL) and Linux.
 *.sh text eol=lf
+# Keep the portable demo byte-identical to its published Git blob on Windows.
+/demo/index.html text eol=lf

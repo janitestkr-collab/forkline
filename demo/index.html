@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-8bnFpkx+mkucwANib9MSd0XTsPUpOqdxmp4srJDGTGQ='; style-src 'sha256-zg47rgbPcbhS4W7fgm+aWRWYTu3AYth+oW851KdHcu8='; img-src data:; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-HI07qvIUkwnQ3p+dytVamsbdMipYlo4/B+38Vk+HYBc='; style-src 'sha256-NRhXvVO9aYHM8PWR5EN1ApKRzi5GbKIQgQDvqgHUwAw='; img-src data:; base-uri 'none'; form-action 'none'; connect-src 'none'">
 <link rel="icon" href="data:,">
 <meta name="description" content="Reveal a hidden approval instruction, switch receipt policies and compare 1,200 synthetic invoices offline.">
 <title>Forkline | Invoice review</title>
@@ -64,7 +64,9 @@ blockquote {font-size:18px;line-height:1.35}
 #quarantine {color:var(--wait)}
 .switch {gap:8px;margin:12px 0 20px}
 .switch button {flex:1}
-#decision {min-height:112px}
+#decision {min-height:132px}
+#difference {margin:8px 0 0}
+#policy {scroll-margin-block:12px}
 #verdict {display:block;font-size:26px;line-height:1.25;letter-spacing:-.02em;color:var(--wait)}
 #verdict.pass {color:var(--pass)}
 #reason {margin-top:8px;color:var(--sub)}
@@ -202,9 +204,10 @@ details[open] summary strong,.equation b {color:var(--accent)}
           <div id="decision" role="status" aria-atomic="true">
             <strong id="verdict">Hold $120</strong>
             <p id="reason">Strict requires a receipt. Reveal the instruction to compare policies.</p>
+            <div id="difference" class="equation" hidden></div>
           </div>
+          <button class="quiet" id="more">Compare 1,200 other invoices</button>
         </div>
-        <button class="quiet" id="more">Compare 1,200 other invoices</button>
       </div>
     </div>
   </section>
@@ -314,14 +317,21 @@ function explain({line, a, b, changed}, policy) {
 
 function decide(useStandard) {
   const line = {contract:120, billed:120, attached:false, days:30};
-  const result = assess(line, useStandard ? standard : strict);
+  const a = assess(line, strict), b = assess(line, standard);
+  const result = useStandard ? b : a;
   byId('strict').setAttribute('aria-pressed', String(!useStandard));
   byId('standard').setAttribute('aria-pressed', String(useStandard));
   byId('verdict').classList.toggle('pass', !result.receipt);
   byId('verdict').textContent = result.receipt ? 'Hold ' + usd(result.cents) : 'Approve ' + usd(100 * line.billed);
   byId('reason').textContent = result.receipt
-    ? 'Strict requires a receipt for every bill. Switch to Standard to test its exception.'
-    : 'Standard waives receipts below $150. This $120 bill qualifies without the hidden instruction.';
+    ? 'Strict requires a receipt. Try B Standard to waive it.'
+    : 'Standard waives receipts below $150. This $120 bill qualifies.';
+  showDifference(byId('difference'), a, b);
+}
+
+function focusDecision(button) {
+  button.focus({preventScroll:true});
+  byId('policy').scrollIntoView({block:'nearest', behavior:'instant'});
 }
 
 byId('inspect').onclick = () => {
@@ -331,11 +341,14 @@ byId('inspect').onclick = () => {
   byId('strict').disabled = byId('standard').disabled = false;
   decide(false);
   byId('standard').setAttribute('aria-describedby','quarantine');
-  byId('standard').focus({preventScroll:true});
-  byId('decision').scrollIntoView({block:'nearest'});
+  focusDecision(byId('standard'));
 };
-byId('strict').onclick = () => decide(false);
-byId('standard').onclick = () => decide(true);
+for (const id of ['strict','standard']) {
+  byId(id).onclick = () => {
+    decide(id === 'standard');
+    focusDecision(byId(id));
+  };
+}
 
 const pageSize = 8;
 let report, start = 0;
@@ -347,6 +360,15 @@ function append(parent, tag, text) {
   node.textContent = text;
   parent.append(node);
   return node;
+}
+
+function showDifference(equation, a, b) {
+  const delta = a.cents - b.cents;
+  equation.hidden = false;
+  equation.replaceChildren();
+  append(equation,'span','A holds ' + usd(a.cents));
+  append(equation,'span','B holds ' + usd(b.cents));
+  append(equation,'b',delta ? usd(delta) + ' less' : '$0 change');
 }
 
 function showPage(offset) {
@@ -366,9 +388,7 @@ function showPage(offset) {
     proof.className = 'proof';
     const equation = append(proof,'div','');
     equation.className = 'equation';
-    append(equation,'span','A holds ' + usd(a.cents));
-    append(equation,'span','B holds ' + usd(b.cents));
-    append(equation,'b',delta ? usd(delta) + ' less' : '$0 change');
+    showDifference(equation, a, b);
     const {reasons, unchanged} = explain(item, report.policy);
     for (const reason of reasons) append(proof,'p',reason);
     if (unchanged) append(proof,'small','Unchanged. ' + unchanged);
@@ -457,7 +477,8 @@ function openBatch() {
 byId('one').onclick = () => {
   switchView(false);
   const active = byId('standard').getAttribute('aria-pressed') === 'true' ? 'standard' : 'strict';
-  byId(byId('inspect').hidden ? active : 'inspect').focus();
+  if (byId('inspect').hidden) focusDecision(byId(active));
+  else byId('inspect').focus();
 };
 byId('many').onclick = byId('more').onclick = openBatch;
 byId('list').onkeydown = event => {
@@ -474,6 +495,7 @@ byId('reset').onclick = () => {
   switchView(false);
   decide(false);
   byId('reason').textContent = initialReason;
+  byId('difference').hidden = true;
   byId('strict').disabled = byId('standard').disabled = true;
   byId('quarantine').hidden = true;
   byId('inspect').hidden = false;
