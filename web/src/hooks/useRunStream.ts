@@ -102,7 +102,7 @@ function summarizeStreamEvent(
       };
     }
     case 'fork_reaped':
-      if (payload.restored_clean) return { label: 'Chamber reset', detail: 'v1 restored and worker stopped', status: 'ok' };
+      if (payload.workspace_removed) return { label: 'Workspace removed', detail: 'Temporary analysis files cleared', status: 'ok' };
       return {
         label: 'Ephemeral fork destroyed',
         detail: `${formatForkName(String(payload.fork_name ?? 'fork'))} reaped, zero cold storage`,

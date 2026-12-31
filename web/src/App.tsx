@@ -228,7 +228,7 @@ export function App() {
           setBanner({
             tone: 'success',
             message: nextBoot.runtime.dedicated_chamber
-              ? 'Analysis verified. The chamber was reset to v1 and stopped.'
+              ? 'Analysis verified. Temporary worker files were cleared.'
               : `Air-gapped fork ${formatForkName(fullRun.fork_name)} settled and reaped with zero cold storage.`,
           });
         } catch (err) {

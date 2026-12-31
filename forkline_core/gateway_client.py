@@ -138,6 +138,8 @@ class GatewayClient:
         timeout_s: float = 50.0,
     ) -> httpx.Response:
         """Issue a Sprites 2 control-plane call with mandatory `Sprites-Api-Version: 2026-12-01`."""
+        if self.settings.dedicated:
+            raise ValueError("Document service mode has no control-plane access")
         clean_path = control_path.lstrip("/")
         assert_sprites2_path(clean_path)
 

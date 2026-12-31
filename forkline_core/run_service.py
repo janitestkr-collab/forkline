@@ -506,7 +506,7 @@ class RunService:
                 "fork_spawned",
                 {
                     "fork_name": fork_name,
-                    "template": f"{self.settings.darkroom_template}@{self.settings.darkroom_checkpoint}",
+                    "template": "forkline.analysis.v1" if self.settings.dedicated else f"{self.settings.darkroom_template}@{self.settings.darkroom_checkpoint}",
                     "ephemeral_disk": not self.settings.dedicated,
                     "active_sprites": 2 if self.settings.dedicated else 3,
                     "orchestrator_tier": self.orchestrator.mode_name,
@@ -670,9 +670,9 @@ class RunService:
                 {
                     "fork_name": chamber_res.fork_name,
                     "deleted": chamber_res.deleted,
-                    "restored_clean": chamber_res.restored_clean,
+                    "workspace_removed": self.settings.dedicated,
                     "active_sprites": await self.orchestrator.active_sprites_count(),
-                    "cold_storage_cost_usd": 0.0,
+                    **({} if self.settings.dedicated else {"cold_storage_cost_usd": 0.0}),
                 },
             )
 
@@ -898,6 +898,11 @@ class RunService:
         if fmt == "csv":
             rel = artifacts.get(f"ledger_{branch_key}_csv")
             safe_csv_path = _resolve_safe_artifact_path(art_dir, rel)
+            fname = sanitize_filename(f"Reconciliation-Ledger-{run_id}-{branch_key}.csv")
+            if self.settings.dedicated:
+                if safe_csv_path is None or rel not in hashes:
+                    raise ValueError("Verified ledger unavailable")
+                return safe_csv_path.read_bytes(), "text/csv; charset=utf-8", fname
             if safe_csv_path is not None:
                 raw_csv = safe_csv_path.read_text(encoding="utf-8")
             else:
@@ -905,7 +910,6 @@ class RunService:
                 for f in (run.get(f"branch_{branch_key}") or {}).get("findings") or []:
                     raw_csv += f"{f.get('id')},{f.get('label')},{f.get('status')},{f.get('value')}\n"
             safe_csv = neutralize_csv_text(raw_csv).encode("utf-8")
-            fname = sanitize_filename(f"Reconciliation-Ledger-{run_id}-{branch_key}.csv")
             return safe_csv, "text/csv; charset=utf-8", fname
 
         if fmt == "redacted_pdf":

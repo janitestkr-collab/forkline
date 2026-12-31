@@ -373,7 +373,7 @@ export const ExfilProbePanel: FC<ExfilProbePanelProps> = ({
 
       <div className="exfil-footer-strip">
         <span className="mono-id" data-testid="exfil-fork-summary">
-          {dedicated ? (run?.preflight?.passed ? 'Worker reset' : 'Awaiting analysis') : `${forkName} reaped`} / {formatMicroUsd(forkCost)}
+          {dedicated ? (run?.preflight?.passed ? 'Files cleared' : 'Awaiting analysis') : `${forkName} reaped`} / {formatMicroUsd(forkCost)}
         </span>
         <span className="section-meta mono-code">
           Egress policy: {proof?.host_egress_policy.action.toUpperCase() ?? 'DENY'}{' '}

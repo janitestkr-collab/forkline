@@ -134,7 +134,6 @@ class Settings:
             self.orchestrator_mode != "custom_api"
             or self.static_worker_name != "darkroom-base"
             or self.darkroom_template != "darkroom-base"
-            or self.darkroom_checkpoint != "v1"
             or self.sprite_name != "forkline-core"
             or self.gateway_base_url != "http://sprite.internal/v1/gateway"
             or not self.public_sandbox
@@ -143,7 +142,7 @@ class Settings:
             or not 0 < self.rate_limit_runs_per_hour <= 10
             or not 0 < self.upload_max_bytes_public <= 5 * 1024 * 1024
         ):
-            raise ValueError("Dedicated mode requires custom_api, darkroom-base@v1 and bounded public limits")
+            raise ValueError("Dedicated mode requires custom_api, the darkroom-base service and bounded public limits")
 
     @property
     def dedicated(self) -> bool:

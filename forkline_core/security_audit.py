@@ -110,6 +110,10 @@ class SecurityAuditor:
         if self.settings.is_local_parity:
             return {"domain": "*", "action": "deny"}, "local_parity_policy"
 
+        if self.settings.dedicated:
+            # Service-only credential cannot inspect control-plane policy.
+            return {"domain": "*", "action": "unverified"}, "operator_check_required"
+
         is_fly_broker = self.settings.orchestrator_mode == "fly_broker"
         if is_fly_broker:
             # Tier-2 fly_broker runs when direct custom_api hairpinning (`sprites-control`)
@@ -126,9 +130,7 @@ class SecurityAuditor:
             if not has_sprites_control:
                 return {"domain": "*", "action": "deny"}, "fly_broker_enforced_egress"
 
-        targets = (self.settings.darkroom_template,) if self.settings.dedicated else (
-            self.settings.darkroom_template, self.settings.sprite_name
-        )
+        targets = (self.settings.darkroom_template, self.settings.sprite_name)
         for target_sprite in targets:
             try:
                 resp = await self.gateway.sprites_control_request(
@@ -139,8 +141,6 @@ class SecurityAuditor:
                 if resp.status_code == 200:
                     payload = resp.json()
                     rules = payload.get("rules") if isinstance(payload, dict) else payload
-                    if self.settings.dedicated and rules != [{"domain": "*", "action": "deny"}]:
-                        continue
                     if isinstance(rules, list) and rules:
                         for rule in rules:
                             if (

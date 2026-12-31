@@ -9,12 +9,12 @@ Which invoice changes its verdict when a reviewer relaxes a policy? Pick a sampl
 | Mode | Where analysis runs | Where files go |
 | --- | --- | --- |
 | Local Sandbox Parity (default) | Local Python subprocesses | Local simulated Box folders |
-| Custom API with explicit `local_box_parity` | Dedicated `darkroom-base` Sprite restored from `v1` for each analysis | Per-session files on `forkline-core`. Box saves and DELETE 403 are simulations |
+| Custom API with explicit `local_box_parity` | Authenticated document service on `darkroom-base`, with a private workspace for each request | Per-session files on `forkline-core`. Box saves and DELETE 403 are simulations |
 | Existing Box deployment | Separately configured orchestrator | Live Box gateway when bound and authorized |
 
-In dedicated mode the Sprites Custom API connector handles the actual data transfer, runner execution, reset and cold stop. A successful run requires matching input and artifact digests, a passing worker preflight and confirmed cleanup. The console never substitutes a local analysis if the gateway fails. Rewind selects a previous analysis in the same browser session. Uploaded files and saved versions remain in place.
+In dedicated mode the Sprites Custom API connector sends documents and policies to a private HTTP service. Its credential can only proxy the worker’s HTTP service on port 8080. Each analysis requires a matching request digest, verified files, a passing worker preflight and confirmed removal of the temporary workspace. The console never substitutes a local analysis if the gateway fails. Rewind selects a previous analysis in the same browser session. Uploaded files and saved versions remain in place.
 
-Use non-sensitive documents only. The worker processes original inputs before redaction. Optional model and audio providers are disabled for this workflow. A socket refusal is a worker observation. Only the separate policy read checks Fly's host rules. Local screenshots, video and fixture tests do not establish a live gateway run.
+Use non-sensitive documents only. The worker processes original inputs before redaction. Optional model and audio providers are disabled for this workflow. A socket refusal is a worker observation. The operator checks Fly’s host rules separately. The document connector cannot read or change them. Local screenshots, video and fixture tests do not establish a live gateway run.
 
 ## Console Captures (`Local Sandbox Parity`)
 
@@ -88,4 +88,4 @@ npm run test:e2e:cdp
 
 ## Scope
 
-`tests/integration/test_dedicated.py` uses the real local document runner with a simulated Fly transport. The existing CDP harness covers the original console contract. Only an authorized run through the real connector can confirm upstream host acceptance, policy, version forwarding, budgets and deletion-free reset.
+`tests/integration/test_dedicated.py` uses the real local document runner with a simulated Fly transport. The existing CDP harness covers the original console contract. The [operator checklist](ops/sprites/DEDICATED.md) covers authenticated HTTP access, two real input packs, workspace cleanup, session separation, budget checks and cold shutdown.

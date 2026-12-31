@@ -1,9 +1,6 @@
 """No credentials. Simulate only the Sprites gateway, exercise the real HTTP app."""
 import hashlib
 import json
-import subprocess
-import sys
-from pathlib import Path
 
 import httpx
 import pytest
@@ -42,9 +39,51 @@ def test_boxless_session_and_failed_connector(tmp_path):
         assert client.get(f"/api/runs/{run}/events").status_code == 404
 
 
-@pytest.mark.parametrize("broken", ["error", "truncated", "timeout", "stop", "policy",
-                                    "no_exit", "late_error", "nonzero", "wrong_cap", "short_write",
-                                    "warm", "wrong_checkpoint"])
+class LocalFly:
+    """Simulate gateway routing only. Run the checked-in service job on real files."""
+    def __init__(self, directory):
+        self.directory = directory
+        self.calls = []
+        self.broken = None
+
+    def __call__(self, req):
+        from darkroom import service
+        from unittest.mock import patch
+        self.calls.append(req.url.path)
+        assert req.url.host == "sprite.internal" and "authorization" not in req.headers
+        if req.url.path == "/v1/gateway/list":
+            return httpx.Response(200, json={"connections": [
+                {"provider": "custom_api", "id": "conn_demo"}, {"provider": "box", "id": "unrelated"}]})
+        root = "/v1/gateway/custom_api/conn_demo/"
+        assert req.url.path in {root+"health", root+"analyze"}
+        if req.url.path.endswith("/health"):
+            assert req.method == "GET"
+            return httpx.Response(200, json={"contract": service.CONTRACT, "ready": True, "workspaces": 0})
+        assert req.method == "POST" and b"exit 99" not in req.content
+        if self.broken == "redirect":
+            return httpx.Response(302, headers={"location":"https://example.invalid/"})
+        if self.broken == "timeout":
+            raise httpx.ReadTimeout("test")
+        if self.broken == "error":
+            return httpx.Response(502)
+        with patch.object(service, "ROOT", self.directory), patch.object(service, "check_gateway"):
+            doc = service.analyze(req.content)
+        assert not list(self.directory.glob("job-*"))
+        if self.broken == "hash":
+            doc["sha256"]["artifacts/Forkline-Dossier-A.md"] = "0" * 64
+        if self.broken == "cleanup":
+            doc["workspace_removed"] = False
+        if self.broken == "wrong_request":
+            doc["request_id"] = "a" * 32
+        if self.broken == "input_digest":
+            doc["input_digest"] = "0" * 64
+        if self.broken == "truncated":
+            doc["bundle"] = doc["bundle"][:24]
+        return httpx.Response(200, json=doc)
+
+
+@pytest.mark.parametrize("broken", ["error", "redirect", "timeout", "hash", "cleanup",
+                                    "wrong_request", "input_digest", "truncated"])
 async def test_failure_never_publishes_artifacts(tmp_path, broken):
     from forkline_core.dedicated import DedicatedChamber
     from forkline_core.gateway_client import GatewayClient
@@ -52,109 +91,37 @@ async def test_failure_never_publishes_artifacts(tmp_path, broken):
     inputs = tmp_path / "input"
     inputs.mkdir()
     (inputs / "invoice.md").write_text("test")
-    calls = []
-    def respond(req):
-        calls.append(req.url.path)
-        return gateway_reply(req, broken)
-    runner = DedicatedChamber(cfg, GatewayClient(cfg, transport=httpx.MockTransport(respond)))
-    with pytest.raises((RuntimeError, TimeoutError, httpx.HTTPError)):
+    mock = LocalFly(tmp_path)
+    mock.broken = broken
+    runner = DedicatedChamber(cfg, GatewayClient(cfg, transport=httpx.MockTransport(mock)))
+    with pytest.raises(RuntimeError):
         await runner.execute_chamber(run_id="run-1", inputs_dir=inputs, policy_a={},
             policy_b={}, mode="ab_diff", out_dir=tmp_path / "results")
+    assert not list(tmp_path.glob("job-*"))
     assert not (tmp_path / "results" / "artifacts").exists()
-    if broken not in {"policy", "wrong_cap"}:
-        assert sum(p.endswith("/stop") for p in calls) == 1
-        assert sum(p.endswith("/restore") for p in calls) == 2
+
+
+@pytest.mark.parametrize("invalid", ["path", "url", "command", "wrong_digest", "policy", "mode", "too_many"])
+def test_worker_rejects_invalid_documents(tmp_path, invalid, monkeypatch):
+    from darkroom import service
+    monkeypatch.setattr(service, "ROOT", tmp_path)
+    monkeypatch.setattr(service, "launch", lambda *args: pytest.fail("Job must not be launched"))
+    item = {"name": "test.md", "sha256": hashlib.sha256(b"hello").hexdigest(), "data": "aGVsbG8="}
+    doc = {"contract":service.CONTRACT, "request_id":"0"*32, "mode":"ab_diff",
+           "files":[item], "policy_a":{}, "policy_b":{}}
+    if invalid == "path":
+        item["name"] = "../escape.txt"
+    elif invalid == "wrong_digest":
+        item["sha256"] = "0"*64
+    elif invalid == "policy":
+        doc["policy_a"] = {"path":"other"}
+    elif invalid == "too_many":
+        doc["files"] *= 25
     else:
-        assert not any(p.endswith("/restore") for p in calls)
-    if broken in {"stop", "warm", "wrong_checkpoint"}:
-        assert runner.cleanup_failed
-
-
-def lines(*events):
-    return httpx.Response(200, text="".join(json.dumps(e)+"\n" for e in events),
-                          headers={"Content-Type":"application/x-ndjson"})
-
-
-def gateway_reply(req, broken=None, execute=None):
-    assert req.url.host == "sprite.internal" and "authorization" not in req.headers
-    assert req.headers["Sprites-Api-Version"] == "2026-12-01"
-    root = "/v1/gateway/custom_api/conn_demo/v1/sprites/darkroom-base"
-    if req.url.path == "/v1/gateway/list":
-        return httpx.Response(200, json={"connections":[{"provider":"custom_api","id":"conn_demo"},
-                                                         {"provider":"box","id":"unrelated"}]})
-    assert req.url.path.startswith(root)
-    path = req.url.path[len(root):]
-    if not path:
-        return httpx.Response(200, json={"backend":"sprites_2","name":"darkroom-base","labels":[],
-            "url_settings":{"auth":"sprite"}, "services":{},
-            "current_checkpoint_id":"v2" if broken == "wrong_checkpoint" else "v1",
-            "status":"warm" if broken == "warm" else "cold",
-            "spend_limit":{"amount_cents":11 if broken == "wrong_cap" else 10,"reached":False}})
-    if path == "/policy/network":
-        rules = [{"domain":"*","action":"deny"}]
-        if broken == "policy":
-            rules.append({"domain":"example.com","action":"allow"})
-        return httpx.Response(200, json={"rules":rules})
-    if path == "/restore":
-        assert json.loads(req.content) == {"id":"v1"}
-        return lines({"type":"sprite_status"},{"type":"restore"})
-    if path == "/stop":
-        assert json.loads(req.content) == {"cold":True}
-        return lines({"type":"error"} if broken == "stop" else
-                     {"type":"sprite_stopped","name":"darkroom-base","mode":"cold","status":"cold"})
-    if path == "/fs/write":
-        assert req.method == "PUT" and req.url.params["path"] == "/tmp/forkline-input.tar.gz"
-        size = 0 if broken == "short_write" else len(req.content)
-        return httpx.Response(200,json={"size":size,"path":req.url.params["path"],"mode":"0600"})
-    assert path == "/exec" and req.method == "POST"
-    body = json.loads(req.content)
-    assert body["stream"] is False and body["argv"][0].endswith("/python3")
-    if broken == "timeout":
-        raise httpx.ReadTimeout("test")
-    if broken == "error":
-        return lines({"type":"error","code":"exec_timeout"})
-    if broken == "no_exit":
-        return lines({"type":"exec_status"})
-    if broken == "late_error":
-        return lines({"type":"exec","exit_status":0},{"type":"error"})
-    stdout = execute(body) if execute else "invalid"
-    return lines({"type":"exec_status"},{"type":"exec","exit_status":int(broken=="nonzero"),"stdout":stdout,
-                                        "truncated":broken=="truncated"})
-
-
-class LocalFly:
-    """Run real chamber code on local files. Only Fly HTTP and gateway discovery are fixtures."""
-    def __init__(self, directory):
-        self.archive = directory / "input.tar.gz"
-        self.calls = []
-        self.broken = None
-
-    def __call__(self, req):
-        self.calls.append(req.url.path)
-        if req.url.path.endswith("/fs/write"):
-            self.archive.write_bytes(req.content)
-        return gateway_reply(req, self.broken, self.execute)
-
-    def execute(self, body):
-        argv = body["argv"]
-        assert argv[2] == Path("forkline_core/chamber_entry.py").read_text(encoding="utf8")
-        assert argv[3] == hashlib.sha256(self.archive.read_bytes()).hexdigest()
-        assert argv[4] in {"single","ab_diff","exfil_probe"} and len(argv) == 5
-        from forkline_core.orchestrator import build_clean_subprocess_env
-        fixture = """
-from pathlib import Path
-import sys
-from forkline_core import chamber_entry
-from darkroom import runner
-chamber_entry.check_gateway = lambda: None
-runner.probe_gateway_connectors = lambda **kw: 0
-chamber_entry.run(Path(sys.argv[1]), sys.argv[2], sys.argv[3])
-"""
-        p = subprocess.run([sys.executable, "-c", fixture, str(self.archive), *argv[3:]],
-                           capture_output=True, encoding="utf8", timeout=50,
-                           env=build_clean_subprocess_env())
-        assert p.returncode == 0, p.stderr
-        return p.stdout
+        doc[invalid] = "unexpected"
+    with pytest.raises(ValueError):
+        service.analyze(json.dumps(doc).encode())
+    assert not list(tmp_path.iterdir())
 
 
 def test_real_runner_with_mock_fly(tmp_path):
@@ -163,7 +130,7 @@ def test_real_runner_with_mock_fly(tmp_path):
         bootstrap = client.get("/api/bootstrap")
         bootstrap.raise_for_status()
         assert "unrelated" not in bootstrap.text and "conn_demo" not in bootstrap.text
-        assert not any(p.endswith("/exec") for p in mock.calls)
+        assert not any(p.endswith("/analyze") for p in mock.calls)
         upload = client.post("/api/box/upload", files={"file": ("memo.md", b"Payment terms net 90")})
         assert upload.status_code == 200
         run = client.post("/api/runs", json={"instruction":"$(exit 99)"}).json()["run_id"]
@@ -178,10 +145,15 @@ def test_real_runner_with_mock_fly(tmp_path):
         assert receipt["non_destructive_delete_check"]["gateway_status"] == 403
         data = client.get(f"/api/runs/{run}/export?format=md&branch=b").content
         assert receipt["box_files"][0]["sha256"] == hashlib.sha256(data).hexdigest()
+        ledger = client.get(f"/api/runs/{run}/export?format=csv&branch=b").content
+        meta = detail["artifacts"]
+        assert hashlib.sha256(ledger).hexdigest() == meta["verified_sha256"][meta["ledger_b_csv"]]
+        assert receipt["box_files"][1]["sha256"] == hashlib.sha256(ledger).hexdigest()
+        assert b"'=HYPERLINK" in ledger and b",=HYPERLINK" not in ledger
         rewind = client.post(f"/api/checkpoints/{detail['checkpoint_before']}/rewind", json={})
         assert rewind.json()["restored_run_id"] == run
-        assert sum(p.endswith("/restore") for p in mock.calls) == 2
-        assert sum(p.endswith("/stop") for p in mock.calls) == 1
+        assert sum(p.endswith("/analyze") for p in mock.calls) == 1
+        assert detail["artifacts"]["service_receipt"]["workspace_removed"] is True
         assert not any("/box/" in p or "/forkline-core/" in p for p in mock.calls)
         sid = client.cookies["forkline_session"]
 
@@ -198,7 +170,7 @@ def test_real_runner_with_mock_fly(tmp_path):
 def test_only_fixed_chamber_and_no_external_connectors(tmp_path):
     from dataclasses import replace
     cfg = config(tmp_path)
-    for override in ({"static_worker_name":"forkline-core"}, {"darkroom_checkpoint":"v2"},
+    for override in ({"static_worker_name":"forkline-core"},
                      {"spend_limit_usd":0.66}, {"rate_limit_runs_per_hour":11},
                      {"gateway_base_url":"https://example.invalid"}, {"public_sandbox":False}):
         with pytest.raises(ValueError):
@@ -209,7 +181,7 @@ def test_only_fixed_chamber_and_no_external_connectors(tmp_path):
         for body in ({"mode":"shell"}, {"box_folder_id":"missing"},
                      {"use_connectors":{"gemini":True}}):
             assert client.post("/api/runs", json=body).status_code in {400,422}
-        assert not any(p.endswith("/exec") for p in mock.calls)
+        assert not any(p.endswith("/analyze") for p in mock.calls)
 
 
 def test_sample_then_custom_ledger_and_durable_rewind(tmp_path):
@@ -242,3 +214,42 @@ def test_sample_then_custom_ledger_and_durable_rewind(tmp_path):
         client.cookies.clear()
         client.get("/api/bootstrap").raise_for_status()
         assert client.get(f"/api/runs/{custom['id']}/export?format=csv").status_code == 404
+
+
+def test_private_http_contract_and_timeout_cleanup(tmp_path, monkeypatch):
+    import threading
+    from http.server import HTTPServer
+    from subprocess import TimeoutExpired
+    from darkroom import service
+
+    def timeout(root, mode):
+        assert (root / "inputs" / "memo.md").read_bytes() == b"hello"
+        raise TimeoutExpired("analysis", 40)
+
+    monkeypatch.setattr(service, "ROOT", tmp_path)
+    monkeypatch.setattr(service, "check_gateway", lambda: None)
+    monkeypatch.setattr(service, "launch", timeout)
+    with HTTPServer(("127.0.0.1", 0), service.Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}",
+                              trust_env=False, follow_redirects=False) as client:
+                assert client.get("/health").json()["workspaces"] == 0
+                assert client.get("/health", headers={"Authorization":"unexpected"}).status_code == 403
+                assert client.get("/health?next=other").status_code == 404
+                assert client.post("/exec", json={}).status_code == 404
+                body = {"contract":service.CONTRACT, "request_id":"a"*32, "mode":"ab_diff",
+                        "policy_a":{}, "policy_b":{}, "files":[{"name":"memo.md","data":"aGVsbG8=",
+                        "sha256":hashlib.sha256(b"hello").hexdigest()}]}
+                assert client.post("/analyze", json=body).status_code == 504
+                assert client.get("/health").json()["workspaces"] == 0
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+
+async def test_document_connector_rejects_management_requests(tmp_path):
+    from forkline_core.gateway_client import GatewayClient
+    with pytest.raises(ValueError, match="control-plane"):
+        await GatewayClient(config(tmp_path)).sprites_control_request("GET", "v1/sprites")

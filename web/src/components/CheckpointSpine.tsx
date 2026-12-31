@@ -340,8 +340,8 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
         {showPostureFooter ? (
           <div className="chamber-posture" data-testid="chamber-posture-footer">
             <div className="chamber-posture-row">
-              <span className="section-meta">Template</span>
-              <span className="mono-id">darkroom-base@v1</span>
+              <span className="section-meta">{dedicated ? 'Service' : 'Template'}</span>
+              <span className="mono-id">{dedicated ? 'darkroom-base' : 'darkroom-base@v1'}</span>
             </div>
             <div className="chamber-posture-row">
               <span className="section-meta">Egress</span>
@@ -349,7 +349,7 @@ export const CheckpointSpine: FC<CheckpointSpineProps> = ({
             </div>
             <div className="chamber-posture-row">
               <span className="section-meta">Disk</span>
-              <span className="mono-code">{dedicated ? (activeRun?.preflight?.passed ? 'Reset to v1' : 'Pending') : '--ephemeral-disk'}</span>
+              <span className="mono-code">{dedicated ? (activeRun?.preflight?.passed ? 'Files cleared' : 'Pending') : '--ephemeral-disk'}</span>
             </div>
           </div>
         ) : null}
