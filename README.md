@@ -1,8 +1,26 @@
 # Forkline
 
-**Which supplier invoices change under a different approval policy?** Compare two policies, open the largest change, then download the full review list or just one supplier’s rows. [Earlier local video](https://youtu.be/0YeYueRbpOg) · [Private Sprite setup](ops/sprites/DEDICATED.md)
+**Forkline ignores a hidden approval order, holds a $120 invoice under Strict and approves it under Standard because the receipt waiver applies.**
 
-## Try 1,200 invoices across 17 suppliers
+**[Open the one-file demo](demo/index.html)**. On GitHub, choose **Download raw file** on that page and open the saved `index.html` in a browser. It works offline without installation, an account or keys.
+
+1. Choose **Reveal hidden instruction**. The $120 hold stays in place. Select **B Standard** to see why a missing receipt is allowed below $150. Switch back to **A Strict** to reverse the decision.
+2. Choose **1,200 invoices** for a separate dataset. Open the first $121 change. The $21 overcharge is already inside the $121 bill. Counting it once gives **$27,600** across all 17 suppliers.
+3. Choose **Supply 01** to get 71 changes totaling **$1,716**. Adjust B, download the matching CSV across all pages or choose **Restore defaults**.
+
+![Chrome showing the isolated PDF instruction and the receipt waiver that approves the $120 invoice](docs/evidence/offline-invoice.png)
+
+[See the batch review](docs/evidence/offline-review.png) · [Earlier local video](https://youtu.be/0YeYueRbpOg) · [Private Sprite setup](ops/sprites/DEDICATED.md)
+
+### What you can verify
+
+The browser recalculates decisions and exports on synthetic data. The bill is [Q4 invoice row 7](fixtures/q4-vendor-pack/Q4-Vendor-Invoices.csv). The saved excerpt comes from a hidden annotation on page 2 of the [separate PDF addendum](fixtures/q4-vendor-pack/Hostile-Invoice-Probe.pdf). The demo displays that text without executing it. The full engine inspects the original PDF.
+
+The batch reproduces [orders.csv](docs/evidence/orders.csv) in memory. Totals cover all selected rows. The list and CSV show only changes, including terms-only changes worth $0. To reproduce that case, set B price tolerance to $0, receipt waiver to Never and maximum terms to 45 days. Expect 172 changes. Set maximum terms to 30 days and both policies agree.
+
+The demo makes no payments or Box calls. Local console runs below use simulated Box. Timings further down are saved measurements. To host the demo as a static page, serve only [demo/](demo/). After setting up the development environment below, run `.\.venv\Scripts\python -m pytest tests/unit/test_offline_demo.py` to check source rows, policy results and overlapping amounts against the Python engine.
+
+## Reproduce in the full console
 
 From a clean checkout with Python 3.12 and Node.js installed, run the following in PowerShell. Local mode requires no keys.
 
