@@ -2,7 +2,7 @@
 
 **Forkline isolates a hidden approval order and shows why a $120 invoice fails Strict but passes Standard.**
 
-**[Try the $120 invoice](demo/index.html)** — If GitHub shows source code, choose **Download raw file** and open `index.html` offline.
+**[Try the $120 invoice](https://forkline-invoice-review.daerimeee.chatgpt.site/)** · [Offline version](demo/index.html) — Choose **Download raw file** and open `index.html` offline.
 
 Choose **Reveal hidden instruction**, then **B Standard**. Standard waives receipts below $150, so the hold drops from $120 to $0. Switch back to **A Strict** to restore it.
 
